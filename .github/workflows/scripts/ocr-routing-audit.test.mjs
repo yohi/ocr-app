@@ -17,6 +17,7 @@ import {
   validateRoutingAudit,
   validateRoutingAttempts,
 } from './ocr-routing-audit.mjs';
+import { resolveRetryDelay } from './antigravity-host.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
 
@@ -778,4 +779,21 @@ test('off+Decision audits a configured deep Hydrogen terminal after all three ro
   assert.throws(() => validateRoutingAttempts({
     attempts: badOrder, selectedRoute: selected, certifiedBundle: bundle,
   }), { message: 'AUDIT_EVENT_INVALID' });
+});
+
+test('attempt events carry batch index and rate limits get backoff', () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-batch-audit-'));
+  const lines = [];
+  try {
+    const recorder = createAttemptRecorder({
+      runTemp, mode: 'shadow', runAttempt: 1, batchIndex: 2,
+      appendFileSync: (_path, data) => lines.push(data),
+    });
+    recorder.onAttemptEvent(event({ run_attempt_id: recorder.runAttemptId }));
+    assert.equal(JSON.parse(lines.at(-1)).batch_index, 2);
+  } finally {
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 2 }), 6000);
+  assert.equal(resolveRetryDelay({ category: 'provider_error', retryDelayMs: 3000, attempt: 2 }), 6000);
 });

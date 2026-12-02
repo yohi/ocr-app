@@ -1,11 +1,15 @@
 const KEYS = ['schema_version', 'run_attempt_id', 'attempt_index', 'event', 'model', 'result', 'timestamp', 'duration_ms', 'host_status'];
+const OPTIONAL_KEYS = ['batch_index'];
 const RESULTS = ['spawn_failed', 'timeout', 'transport_error', 'invalid_output', 'model_reported_failure', 'host_validated_success', 'host_skipped', 'other_failure'];
 const RANK = { fast: 0, deep: 1 };
 const invalid = () => { throw new Error('AUDIT_EVENT_INVALID'); };
 
 export function validateAttemptEvent(event, runAttemptId, catalog, requireCertified = false) {
-  if (!event || Object.getPrototypeOf(event) !== Object.prototype || Reflect.ownKeys(event).length !== KEYS.length
+  const optional = OPTIONAL_KEYS.filter(key => Object.hasOwn(event ?? {}, key));
+  if (!event || Object.getPrototypeOf(event) !== Object.prototype || Reflect.ownKeys(event).length !== KEYS.length + optional.length
     || KEYS.some(key => !Object.hasOwn(event, key) || event[key] === undefined)
+    || (Object.hasOwn(event, 'batch_index') && (!Number.isSafeInteger(event.batch_index)
+      || event.batch_index < 1 || event.batch_index > 100))
     || event.schema_version !== '1' || event.run_attempt_id !== runAttemptId
     || typeof runAttemptId !== 'string' || !/^[a-f0-9]{32}$/.test(runAttemptId)
     || !['attempt_started', 'attempt_completed', 'host_completed'].includes(event.event)) invalid();

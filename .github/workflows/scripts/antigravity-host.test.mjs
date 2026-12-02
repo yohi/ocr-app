@@ -9,6 +9,7 @@ import {
   normalizeAntigravityModel,
   resolveBatchLimits,
   resolveModel,
+  resolveRetryDelay,
   resolvePrintTimeoutMs,
   resolveTimeoutMs,
   runHost,
@@ -1395,4 +1396,12 @@ test('off+Decision denies unapproved default and authorization revocation before
   assert.equal(denied.status, 'failed');
   assert.equal(authorized, 2);
   assert.equal(spawnCount, 1);
+});
+
+test('resolveRetryDelay backs off exponentially only for rate limits', () => {
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 1 }), 3000);
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 3 }), 12000);
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 20 }), 30000);
+  assert.equal(resolveRetryDelay({ category: 'service_unavailable', retryDelayMs: 3000, attempt: 3 }), 9000);
+  assert.equal(resolveRetryDelay({}), 3000);
 });

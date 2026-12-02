@@ -173,7 +173,7 @@ export function writeRoutingDecision({ runTemp, record, mkdirSync = fs.mkdirSync
   writtenDecisionPaths.add(path);
 }
 
-export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, runAttemptId, runAttempt, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
+export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, runAttemptId, runAttempt, batchIndex, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
   const appliedRoute = mode === 'enforce' || (mode === 'off' && decisionLlmEnabled === true);
   if (!['shadow','enforce'].includes(mode) && !appliedRoute) throw new Error('AUDIT_MODE_INVALID');
   if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) throw new Error('AUDIT_EVENT_INVALID: runAttempt must be a positive safe integer');
@@ -189,8 +189,10 @@ export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = fals
   function onAttemptEvent(event) {
     if (sealed) { markUnavailable('AUDIT_EVENT_INVALID'); return; }
     try {
-      validateAttemptEvent(event, boundRunAttemptId, catalog, appliedRoute);
-      appendFileSync(path, `${JSON.stringify(event)}\n`, { mode: 0o600, flag: 'a' });
+      const stamped = Number.isSafeInteger(batchIndex) && batchIndex > 0 && batchIndex <= 100
+        ? { ...event, batch_index: batchIndex } : event;
+      validateAttemptEvent(stamped, boundRunAttemptId, catalog, appliedRoute);
+      appendFileSync(path, `${JSON.stringify(stamped)}\n`, { mode: 0o600, flag: 'a' });
       chmodSync(path, 0o600);
     } catch (error) {
       markUnavailable(error instanceof Error && error.message === 'AUDIT_MODEL_NOT_CERTIFIED' ? error.message : 'AUDIT_EVENT_INVALID');
