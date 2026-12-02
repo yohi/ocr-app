@@ -6,7 +6,10 @@ test('runs every batch and merges findings once', async () => {
   const seen = [];
   const result = await runBatchedReview({
     context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }], diff: '' },
-    batches: [{ files: ['a.mjs'], diff: 'A' }, { files: ['b.mjs'], diff: 'B' }],
+    batches: [
+      { files: ['a.mjs'], diff: 'A', diffPresent: true },
+      { files: ['b.mjs'], diff: 'B', diffPresent: true },
+    ],
     evidenceByBatch: ['', ''],
     invokeBatch: async batch => {
       seen.push(batch.files);
@@ -17,6 +20,13 @@ test('runs every batch and merges findings once', async () => {
   assert.equal(seen.length, 2);
   assert.equal(result.findings.length, 2);
   assert.equal(result.coverage, 1);
+});
+
+test('more than 100 batches fails closed', async () => {
+  await assert.rejects(() => runBatchedReview({
+    context: { reviewable_files: [] }, batches: Array.from({ length: 101 }, (_, index) => ({ files: [], diff: '', index })),
+    evidenceByBatch: [], invokeBatch: async () => ({ status: 'success' }), writeResult: () => {},
+  }), /BATCH_INDEX_OVERFLOW/);
 });
 
 test('empty reviewable set is skipped without invoking any batch', async () => {
@@ -36,7 +46,7 @@ test('a failed batch fails the whole review and writes one result', async () => 
   let writes = 0;
   const result = await runBatchedReview({
     context: { reviewable_files: [{ path: 'a.mjs' }], diff: '' },
-    batches: [{ files: ['a.mjs'], diff: 'A' }],
+    batches: [{ files: ['a.mjs'], diff: 'A', diffPresent: true }],
     evidenceByBatch: [''],
     invokeBatch: async () => ({ status: 'failed', coverage: 0, findings: [], message: 'REVIEW_INPUT_INCOMPLETE' }),
     writeResult: () => { writes += 1; },

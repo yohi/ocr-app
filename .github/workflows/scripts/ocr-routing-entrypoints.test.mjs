@@ -11,6 +11,9 @@ import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
 import { parseAuditDiagnostic, parseHostDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } from './ocr-public-failure.mjs';
+import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
+import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
+import { buildBatchEvidence } from './ocr-structural-context.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
 
@@ -117,6 +120,9 @@ function fixture(count = 1) {
     'load-review-certification.mjs': { createRoutingEvidenceReader: () => () => Buffer.from('evidence'),
       readInstalledCliIdentity: () => ({ binarySha256: 'e'.repeat(64) }) },
     'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode },
+    'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
+    'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
+    'ocr-structural-context.mjs': { buildBatchEvidence },
     'evaluate-routing-publish.mjs': { evaluatePublishEligibility },
     'update-check-run.mjs': checkRun,
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,

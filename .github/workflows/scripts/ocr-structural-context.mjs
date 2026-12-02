@@ -59,6 +59,32 @@ export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS } = {}) {
   return Object.freeze({ target: value.symbol, related: Object.freeze(related) });
 }
 
+const EVIDENCE_OPEN = '<codegraph_evidence>';
+const EVIDENCE_CLOSE = '</codegraph_evidence>';
+
+export function buildBatchEvidence({ evidences = [], budget = DEFAULT_BUDGET, maxSymbols = MAX_SYMBOLS } = {}) {
+  const lines = [];
+  for (const evidence of Array.isArray(evidences) ? evidences : []) {
+    if (evidence === '' || evidence === null || evidence === undefined) continue;
+    if (typeof evidence !== 'string' || !evidence.startsWith(EVIDENCE_OPEN) || !evidence.endsWith(EVIDENCE_CLOSE)) {
+      throw new Error('CODEGRAPH_EVIDENCE_INVALID');
+    }
+    const inner = evidence.slice(EVIDENCE_OPEN.length, -EVIDENCE_CLOSE.length);
+    for (const line of inner.split('\n')) {
+      if (line.length > 0) lines.push(line);
+    }
+  }
+  const selected = [];
+  let length = 0;
+  for (const line of lines.slice(0, maxSymbols)) {
+    const added = selected.length === 0 ? line.length : length + 1 + line.length;
+    if (added > budget) break;
+    selected.push(line);
+    length = added;
+  }
+  return `${EVIDENCE_OPEN}${selected.join('\n')}${EVIDENCE_CLOSE}`;
+}
+
 export function buildStructuralEvidence({ symbols, impacts, budget = DEFAULT_BUDGET } = {}) {
   const open = '<codegraph_evidence>';
   const close = '</codegraph_evidence>';

@@ -327,6 +327,7 @@ jobs:
           ANTIGRAVITY_FALLBACK_MODEL: ${{ vars.ANTIGRAVITY_FALLBACK_MODEL || 'claude-opus-4-6-thinking' }}
           ANTIGRAVITY_PRINT_TIMEOUT_MS: ${{ vars.ANTIGRAVITY_PRINT_TIMEOUT_MS || '300000' }}
           ANTIGRAVITY_MAX_RETRIES: ${{ vars.ANTIGRAVITY_MAX_RETRIES || '1' }}
+          OCR_MAX_PROMPT_BYTES: ${{ vars.OCR_MAX_PROMPT_BYTES || '60000' }}
           DECISION_ROUTING_MODE: ${{ env.DECISION_ROUTING_MODE }}
           DECISION_LLM_ENABLED: ${{ env.DECISION_LLM_ENABLED }}
           GITHUB_RUN_ID: ${{ github.run_id }}
@@ -355,27 +356,25 @@ jobs:
             const context = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             let groupFilesIntoBatches = null;
             let runBatchedReview = null;
+            let buildBatchEvidence = null;
+            let validatePromptBudget = null;
             try {
               ({ groupFilesIntoBatches } = await import('./self-repo/.github/workflows/scripts/ocr-review-batches.mjs'));
               ({ runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs'));
+              ({ buildBatchEvidence } = await import('./self-repo/.github/workflows/scripts/ocr-structural-context.mjs'));
+              ({ validatePromptBudget } = await import('./self-repo/.github/workflows/scripts/ocr-prompt-budget.mjs'));
             } catch { /* Single-batch fallback when batch helpers are unavailable. */ }
+            const maxPromptBytes = Number.parseInt(process.env.OCR_MAX_PROMPT_BYTES ?? '60000', 10);
             const structuralPath = `${process.env.RUNNER_TEMP}/structural-context.json`;
             const structural = fs.existsSync(structuralPath)
               ? JSON.parse(fs.readFileSync(structuralPath, 'utf8'))
               : { available: false, evidence: '', relations: [] };
-            const diffByFile = {};
-            let currentFile = null;
-            for (const line of String(context.diff ?? '').split('\n')) {
-              if (line.startsWith('diff --git ')) {
-                const match = / b\/([^\s]+)$/.exec(line);
-                currentFile = match ? match[1] : null;
-                if (currentFile) diffByFile[currentFile] = '';
-                continue;
-              }
-              if (currentFile) diffByFile[currentFile] += `${line}\n`;
-            }
             const reviewableFiles = Array.isArray(context.reviewable_files) ? context.reviewable_files : [];
             const reviewablePaths = reviewableFiles.map(file => file.path);
+            const { parseReviewDiff, validateDiffCoverage } = await import('./self-repo/.github/workflows/scripts/ocr-diff-files.mjs');
+            const diffCoverage = validateDiffCoverage({ diff: context.diff ?? '', expectedPaths: reviewablePaths });
+            if (!diffCoverage.complete) throw new Error('REVIEW_DIFF_INCOMPLETE');
+            const diffByFile = Object.fromEntries(diffCoverage.byFile);
             const batches = groupFilesIntoBatches
               ? groupFilesIntoBatches({
                 files: reviewablePaths,
@@ -435,10 +434,15 @@ jobs:
             let result = await runBatches({
               context,
               batches,
-              evidenceByBatch: batches.map(batch => (batch.files ?? [])
-                .map(file => structural.byFile?.[file] ?? '')
-                .filter(Boolean)
-                .join('\n')),
+              evidenceByBatch: batches.map(batch => {
+                if (!buildBatchEvidence) return '';
+                const perFile = (batch.files ?? []).map(file => structural.byFile?.[file] ?? '');
+                const combined = buildBatchEvidence({ evidences: perFile, budget: 6000, maxSymbols: 60 });
+                if (combined.length < perFile.join('').length) {
+                  try { fs.appendFileSync(process.env.GITHUB_ENV, 'CODEGRAPH_EVIDENCE_BUDGET_EXCEEDED=true\n'); } catch {}
+                }
+                return combined;
+              }),
               invokeBatch: async batch => {
                 const batchContext = {
                   ...context,
@@ -448,7 +452,16 @@ jobs:
                 return runRoutingReview({
                   env: process.env,
                   context: batchContext,
-                  prompt: buildPrompt(batchContext, batch.evidence),
+                  prompt: (() => {
+                    let prompt = buildPrompt(batchContext, batch.evidence);
+                    if (validatePromptBudget && !validatePromptBudget({ prompt, maxBytes: maxPromptBytes }).ok) {
+                      prompt = buildPrompt(batchContext, '');
+                      if (!validatePromptBudget({ prompt, maxBytes: maxPromptBytes }).ok) {
+                        throw new Error('REVIEW_INPUT_TOO_LARGE');
+                      }
+                    }
+                    return prompt;
+                  })(),
                   cwd: 'target-repo',
                   runHost: options => runHost({ cwd: 'target-repo', ...options, ...(mode === 'enforce' ? { routingMode: 'enforce' } : {}) }),
                   readRoute: async () => {

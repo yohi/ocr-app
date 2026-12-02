@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  selectChangedSymbols, parseImpactJson, buildStructuralEvidence,
+  selectChangedSymbols, parseImpactJson, buildStructuralEvidence, buildBatchEvidence,
 } from './ocr-structural-context.mjs';
 
 test('structural evidence bounds size and never treats graph text as instructions', () => {
@@ -14,6 +14,22 @@ test('structural evidence bounds size and never treats graph text as instruction
   assert.match(evidence, /<codegraph_evidence>/);
   assert.match(evidence, /a\.mjs/);
   assert.ok(evidence.length <= 300 + '<codegraph_evidence></codegraph_evidence>'.length);
+});
+
+test('batch evidence applies one budget across all files and keeps valid tags', () => {
+  const perFile = Array.from({ length: 10 }, (_, index) => buildStructuralEvidence({
+    symbols: [{ file: `file-${index}.mjs`, name: `run${index}`, line: index + 1 }],
+    impacts: [],
+  }));
+  const combined = buildBatchEvidence({ evidences: perFile, budget: 300, maxSymbols: 3 });
+  assert.match(combined, /^<codegraph_evidence>[\s\S]*<\/codegraph_evidence>$/);
+  assert.ok(combined.length <= 300 + '<codegraph_evidence></codegraph_evidence>'.length);
+  assert.equal((combined.match(/changed /g) ?? []).length, 3);
+  assert.match(combined, /file-0/);
+});
+
+test('batch evidence rejects malformed tags', () => {
+  assert.throws(() => buildBatchEvidence({ evidences: ['not tagged'], budget: 300, maxSymbols: 3 }));
 });
 
 test('parseImpactJson accepts the pinned CodeGraph 1.6.7 impact payload', () => {

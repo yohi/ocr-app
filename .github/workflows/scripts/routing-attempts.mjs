@@ -92,34 +92,55 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   const terminal = advisory ? selectedRoute.terminal_model_id : null;
   if (advisory && (typeof terminal !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(terminal))) invalid();
   if (!advisory && selectedRoute.terminal_model_id != null) invalid();
-  const attemptedModels = order.completed.map(event => event.model);
-  let prior = 0;
-  let inTerminal = false;
-  const seenStandard = new Set();
-  const available = certifiedBundle?.evidence?.cli_available_models;
-  for (const model of attemptedModels) {
-    const index = allowed.indexOf(model);
-    // The final default is permitted only after the normal fallback chain,
-    // only in off+Decision mode, and never as a model not pinned in the catalog.
-    if (!inTerminal && index < prior && advisory && model === terminal &&
-        prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
-    if (!inTerminal && index === -1 && advisory && model === terminal &&
-        prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
-    if (inTerminal ? model !== terminal : index < prior) invalid();
-    if (!inTerminal) { prior = index; seenStandard.add(index); }
-    if (certifiedBundle && (!Array.isArray(available) || !available.includes(model))) invalid();
-    const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
-    const required = selectedRoute.selected_strategy ?? selectedRoute.proposed_strategy;
-    if ((!entry && certifiedBundle) ||
-        (inTerminal && (!entry || entry.certification_status !== 'certified')) ||
-        (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required])) invalid();
-    if (inTerminal) {
-      const evidence = certifiedBundle?.evidence;
-      const matches = evidence?.index?.certifications?.filter(ref => `sha256:${ref.sha256}` === entry.certification_reference) ?? [];
-      if (matches.length !== 1 || !Array.isArray(evidence?.revokedRefs)
-        || evidence.revokedRefs.includes(matches[0].approval_ref)
-        || evidence.revokedRefs.includes(evidence.index?.cli_inventory?.approval_ref)) invalid();
-    }
+  const groups = new Map();
+  for (const event of attempts) {
+    if (event?.batch_index !== undefined && (!Number.isSafeInteger(event.batch_index)
+      || event.batch_index < 1 || event.batch_index > 100)) invalid();
+    const batch = event?.batch_index ?? 1;
+    if (!groups.has(batch)) groups.set(batch, []);
+    groups.get(batch).push(event);
   }
-  return { attemptedModels, successModel: order.success?.model ?? null };
+  const indices = [...groups.keys()].sort((left, right) => left - right);
+  if (indices.some((index, position) => index !== position + 1)) invalid();
+  const batchOrders = [...groups.values()].map(group => validateAttemptOrder(group, null, false, true));
+  const available = certifiedBundle?.evidence?.cli_available_models;
+  const required = selectedRoute.selected_strategy ?? selectedRoute.proposed_strategy;
+  const validateSequence = models => {
+    let prior = 0;
+    let inTerminal = false;
+    const seenStandard = new Set();
+    for (const model of models) {
+      const index = allowed.indexOf(model);
+      // The final default is permitted only after the normal fallback chain,
+      // only in off+Decision mode, and never as a model not pinned in the catalog.
+      if (!inTerminal && index < prior && advisory && model === terminal &&
+          prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
+      if (!inTerminal && index === -1 && advisory && model === terminal &&
+          prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
+      if (inTerminal ? model !== terminal : index < prior) invalid();
+      if (!inTerminal) { prior = index; seenStandard.add(index); }
+      if (certifiedBundle && (!Array.isArray(available) || !available.includes(model))) invalid();
+      const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
+      if ((!entry && certifiedBundle) ||
+          (inTerminal && (!entry || entry.certification_status !== 'certified')) ||
+          (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required])) invalid();
+      if (inTerminal) {
+        const evidence = certifiedBundle?.evidence;
+        const matches = evidence?.index?.certifications?.filter(ref => `sha256:${ref.sha256}` === entry.certification_reference) ?? [];
+        if (matches.length !== 1 || !Array.isArray(evidence?.revokedRefs)
+          || evidence.revokedRefs.includes(matches[0].approval_ref)
+          || evidence.revokedRefs.includes(evidence.index?.cli_inventory?.approval_ref)) invalid();
+      }
+    }
+  };
+  for (const batchOrder of batchOrders) validateSequence(batchOrder.completed.map(event => event.model));
+  const attemptedModels = batchOrders.flatMap(order => order.completed.map(event => event.model));
+  const successModels = [...new Set(batchOrders.map(order => order.success?.model).filter(Boolean))];
+  const result = {
+    attemptedModels,
+    successModel: successModels.length === 1 ? successModels[0] : null,
+  };
+  // Additive, non-enumerable: legacy deep-equality contracts keep their shape.
+  Object.defineProperty(result, 'successModels', { value: successModels, enumerable: false });
+  return result;
 }

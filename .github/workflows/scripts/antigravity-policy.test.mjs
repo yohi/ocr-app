@@ -225,4 +225,6 @@ test('each batch receives its own structural evidence and a one-based batch inde
   assert.match(host, /buildPrompt\(batchContext, batch\.evidence\)/);
   assert.match(host, /evidenceByBatch: batches\.map/);
   assert.match(host, /batchIndex: batch\.index \+ 1/);
+  assert.match(host, /validatePromptBudget\(\{ prompt, maxBytes: maxPromptBytes \}\)/);
+  assert.match(host, /CODEGRAPH_EVIDENCE_BUDGET_EXCEEDED/);
 });

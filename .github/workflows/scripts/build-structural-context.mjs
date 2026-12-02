@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import {
   selectChangedSymbols, parseImpactJson, buildStructuralEvidence,
 } from './ocr-structural-context.mjs';
+import { parseReviewDiff } from './ocr-diff-files.mjs';
 
 const MAX_FILES = 60;
 const SAFE_SYMBOL = /^[A-Za-z0-9_$#.\-]{1,128}$/;
@@ -14,19 +15,15 @@ function safePath(value) {
 
 export function hunksFromDiff(diff) {
   const hunks = [];
-  let currentFile = '';
-  for (const line of String(diff ?? '').split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      const match = / b\/([^\s]+)$/.exec(line);
-      currentFile = match ? match[1] : '';
-      continue;
+  for (const segment of parseReviewDiff(diff).segments) {
+    for (const line of segment.lines) {
+      if (!line.startsWith('@@ ') || !safePath(segment.path)) continue;
+      const match = / \+(\d+)(?:,(\d+))?/.exec(line);
+      if (!match) continue;
+      const startLine = Number(match[1]);
+      const count = match[2] === undefined ? 1 : Number(match[2]);
+      hunks.push({ file: segment.path, startLine, endLine: startLine + Math.max(0, count - 1) });
     }
-    if (!line.startsWith('@@ ') || !safePath(currentFile)) continue;
-    const match = / \+(\d+)(?:,(\d+))?/.exec(line);
-    if (!match) continue;
-    const startLine = Number(match[1]);
-    const count = match[2] === undefined ? 1 : Number(match[2]);
-    hunks.push({ file: currentFile, startLine, endLine: startLine + Math.max(0, count - 1) });
   }
   return hunks;
 }
