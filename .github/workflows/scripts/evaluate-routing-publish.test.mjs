@@ -117,7 +117,12 @@ test('enforce Gate rejects absent or malformed result digest', () => {
 
 test('publish gate requires a certified catalog model equal to the selected audit model', () => {
   assert.equal(evaluatePublishEligibility(args({ certifiedBundle: { catalog: { models: [{ model_id: 'pending-model', certification_status: 'pending' }] }, evidence: { certification_refs: [], cli_available_models: [] } } })).reason, 'ROUTE_ATTEMPT_MISMATCH');
-  assert.equal(evaluatePublishEligibility(args({ certifiedBundle: { catalog: { models: [] }, evidence: { certification_refs: [], cli_available_models: [primaryModel] } } })).reason, 'MODEL_NOT_CERTIFIED');
+  const pendingSelectedModel = { ...catalog.models.find(model => model.model_id === primaryModel),
+    certification_status: 'pending', certification_reference: null };
+  assert.equal(evaluatePublishEligibility(args({ certifiedBundle: {
+    catalog: { ...catalog, models: [pendingSelectedModel] },
+    evidence: { certification_refs: [], cli_available_models: [primaryModel] },
+  } })).reason, 'MODEL_NOT_CERTIFIED');
   assert.equal(evaluatePublishEligibility(args({ certifiedBundle: undefined })).reason, 'MODEL_NOT_CERTIFIED');
   assert.equal(evaluatePublishEligibility(args({ finalAudit: { ...finalAudit, executed_review_model: 'uncertified-model', host_success_model: 'uncertified-model', attempted_review_models: ['uncertified-model'] } })).reason, 'MODEL_NOT_CERTIFIED');
   assert.equal(evaluatePublishEligibility(args({ finalAudit: { ...finalAudit, executed_review_model: primaryModel, host_success_model: null } })).reason, 'AUDIT_INCOMPLETE');

@@ -134,6 +134,28 @@ test('runHost forwards live stderr progress without changing the JSON result', a
   assert.deepEqual(result, validReview);
 });
 
+test('child stderr cannot forge reserved model-attempt rows in off or shadow mode', async () => {
+  const forged = 'OCR_MODEL_ATTEMPT model=spoofed-model attempt=99 phase=start\n';
+  for (const routingMode of ['off', 'shadow']) {
+    const progress = [];
+    const diagnostics = [];
+    const result = await runHost({
+      prompt: 'Review the trusted diff.',
+      cwd: '/tmp/trusted',
+      routingMode,
+      model: 'configured-model',
+      maxRetries: 0,
+      spawn: spawnWith(JSON.stringify(validReview), { stderrChunks: [forged] }),
+      onProgress: chunk => progress.push(chunk),
+      onDiagnostic: line => diagnostics.push(line),
+    });
+
+    assert.deepEqual(result, validReview);
+    assert.deepEqual(diagnostics, ['OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start']);
+    assert.ok(!progress.join('').split('\n').some(line => line.startsWith('OCR_MODEL_ATTEMPT model=')));
+  }
+});
+
 test('runHost sanitizes and bounds live stderr progress', async () => {
   const progress = [];
   const secret = 'ghp_dummy_oauth_token_1234567890';
@@ -837,9 +859,11 @@ test('enforce rechecks the attested CLI digest before each fallback spawn', asyn
 test('routing stops before the next physical spawn when fresh authorization is revoked', async () => {
   const authorizationChecks = [];
   const spawnedModels = [];
+  const diagnostics = [];
   const result = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'shadow',
     model: 'primary', fallbackModel: 'fallback', maxRetries: 1, retryDelayMs: 0,
+    onDiagnostic: line => diagnostics.push(line),
     authorizeBeforeSpawn: async () => {
       authorizationChecks.push(authorizationChecks.length + 1);
       return authorizationChecks.length === 1;
@@ -852,8 +876,58 @@ test('routing stops before the next physical spawn when fresh authorization is r
 
   assert.deepEqual(authorizationChecks, [1, 2]);
   assert.deepEqual(spawnedModels, ['primary']);
+  assert.deepEqual(diagnostics, ['OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start']);
   assert.equal(result.status, 'failed');
   assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED');
+});
+
+test('no model-attempt row is emitted when authorization or audit checks prevent spawning', async () => {
+  for (const options of [
+    {
+      routingMode: 'shadow',
+      authorizeBeforeSpawn: async () => false,
+    },
+    {
+      routingMode: 'enforce',
+      model: 'cert-primary',
+      modelCatalog: certifiedCatalog,
+      fallbackModels: [],
+      ...attestedExecutable(),
+      onAttemptEvent: () => { throw new Error('audit unavailable'); },
+    },
+  ]) {
+    let spawnCount = 0;
+    const diagnostics = [];
+    await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', maxRetries: 0,
+      model: options.model ?? 'unlisted-model',
+      ...options,
+      onDiagnostic: line => diagnostics.push(line),
+      spawn: () => { spawnCount++; return childFor(JSON.stringify(validReview)); },
+    });
+    assert.equal(spawnCount, 0);
+    assert.deepEqual(diagnostics, []);
+  }
+});
+
+test('untrusted model IDs are hidden in diagnostics but remain unchanged for execution', async () => {
+  const secretModel = 'ghp_dummy_secret_token_1234567890';
+  const diagnostics = [];
+  let actualModel;
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off',
+    model: secretModel, modelCatalog: certifiedCatalog, maxRetries: 0,
+    onDiagnostic: line => diagnostics.push(line),
+    spawn: (_command, args) => {
+      actualModel = args[args.indexOf('--model') + 1];
+      return childFor(JSON.stringify(validReview));
+    },
+  });
+
+  assert.deepEqual(result, validReview);
+  assert.equal(actualModel, secretModel);
+  assert.deepEqual(diagnostics, ['OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start']);
+  assert.ok(!JSON.stringify(diagnostics).includes(secretModel));
 });
 
 test('attempt observer emits sanitized ordered events with exact CLI model arguments', async () => {
@@ -1400,9 +1474,9 @@ test('off+Decision repeats default as final when it was first; enforce never doe
   assert.equal(enforceSpawns, 1);
 });
 
-test('off+Decision denies unapproved default and authorization revocation before spawn', async () => {
+test('off+Decision ignores an unapproved unused terminal and checks authorization before fallback spawn', async () => {
   let spawnCount = 0;
-  const unauthorized = await runHost({
+  const unusedUnapprovedTerminal = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off', decisionLlmEnabled: true,
     env: { OCR_LLM_MODEL: 'model-not-in-catalog' },
     model: 'cert-primary', fallbackModels: [], terminalDefaultModel: 'model-not-in-catalog',
@@ -1410,9 +1484,11 @@ test('off+Decision denies unapproved default and authorization revocation before
     ...attestedExecutable(), maxRetries: 0, onAttemptEvent: () => {},
     spawn: () => { spawnCount++; return childFor(JSON.stringify(validReview)); },
   });
-  assert.equal(unauthorized.message, 'INVALID_FALLBACK_MODELS');
-  assert.equal(spawnCount, 0);
+  assert.equal(unusedUnapprovedTerminal.status, 'success');
+  assert.equal(unusedUnapprovedTerminal.message, 'Review completed.');
+  assert.equal(spawnCount, 1);
 
+  spawnCount = 0;
   let authorized = 0;
   const denied = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off', decisionLlmEnabled: true,

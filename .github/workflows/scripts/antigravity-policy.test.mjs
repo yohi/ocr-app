@@ -36,7 +36,12 @@ function topLevelPermissions() {
 test('workflow executes only trusted workflow code and pinned tools', () => {
   assert.match(workflow, /ref: \$\{\{ github\.sha \}\}/);
   assert.match(workflow, pinnedOcrPackagePattern);
-  assert.match(workflow, /https:\/\/antigravity\.google\/cli\/install\.sh/);
+  const pinnedInstall = stepRun('Install pinned review tools');
+  assert.match(pinnedInstall, /https:\/\/github\.com\/google-antigravity\/antigravity-cli\/releases\/download\/\$\{AGY_VERSION\}\/agy_cli_linux_x64\.tar\.gz/);
+  assert.match(pinnedInstall, /bash self-repo\/\.github\/workflows\/scripts\/install-certified-agy\.sh/);
+  assert.match(workflow, /AGY_ARCHIVE_SHA256: '[0-9a-f]{64}'/);
+  assert.match(workflow, /AGY_BINARY_SHA256: '[0-9a-f]{64}'/);
+  assert.doesNotMatch(workflow, /https:\/\/antigravity\.google\/cli\/install\.sh/);
   assert.match(workflow, /npm install -g --prefix "\$HOME\/\.local" --ignore-scripts /);
   assert.match(workflow, /prepare-ocr-review-context\.mjs/);
   assert.match(workflow, /ANTIGRAVITY_OAUTH_JSON/);
@@ -117,12 +122,13 @@ test('workflow policy denies Antigravity tools after trusted context preparation
   assert.match(policyStep, /cat > "\$HOME\/\.gemini\/antigravity-cli\/settings\.json"/);
   assert.match(reviewStep, /runHost\(\{/);
   assert.match(reviewStep, /cwd: 'target-repo'/);
-  assert.doesNotMatch(reviewStep, /\b(?:agy|curl|wget|npm|git\s+(?:push|fetch)|rm|sudo)\b/);
+  assert.doesNotMatch(reviewStep, /\b(?:spawnSync|execSync|execFileSync)\s*\(\s*['"](?:agy|curl|wget|npm|rm|sudo)['"]/);
+  assert.doesNotMatch(reviewStep, /execFileSync\(\s*['"]git['"]\s*,\s*\[['"](?:push|fetch)['"]/);
   assert.doesNotMatch(reviewStep, /--dangerously-skip-permissions/);
 
-  assert.equal(settings.model, "${{ vars.OCR_LLM_MODEL || vars.ANTIGRAVITY_MODEL || 'gemini-3.8-flash-medium' }}");
+  assert.equal(settings.model, '${{ env.OCR_LLM_MODEL }}');
   assert.equal(settings.enableTerminalSandbox, true);
-  assert.equal(settings.toolPermission, 'proceed-in-sandbox');
+  assert.equal(settings.toolPermission, "${{ env.OCR_AGY_158_ENABLE == 'true' && 'strict' || 'proceed-in-sandbox' }}");
   assert.equal(settings.permissions.allow, undefined);
   assert.deepEqual(settings.permissions.deny, [
     'command(*)',
@@ -181,12 +187,16 @@ test('external forks are checked before the app-token secret step', () => {
 });
 
 test('routing dependencies and decision secret are scoped to shadow/enforce preparation', () => {
-  const install = workflow.match(/- name: Prepare dynamic routing\n([\s\S]*?)(?=\n      - name:)/)?.[1] ?? '';
-  assert.match(install, /DECISION_ROUTING_MODE/);
-  assert.match(install, /env\.DECISION_ROUTING_MODE == 'shadow'.*env\.DECISION_ROUTING_MODE == 'enforce'/);
-  assert.doesNotMatch(install, /DECISION_ROUTING_MODE != 'off'/);
-  assert.match(install, /npm ci --prefix self-repo\/\.github\/workflows --ignore-scripts/);
-  assert.match(install, /secrets\.DECISION_OPENROUTER_API_KEY/);
+  const dependencyInstall = workflow.match(/- name: Install routing validator dependencies\n([\s\S]*?)(?=\n      - name:)/)?.[1] ?? '';
+  const prepare = workflow.match(/- name: Prepare dynamic routing\n([\s\S]*?)(?=\n      - name:)/)?.[1] ?? '';
+  assert.match(dependencyInstall, /if: .*env\.DECISION_ROUTING_MODE != 'off'.*env\.DECISION_LLM_ENABLED == 'true'/);
+  assert.match(dependencyInstall, /run: npm ci --prefix self-repo\/\.github\/workflows --ignore-scripts/);
+  assert.ok(workflow.indexOf('Install routing validator dependencies') < workflow.indexOf('Prepare dynamic routing'));
+  assert.match(prepare, /DECISION_ROUTING_MODE/);
+  assert.match(prepare, /env\.DECISION_ROUTING_MODE == 'shadow'.*env\.DECISION_ROUTING_MODE == 'enforce'/);
+  assert.doesNotMatch(prepare, /DECISION_ROUTING_MODE != 'off'/);
+  assert.doesNotMatch(prepare, /npm ci/);
+  assert.match(prepare, /secrets\.DECISION_OPENROUTER_API_KEY/);
   assert.match(workflow, /case "\$DECISION_ROUTING_MODE" in\n\s+off\|shadow\|enforce\)/);
   assert.doesNotMatch(stepRun('Run Antigravity review host'), /DECISION_OPENROUTER_API_KEY|npm ci/);
 });

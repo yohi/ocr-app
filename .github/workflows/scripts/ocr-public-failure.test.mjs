@@ -45,7 +45,7 @@ test('host diagnosis exposes stage, reason and bounded exit code without raw tex
   assert.match(detail, /CLIプロセス異常終了/);
   assert.match(detail, /終了コードが0ではありません/);
   assert.match(detail, /終了コード:.*17/);
-  assert.match(detail, /記録された試行: 2/);
+  assert.match(detail, /\*\*記録された試行:\*\* 2/);
 });
 
 test('host JSON parsing failure is distinguishable from credentials or API key failures', () => {
