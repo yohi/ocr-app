@@ -6,13 +6,16 @@ import { join } from 'node:path';
 import test, { mock } from 'node:test';
 import { createHash } from 'node:crypto';
 import { hashRoutingSourceManifest } from './routing-authorization.mjs';
+import { canonicalizeReviewModelCatalog, reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 import {
   createRunBindingFromEnv, loadRouteFromFile, readSelectedReviewRoute,
   serializeSelectedReviewRoute, writeSelectedReviewRoute, prepareRoutingStep,
 } from './prepare-review-routing.mjs';
 
 const env = mode => ({ GITHUB_RUN_ID: '9007199254740993', GITHUB_RUN_ATTEMPT: '2', COMMIT_SHA: 'a'.repeat(40), DECISION_ROUTING_MODE: mode,
-  GITHUB_REPOSITORY: 'central-org/central-repo' });
+  GITHUB_REPOSITORY: 'central-org/central-repo',
+  OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalogFixture),
+  OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalogFixture) });
 const binding = () => createRunBindingFromEnv(env('shadow'));
 const preparation = () => ({
   route: { status: 'degraded', reviewableCount: 2, selectedStrategy: null, proposedStrategy: 'deep', selectedReviewModel: null, fallbackModels: [], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
@@ -45,7 +48,7 @@ const egressPolicyFs = overrides => ({ ...fs, ...overrides,
 });
 function trustedInputs(mode, digests = {}) {
   const policySha256 = digests.policySha256 ?? `sha256:${'b'.repeat(64)}`;
-  const catalogSha256 = digests.catalogSha256 ?? `sha256:${'c'.repeat(64)}`;
+  const catalogSha256 = digests.catalogSha256 ?? reviewModelCatalogSha256(catalogFixture);
   const sourceManifestSha256 = digests.sourceManifestSha256 ?? `sha256:${'d'.repeat(64)}`;
   const kinds = ['owner_operation', 'security', 'audit_operation', ...(mode === 'enforce' ? ['g1', 'g2', 'g3', 'g4'] : ['g1'])];
   const operationalDossiers = {};
@@ -108,6 +111,7 @@ function certificationFixture(digests) {
   trust.index = { schema_version: '1', certifications,
     cli_inventory: { path: 'inventory.json', sha256: hash(inventoryBytes), approval_ref: 'OWNER-CLI' } };
   trust.catalog = catalog;
+  trust.catalogSha256 = reviewModelCatalogSha256(catalog);
   trust.readEvidence = path => {
     const bytes = evidence.get(path);
     if (!bytes) throw new Error('missing evidence');
@@ -245,6 +249,21 @@ test('off mode performs no routing I/O or network request', async () => {
   assert.equal(networkCalls, 0);
 });
 
+test('routing preparation fails closed when catalog Variables are missing', async () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-catalog-missing-'));
+  const environment = { ...env('shadow'), RUNNER_TEMP: runTemp, TARGET_REPO: 'owner/repo', GITHUB_TOKEN: 'test-token' };
+  delete environment.OCR_REVIEW_MODEL_CATALOG_JSON;
+  delete environment.OCR_REVIEW_MODEL_CATALOG_SHA256;
+  try {
+    await assert.rejects(prepareRoutingStep({
+      env: environment,
+      fetchRepoIdentity: async () => ({ id: 1, full_name: 'owner/repo' }),
+    }), { code: 'REVIEW_MODEL_CATALOG_CONFIG_MISSING' });
+  } finally {
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+});
+
 test('off mode with the global flag uses pinned allowlisted models despite expired approvals', async () => {
   const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-global-opt-in-'));
   const fixture = certificationFixture();
@@ -308,10 +327,11 @@ for (const mode of ['shadow', 'enforce']) {
     let identityGets = 0;
     try {
       const environment = { ...env(mode), RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: 'owner/repo', GITHUB_TOKEN: 'test-token' };
+      const trust = trustedInputs(mode);
       writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [] }));
       const result = await prepareRoutingStep({
         env: environment,
-        trustedInputs: { ...trustedInputs(mode), readEvidence: () => { evidenceReads++; throw new Error('unexpected evidence read'); } },
+        trustedInputs: { ...trust, readEvidence: () => { evidenceReads++; throw new Error('unexpected evidence read'); } },
         now: () => '2026-01-01T00:00:00.000Z',
         readCliIdentity: () => { cliLookups++; throw new Error('unexpected CLI lookup'); },
         fetchRepoIdentity: async () => { identityGets++; return { id: 1, full_name: 'owner/repo' }; },
@@ -337,6 +357,10 @@ for (const mode of ['shadow', 'enforce']) {
       assert.equal(existsSync(join(runTemp, 'ocr-routing', 'decision.json')), true);
       assert.equal(statSync(join(runTemp, 'ocr-selected-route.json')).mode & 0o777, 0o600);
       assert.equal(statSync(join(runTemp, 'ocr-routing', 'decision.json')).mode & 0o777, 0o600);
+      const snapshot = readFileSync(join(runTemp, 'ocr-routing', 'review-model-catalog.json'), 'utf8');
+      assert.equal(snapshot, canonicalizeReviewModelCatalog(trust.catalog));
+      assert.equal(reviewModelCatalogSha256(JSON.parse(snapshot)), trust.catalogSha256);
+      assert.equal(statSync(join(runTemp, 'ocr-routing', 'review-model-catalog.json')).mode & 0o777, 0o600);
       assert.equal(JSON.parse(readFileSync(join(runTemp, 'ocr-routing-state.json'), 'utf8')).owner_approval_ref, null);
     } finally { rmSync(runTemp, { recursive: true, force: true }); }
   });
@@ -483,11 +507,11 @@ test('default enforce preparation loads and verifies evidence from central confi
     cli_inventory: { ...fixture.trust.index.cli_inventory, path: `routing-evidence/${fixture.trust.index.cli_inventory.path}` },
   };
   const pinnedRegistry = { schema_version: '1', approvals: [], activations: [], revoked_refs: [] };
-  createCentralCheckout(selfRepo, pinnedRegistry, { catalog: fixture.trust.catalog, index: certificationIndex,
+  createCentralCheckout(selfRepo, pinnedRegistry, { catalog: catalogFixture, index: certificationIndex,
     egressPolicy: allowedEgressPolicyFixture });
   const configRoot = join(selfRepo, '.github/workflows/config');
   const policySha256 = `sha256:${hash(readFileSync(join(configRoot, 'decision-egress-policy.json')))}`;
-  const catalogSha256 = `sha256:${hash(readFileSync(join(configRoot, 'review-model-catalog.json')))}`;
+  const catalogSha256 = reviewModelCatalogSha256(fixture.trust.catalog);
   const sourceManifestSha256 = hashRoutingSourceManifest({ trustedRoot: selfRepo,
     readFile: (path, root) => readFileSync(join(root, path)), listTrackedPaths: () => CENTRAL_MANIFEST_PATHS });
   const startup = trustedInputs('enforce', { policySha256, catalogSha256, sourceManifestSha256 });
@@ -499,6 +523,8 @@ test('default enforce preparation loads and verifies evidence from central confi
   const evidenceRoot = join(configRoot, 'routing-evidence');
   for (const [path, bytes] of fixture.evidence) writeFileSync(join(evidenceRoot, path), bytes);
   const environment = { ...env('enforce'), GITHUB_REPOSITORY: 'owner/repo', SELF_REPO_PATH: 'self-repo',
+    OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(fixture.trust.catalog),
+    OCR_REVIEW_MODEL_CATALOG_SHA256: catalogSha256,
     RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: 'owner/repo',
     GITHUB_TOKEN: 'target-app-token', CENTRAL_GITHUB_TOKEN: 'central-token', OPENROUTER_API_KEY: 'test-key' };
   writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));

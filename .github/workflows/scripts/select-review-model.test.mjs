@@ -4,6 +4,9 @@ import { readFileSync } from 'node:fs';
 import { selectReviewRoute } from './select-review-model.mjs';
 
 const pendingCatalog = JSON.parse(readFileSync(new URL('../config/review-model-catalog.json', import.meta.url), 'utf8'));
+const readConfig = name => readFileSync(new URL('../config/' + name, import.meta.url));
+const pinnedIndex = JSON.parse(readConfig('review-certification-index.json'));
+const pinnedInventory = JSON.parse(readConfig(pinnedIndex.cli_inventory.path));
 const certifiedCatalog = structuredClone(pendingCatalog);
 certifiedCatalog.models = certifiedCatalog.models.map(model => ({
   ...model,
@@ -152,25 +155,26 @@ test('off mode is rejected rather than invoking this workflow resolver', () => {
 
 test('off mode applies a valid decision only with the bound decision LLM opt-in', () => {
   const optedInBinding = { ...runBinding, mode: 'off', decisionLlmEnabled: true };
-  const pinnedCatalog = structuredClone(certifiedCatalog);
-  pinnedCatalog.models = pinnedCatalog.models.map((model, index) => ({
-    ...model, certification_reference: `sha256:${String(index + 1).padStart(64, '0')}`,
-  }));
-  const index = { cli_inventory: { approval_ref: 'OWNER-CLI' },
-    certifications: pinnedCatalog.models.map(model => ({
-      sha256: model.certification_reference.slice(7), approval_ref: `OWNER-${model.model_id}`,
-    })) };
-  const pinned = { catalog: pinnedCatalog, evidence: {
-    cliAvailableModels: pinnedCatalog.models.map(model => model.model_id), index, revokedRefs: [],
+  const pinned = { catalog: pendingCatalog, evidence: {
+    cliAvailableModels: pinnedInventory.models,
+    index: pinnedIndex,
+    revokedRefs: [],
+    inventorySha256: pinnedIndex.cli_inventory.sha256,
+    cliBinarySha256: pinnedInventory.cli_binary_sha256,
+    readEvidence: readConfig,
   } };
   const result = select({ mode: 'off', decisionLlmEnabled: true, runBinding: optedInBinding,
     features: { risk_floor: 'deep' }, decision: deepResult, certifiedCatalog: pinned });
   assert.equal(result.selectedStrategy, 'deep');
-  assert.equal(result.selectedReviewModel, pinnedCatalog.strategies.deep.preferred_model_id);
+  assert.equal(result.selectedReviewModel, pendingCatalog.strategies.deep.preferred_model_id);
   assert.throws(() => select({ mode: 'off', decisionLlmEnabled: false, runBinding: optedInBinding }), /routing_disabled/);
+  const primaryReference = pendingCatalog.models.find(model =>
+    model.model_id === pendingCatalog.strategies.deep.preferred_model_id).certification_reference;
+  const primaryApproval = pinnedIndex.certifications.find(entry =>
+    `sha256:${entry.sha256}` === primaryReference).approval_ref;
   assert.throws(() => select({ mode: 'off', decisionLlmEnabled: true, runBinding: optedInBinding,
     features: { risk_floor: 'deep' }, decision: deepResult,
-    certifiedCatalog: { ...pinned, evidence: { ...pinned.evidence, revokedRefs: ['OWNER-CLI'] } },
+    certifiedCatalog: { ...pinned, evidence: { ...pinned.evidence, revokedRefs: [primaryApproval] } },
   }), /review_model_unavailable/);
 });
 

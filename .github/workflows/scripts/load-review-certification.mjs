@@ -126,7 +126,21 @@ export function loadVerifiedCertification({ catalog, index, registry, repoIdenti
       || !active(inventory.observed_at, inventory.expires_at, now)) return certificationFailure();
     findApproval(registry, cliRef.approval_ref, 'cli_inventory', sha256(inventoryBytes), repoIdentity, now);
 
-    const verifiedCertificationRefs = index.certifications.map(entry => {
+    const activeCatalogModels = catalog.models.filter(model => model?.certification_status === 'certified');
+    const activeModelIds = new Set();
+    const verifiedCertificationRefs = activeCatalogModels.map(model => {
+      if (typeof model.model_id !== 'string' || !model.model_id
+        || activeModelIds.has(model.model_id)
+        || !['fast', 'deep'].includes(model.capability_tier)
+        || model.catalog_version !== catalog.catalog_version
+        || typeof model.certification_reference !== 'string'
+        || !/^sha256:[0-9a-f]{64}$/.test(model.certification_reference)) return certificationFailure();
+      activeModelIds.add(model.model_id);
+
+      const matchingEntries = index.certifications.filter(entry =>
+        `sha256:${entry.sha256}` === model.certification_reference);
+      if (matchingEntries.length !== 1) return certificationFailure();
+      const entry = matchingEntries[0];
       const bytes = readEvidenceBytes(entry.path, entry.sha256, readEvidence);
       const certification = parseJson(bytes);
       if (!exactObject(certification, CERTIFICATION_KEYS) || certification.schema_version !== '1'
@@ -139,10 +153,9 @@ export function loadVerifiedCertification({ catalog, index, registry, repoIdenti
         || !inventory.models.includes(certification.model_id)) return certificationFailure();
       findApproval(registry, entry.approval_ref, 'model', sha256(bytes), repoIdentity, now);
       findApproval(registry, null, 'model', certification.capability_evidence_sha256, repoIdentity, now);
-      const model = catalog.models.find(item => item.model_id === certification.model_id);
-      if (!model || model.capability_tier !== certification.capability_tier
+      if (model.model_id !== certification.model_id || model.capability_tier !== certification.capability_tier
         || certification.catalog_version !== catalog.catalog_version || model.catalog_version !== certification.catalog_version
-        || model.certification_status !== 'certified' || model.certification_reference !== `sha256:${sha256(bytes)}`) return certificationFailure();
+        || model.certification_reference !== `sha256:${sha256(bytes)}`) return certificationFailure();
       return {
         certification_reference: `sha256:${sha256(bytes)}`,
         model_id: certification.model_id,
@@ -173,7 +186,8 @@ export function loadPinnedCliInventory({ index, readEvidence, cliBinarySha256 })
       || new Set(inventory.models).size !== inventory.models.length
       || !validDate(inventory.observed_at) || !validDate(inventory.expires_at)
       || Date.parse(inventory.observed_at) >= Date.parse(inventory.expires_at)) return certificationFailure();
-    return { cliAvailableModels: inventory.models.slice(), inventorySha256: sha256(bytes) };
+    return { cliAvailableModels: inventory.models.slice(), inventorySha256: sha256(bytes),
+      cliBinarySha256 };
   } catch {
     return certificationFailure();
   }

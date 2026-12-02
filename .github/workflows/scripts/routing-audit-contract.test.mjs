@@ -7,6 +7,7 @@ import { createAttemptRecorder, createRoutingDecisionRecord, finalizeRoutingAudi
 import { validateRoutingAttempts } from './routing-attempts.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
+const readConfig = name => readFileSync(new URL('../config/' + name, import.meta.url));
 
 const binding = { workflowRunId: '123', runAttempt: 2, headSha: 'a'.repeat(40), mode: 'enforce' };
 const catalog = { models: [{ model_id: 'primary', capability_tier: 'deep', certification_status: 'certified' }] };
@@ -71,6 +72,33 @@ test('canonical attempt validation rejects incomplete, reused, reordered and pos
     [{ ...start, attempt_index: 2 }, { ...complete, attempt_index: 2 }, terminal]]) {
     assert.throws(() => validate(chain), /AUDIT_EVENT_INVALID/);
   }
+});
+
+test('advisory attempt audit rejects a catalog model bound to another model certificate', () => {
+  const catalog = JSON.parse(readConfig('review-model-catalog.json'));
+  const index = JSON.parse(readConfig('review-certification-index.json'));
+  const inventory = JSON.parse(readConfig(index.cli_inventory.path));
+  const modelId = 'claude-opus-5-5-high';
+  const catalogModel = catalog.models.find(model => model.model_id === modelId);
+  catalogModel.certification_reference = catalog.models.find(model =>
+    model.model_id === 'gemini-4-argon-high').certification_reference;
+  const start = event({ model: modelId });
+  const complete = event({ model: modelId, event: 'attempt_completed', result: 'host_validated_success', duration_ms: 1 });
+  const terminal = event({ model: null, attempt_index: null, event: 'host_completed', result: null,
+    duration_ms: null, host_status: 'success' });
+  assert.throws(() => validateRoutingAttempts({
+    attempts: [start, complete, terminal],
+    selectedRoute: { selected_model_id: modelId, fallback_models: [], selected_strategy: 'deep',
+      effective_mode: 'off', decision_llm_enabled: true, terminal_model_id: modelId },
+    certifiedBundle: { catalog, evidence: {
+      cli_available_models: inventory.models,
+      index,
+      revokedRefs: [],
+      inventorySha256: index.cli_inventory.sha256,
+      cliBinarySha256: inventory.cli_binary_sha256,
+      readEvidence: readConfig,
+    } },
+  }), /AUDIT_EVENT_INVALID/);
 });
 
 test('enforce recorder rejects pending models while shadow can observe their CLI IDs', () => {

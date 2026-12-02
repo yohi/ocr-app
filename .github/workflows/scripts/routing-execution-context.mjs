@@ -117,7 +117,10 @@ export function revalidateRoutingExecutionContext({ context, expectedBinding, tr
           readEvidence: trustedInputs.readEvidence, cliBinarySha256 });
         certifiedBundle = { catalog: trustedInputs.catalog,
           evidence: { certification_refs: [], cli_available_models: pinned.cliAvailableModels,
-            index: trustedInputs.index, revokedRefs: trustedInputs.registry?.revoked_refs } };
+            inventorySha256: pinned.inventorySha256, cliBinarySha256: pinned.cliBinarySha256,
+            index: trustedInputs.index,
+            revokedRefs: trustedInputs.registry?.revoked_refs,
+            readEvidence: trustedInputs.readEvidence } };
       } else {
         const verified = loadVerifiedCertification({ catalog: trustedInputs.catalog, index: trustedInputs.index,
           registry: trustedInputs.registry, repoIdentity, now, readEvidence: trustedInputs.readEvidence, cliBinarySha256 });

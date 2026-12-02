@@ -78,6 +78,46 @@ function refreshInventory(f) {
   f.registry.approvals.find(item => item.ref === 'OWNER-CLI').subject_sha256 = `sha256:${hash(bytes)}`;
 }
 
+function addStaleCertification(f) {
+  f.inventory.models.push('model-b');
+  refreshInventory(f);
+  f.certification.cli_evidence_sha256 = hash(Buffer.from(JSON.stringify(f.inventory)));
+  refreshCertification(f);
+
+  const capabilityBytes = Buffer.from('model-b capability dossier');
+  const certification = {
+    schema_version: '1',
+    model_id: 'model-b',
+    capability_tier: 'fast',
+    catalog_version: '2.0.0',
+    issued_at: NOW,
+    expires_at: EXPIRY,
+    capability_evidence_sha256: hash(capabilityBytes),
+    cli_evidence_sha256: hash(Buffer.from(JSON.stringify(f.inventory))),
+  };
+  const certBytes = Buffer.from(JSON.stringify(certification));
+  f.evidence.set('cert-b.json', certBytes);
+  f.evidence.set('capability-b.json', capabilityBytes);
+  writeFileSync(join(f.root, 'cert-b.json'), certBytes);
+  writeFileSync(join(f.root, 'capability-b.json'), capabilityBytes);
+  f.index.certifications.push({
+    path: 'cert-b.json',
+    sha256: hash(certBytes),
+    approval_ref: 'OWNER-CERT-B',
+  });
+  f.registry.approvals.push(
+    { ref: 'OWNER-CERT-B', kind: 'model', repo_id: 1, full_name: 'org/repo', subject_sha256: `sha256:${hash(certBytes)}`, issued_at: NOW, expires_at: EXPIRY },
+    { ref: 'OWNER-CAPABILITY-B', kind: 'model', repo_id: 1, full_name: 'org/repo', subject_sha256: `sha256:${certification.capability_evidence_sha256}`, issued_at: NOW, expires_at: EXPIRY },
+  );
+  return {
+    model_id: 'model-b',
+    capability_tier: 'fast',
+    catalog_version: '2.0.0',
+    certification_status: 'certified',
+    certification_reference: `sha256:${hash(certBytes)}`,
+  };
+}
+
 function verify(f, overrides = {}) {
   return loadVerifiedCertification({
     catalog: f.catalog, index: f.index, registry: f.registry, repoIdentity: { repo_id: 1, full_name: 'org/repo' },
@@ -92,6 +132,43 @@ function cleanup(f) {
 
 test('rejects catalog self-endorsement without approved index evidence', () => {
   assert.throws(() => loadVerifiedCertification({ catalog: { models: [{ certification_status: 'certified', certification_reference: 'sha256:fake' }] } }), { message: 'REVIEW_CERTIFICATION_INVALID' });
+});
+
+test('ignores valid stale certification evidence for removed or non-active models', () => {
+  for (const disposition of ['removed', 'revoked']) {
+    const f = fixture();
+    try {
+      const staleModel = addStaleCertification(f);
+      if (disposition === 'revoked') {
+        f.catalog.models.push({
+          ...staleModel,
+          certification_status: 'revoked',
+          certification_reference: null,
+        });
+      }
+      const result = verify(f);
+      assert.deepEqual(result.verifiedCertificationRefs.map(reference => reference.model_id), ['model-a']);
+      assert.deepEqual(result.cliAvailableModels, ['model-a', 'model-b']);
+    } finally {
+      cleanup(f);
+    }
+  }
+});
+
+test('rejects a certified catalog model without exactly one matching index entry', () => {
+  const f = fixture();
+  try {
+    f.catalog.models.push({
+      model_id: 'model-b',
+      capability_tier: 'fast',
+      catalog_version: '2.0.0',
+      certification_status: 'certified',
+      certification_reference: `sha256:${'b'.repeat(64)}`,
+    });
+    assert.throws(() => verify(f), { message: 'REVIEW_CERTIFICATION_INVALID' });
+  } finally {
+    cleanup(f);
+  }
 });
 
 test('reads config-root certification paths only from the routing evidence directory', async () => {

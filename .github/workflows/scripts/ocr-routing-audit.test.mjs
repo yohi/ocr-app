@@ -25,6 +25,17 @@ const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: '
 const binding = { workflowRunId: '9007199254740993', runAttempt: 2, headSha: 'a'.repeat(40), mode: 'enforce' };
 const features = { classification_status: 'unclassified_code', risk_floor: 'deep', reviewable_file_count: 2, review_scope_gap: false, features_incomplete: false };
 const realCatalog = JSON.parse(readFileSync(new URL('../config/review-model-catalog.json', import.meta.url), 'utf8'));
+const readConfig = name => readFileSync(new URL('../config/' + name, import.meta.url));
+const pinnedIndex = JSON.parse(readConfig('review-certification-index.json'));
+const pinnedInventory = JSON.parse(readConfig(pinnedIndex.cli_inventory.path));
+const pinnedEvidence = (revokedRefs = []) => ({
+  cli_available_models: pinnedInventory.models,
+  index: pinnedIndex,
+  revokedRefs,
+  inventorySha256: pinnedIndex.cli_inventory.sha256,
+  cliBinarySha256: pinnedInventory.cli_binary_sha256,
+  readEvidence: readConfig,
+});
 const proCliModelInventory = [
   { model_id: 'gemini-3.8-flash-medium', capability_tier: 'fast', allowed_fallbacks: ['claude-opus-5-5-high', 'gemini-4-argon-high', 'claude-sonnet-5-5-high'] },
   { model_id: 'claude-opus-5-5-high', capability_tier: 'deep', allowed_fallbacks: ['gemini-4-argon-high', 'claude-sonnet-5-5-high'] },
@@ -643,18 +654,12 @@ test('audit diagnostics expose only fixed failure codes, stages, and reasons', (
 });
 
 test('off+Decision terminal default is auditable but does not claim deep-tier quality', () => {
-  const cloned = structuredClone(certifiedRealCatalog);
-  cloned.models = cloned.models.map((model, index) => ({
-    ...model, certification_reference: `sha256:${String(index + 1).padStart(64, '0')}`,
-  }));
-  const index = { cli_inventory: { approval_ref: 'OWNER-CLI' },
-    certifications: cloned.models.map(item => ({
-      sha256: item.certification_reference.slice(7), approval_ref: `OWNER-${item.model_id}`,
-    })) };
-  const bundle = { catalog: cloned, evidence: {
-    cli_available_models: cloned.models.map(item => item.model_id), index, revokedRefs: [],
-  } };
+  const cloned = structuredClone(realCatalog);
+  const bundle = { catalog: cloned, evidence: pinnedEvidence() };
   const defaultModel = cloned.strategies.fast.preferred_model_id;
+  const defaultReference = cloned.models.find(item => item.model_id === defaultModel).certification_reference;
+  const defaultApproval = pinnedIndex.certifications.find(item =>
+    `sha256:${item.sha256}` === defaultReference).approval_ref;
   const planned = [deepModel, ...deepPublishRoute.fallback_models, defaultModel];
   const started = (idx, model) => event({ event: 'attempt_started', attempt_index: idx, model });
   const completed = (idx, model, status) => event({ event: 'attempt_completed', attempt_index: idx,
@@ -703,8 +708,7 @@ test('off+Decision terminal default is auditable but does not claim deep-tier qu
     attempts: reordered, selectedRoute: selected, certifiedBundle: bundle,
   }), { message: 'AUDIT_EVENT_INVALID' });
 
-  const revoked = { ...bundle, evidence: { ...bundle.evidence,
-    revokedRefs: [`OWNER-${defaultModel}`] } };
+  const revoked = { ...bundle, evidence: pinnedEvidence([defaultApproval]) };
   assert.throws(() => validateRoutingAttempts({
     attempts: chain, selectedRoute: selected, certifiedBundle: revoked,
   }), { message: 'AUDIT_EVENT_INVALID' });
@@ -713,18 +717,9 @@ test('off+Decision terminal default is auditable but does not claim deep-tier qu
 
 test('off+Decision audits a configured deep Hydrogen terminal after all three routed failures', () => {
   const terminal = 'gemini-4-hydrogen-high';
-  const cloned = structuredClone(certifiedRealCatalog);
-  cloned.models = cloned.models.map((model, i) => ({
-    ...model, certification_reference: `sha256:${String(i + 1).padStart(64, '0')}`,
-  }));
+  const cloned = structuredClone(realCatalog);
   assert.notEqual(terminal, cloned.strategies.fast.preferred_model_id);
-  const index = { cli_inventory: { approval_ref: 'OWNER-CLI' },
-    certifications: cloned.models.map(model => ({
-      sha256: model.certification_reference.slice(7), approval_ref: `OWNER-${model.model_id}`,
-    })) };
-  const bundle = { catalog: cloned, evidence: {
-    cli_available_models: cloned.models.map(model => model.model_id), index, revokedRefs: [],
-  } };
+  const bundle = { catalog: cloned, evidence: pinnedEvidence() };
   const allowed = [deepModel, ...deepPublishRoute.fallback_models];
   const planned = [...allowed, terminal];
   const started = (idx, model) => event({ event: 'attempt_started', attempt_index: idx, model });
@@ -770,7 +765,10 @@ test('off+Decision audits a configured deep Hydrogen terminal after all three ro
     attempts: chain, selectedRoute: changedRoute, certifiedBundle: bundle,
   }), { message: 'AUDIT_EVENT_INVALID' });
 
-  const revoked = { ...bundle, evidence: { ...bundle.evidence, revokedRefs: [`OWNER-${terminal}`] } };
+  const terminalReference = cloned.models.find(model => model.model_id === terminal).certification_reference;
+  const terminalApproval = pinnedIndex.certifications.find(item =>
+    `sha256:${item.sha256}` === terminalReference).approval_ref;
+  const revoked = { ...bundle, evidence: pinnedEvidence([terminalApproval]) };
   assert.throws(() => validateRoutingAttempts({
     attempts: chain, selectedRoute: selected, certifiedBundle: revoked,
   }), { message: 'AUDIT_EVENT_INVALID' });

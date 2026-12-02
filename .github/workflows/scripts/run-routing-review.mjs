@@ -1,7 +1,6 @@
 import { fetchCurrentRoutingAuthorization } from './routing-authorization.mjs';
 import { evaluateRoutingStartup } from './routing-authorization.mjs';
 import { readInstalledCliIdentity as defaultReadInstalledCliIdentity } from './load-review-certification.mjs';
-import { resolvePinnedModels, resolveCertifiedModels, isPinnedTerminalModelApproved } from './validate-review-model-catalog.mjs';
 import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from './routing-execution-context.mjs';
 import { assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
 import { validateRoutingDecisionRecord } from './ocr-routing-audit.mjs';
@@ -57,6 +56,8 @@ export async function runRoutingReview({
   if (mode === 'off' && !globalOptIn) return host(legacy);
 
   try {
+    const { resolvePinnedModels, resolveCertifiedModels, isPinnedTerminalModelApproved } =
+      await import('./validate-review-model-catalog.mjs');
     if (globalOptIn && (expectedBinding?.mode !== 'off' || expectedBinding.decisionLlmEnabled !== true)) denied('RUN_BINDING_MISMATCH');
     if (!globalOptIn && !['shadow', 'enforce'].includes(mode)) denied('ROUTING_EXECUTION_CONTEXT_INVALID');
     const authorization = await fetchCurrentAuthorization({ ...authorityParams, now: now() });
@@ -97,7 +98,9 @@ export async function runRoutingReview({
       const models = freshInputs.catalog?.models?.filter(model => available.has(model.model_id)) ?? [];
       const resolveEvidence = { verifiedCertificationRefs: evidence?.certification_refs ?? evidence?.verifiedCertificationRefs,
         cliAvailableModels: [...available],
-        ...(globalOptIn ? { index: evidence?.index, revokedRefs: evidence?.revokedRefs } : {}) };
+        ...(globalOptIn ? { index: evidence?.index, revokedRefs: evidence?.revokedRefs,
+          inventorySha256: evidence?.inventorySha256, cliBinarySha256: evidence?.cliBinarySha256,
+          readEvidence: evidence?.readEvidence } : {}) };
       const resolver = resolveModels ?? (globalOptIn ? resolvePinnedModels : resolveCertifiedModels);
       const resolved = resolver(globalOptIn ? freshInputs.catalog : { ...freshInputs.catalog, models }, route.selected_strategy, resolveEvidence);
       if (resolved.primaryModelId !== route.selected_model_id

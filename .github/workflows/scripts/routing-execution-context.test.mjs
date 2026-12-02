@@ -161,6 +161,18 @@ test('writes, reads and revalidates a null-CLI shadow context without certificat
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('seals a variable-owned catalog digest while revalidating historic fixed authorization', () => {
+  const trustedInputs = authorizedInputs(false);
+  const historicDigest = trustedInputs.registry.activations[0].catalog_sha256;
+  trustedInputs.catalogSha256 = `sha256:${'c'.repeat(64)}`;
+  const variableContext = contextFor(trustedInputs);
+
+  assert.notEqual(variableContext.authorization.catalog_sha256, historicDigest.slice(7));
+  const result = revalidateRoutingExecutionContext({ context: variableContext, expectedBinding: binding,
+    trustedInputs, repoIdentity: { repo_id: 10, full_name: 'org/repo' }, now, cliBinarySha256: null });
+  assert.equal(result.startupAuthorization.authorized, true);
+});
+
 test('requires non-null CLI fields for model proof', () => {
   const trustedInputs = authorizedInputs(true);
   const nullCliContext = contextFor(trustedInputs);
@@ -330,6 +342,9 @@ test('off-mode opt-in checks pinned inventory and digest without expired owner c
   const result = revalidateRoutingExecutionContext(args);
   assert.deepEqual(result.certifiedBundle.evidence.certification_refs, []);
   assert.deepEqual(result.certifiedBundle.evidence.cli_available_models, ['allowlisted-fast', 'allowlisted-deep']);
+  assert.equal(result.certifiedBundle.evidence.inventorySha256, inventoryHash);
+  assert.equal(result.certifiedBundle.evidence.cliBinarySha256, binaryHash);
+  assert.equal(result.certifiedBundle.evidence.readEvidence, trustedInputs.readEvidence);
   assert.throws(() => revalidateRoutingExecutionContext({ ...args, cliBinarySha256: 'f'.repeat(64) }), {
     code: 'ROUTING_EXECUTION_CONTEXT_INVALID', reason: 'CLI_DIGEST_MISMATCH',
   });
