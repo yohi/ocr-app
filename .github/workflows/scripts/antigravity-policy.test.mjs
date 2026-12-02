@@ -198,3 +198,16 @@ test('enforce host call suppresses progress and check failure detail', () => {
   assert.match(workflow, /ROUTING_FAILURE_REASON/);
   assert.match(workflow, /DECISION_ROUTING_MODE/);
 });
+
+test('structural context is built by trusted workflow before the review host', () => {
+  assert.match(workflow, /Prepare CodeGraph structural context/);
+  assert.match(workflow, /@colbymchenry\/codegraph@1\.6\.7/);
+  assert.match(workflow, /codegraph init/);
+  assert.match(workflow, /runBatchedReview/);
+  assert.ok(workflow.indexOf('Prepare CodeGraph structural context') < workflow.indexOf('Run Antigravity review host'));
+  const settingsMatch = workflow.match(/settings\.json"?\s*<<'EOF'\n([\s\S]*?)\n\s*EOF/);
+  assert.ok(settingsMatch, 'restrictive settings.json must still be written by the workflow');
+  assert.deepEqual(JSON.parse(settingsMatch[1]).permissions.deny, [
+    'command(*)', 'unsandboxed(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)',
+  ]);
+});
