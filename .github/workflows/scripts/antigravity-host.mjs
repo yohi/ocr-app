@@ -3,6 +3,7 @@ import { resolve as resolvePath } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
+import { formatModelAttemptDiagnostic } from './ocr-public-failure.mjs';
 
 const SCHEMA_VERSION = '1.0';
 const REVIEW_MODE = 'review';
@@ -560,6 +561,9 @@ async function runMode({
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
       const currentIndex = ++attemptIndex;
+      try {
+        onDiagnostic(formatModelAttemptDiagnostic({ model: currentModel, attempt: currentIndex }));
+      } catch { /* Diagnostic output is best-effort; never change the verdict. */ }
       const startedAt = Date.now();
       if (routingMode === 'shadow' || certifiedRoute) {
         emitEvent('attempt_started', currentIndex, normalizeAntigravityModel(currentModel), null, null, null);

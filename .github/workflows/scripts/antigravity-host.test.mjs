@@ -1286,7 +1286,10 @@ test('certified Antigravity failures emit bounded stage-only diagnostics without
     });
     assert.equal(result.status, 'failed', scenario.name);
     assert.equal(result.message, 'REVIEW_EXECUTION_FAILED', scenario.name);
-    assert.deepEqual(diagnostics, [`ANTIGRAVITY_HOST_DIAGNOSTIC ${scenario.expected}`], scenario.name);
+    assert.deepEqual(diagnostics, [
+      'OCR_MODEL_ATTEMPT model=cert-primary attempt=1 phase=start',
+      `ANTIGRAVITY_HOST_DIAGNOSTIC ${scenario.expected}`,
+    ], scenario.name);
     assert.equal(events[1].result,
       scenario.name === 'nonzero exit' ? 'transport_error' : 'invalid_output',
       scenario.name);
@@ -1298,7 +1301,7 @@ test('certified Antigravity failures emit bounded stage-only diagnostics without
   }
 });
 
-test('certified Antigravity success emits no failure diagnostic', async () => {
+test('certified Antigravity success emits only the model-attempt diagnostic', async () => {
   const diagnostics = [];
   const result = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce', model: 'cert-primary',
@@ -1307,7 +1310,7 @@ test('certified Antigravity success emits no failure diagnostic', async () => {
     spawn: spawnWith(JSON.stringify(validReview)),
   });
   assert.equal(result.status, 'success');
-  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(diagnostics, ['OCR_MODEL_ATTEMPT model=cert-primary attempt=1 phase=start']);
 });
 
 test('certified diagnostic sink failure cannot change the review verdict', async () => {
@@ -1350,9 +1353,17 @@ test('off+Decision attempts configured default LAST after all routed models fail
   assert.equal(result.status, 'success');
   assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a', 'cert-fallback-b', 'lower-tier']);
   assert.deepEqual(events.filter(item => item.event === 'attempt_completed').map(item => item.model), seen);
-  assert.equal(diagnostics.filter(line => line.includes('AGY_ERROR_DIAGNOSTIC')).length, 3);
-  assert.match(diagnostics[0], /stage=process_exit reason=nonzero_exit/);
-  assert.match(diagnostics[1], /category=rate_limited status=RESOURCE_EXHAUSTED error_code=429/);
+  assert.deepEqual(diagnostics.filter(line => line.startsWith('OCR_MODEL_ATTEMPT')), [
+    'OCR_MODEL_ATTEMPT model=cert-primary attempt=1 phase=start',
+    'OCR_MODEL_ATTEMPT model=cert-fallback-a attempt=2 phase=start',
+    'OCR_MODEL_ATTEMPT model=cert-fallback-b attempt=3 phase=start',
+    'OCR_MODEL_ATTEMPT model=lower-tier attempt=4 phase=start',
+  ]);
+  assert.equal(diagnostics.filter(line => line.startsWith('AGY_ERROR_DIAGNOSTIC')).length, 3);
+  assert.match(diagnostics.filter(line => line.startsWith('ANTIGRAVITY_HOST_DIAGNOSTIC'))[0],
+    /stage=process_exit reason=nonzero_exit/);
+  assert.match(diagnostics.filter(line => line.startsWith('AGY_ERROR_DIAGNOSTIC'))[0],
+    /category=rate_limited status=RESOURCE_EXHAUSTED error_code=429/);
   assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE_SECRET|Bearer|short_error|error_id/);
 });
 
@@ -1423,4 +1434,16 @@ test('resolveRetryDelay backs off exponentially only for rate limits', () => {
   assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 20 }), 30000);
   assert.equal(resolveRetryDelay({ category: 'service_unavailable', retryDelayMs: 3000, attempt: 3 }), 9000);
   assert.equal(resolveRetryDelay({}), 3000);
+});
+
+test('model-attempt diagnostic never echoes a hostile model id', async () => {
+  const diagnostics = [];
+  await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off',
+    model: 'Bearer ghp_SECRET\nfoo', maxRetries: 0,
+    onAttemptEvent: () => {}, onDiagnostic: line => diagnostics.push(line),
+    spawn: spawnWith(JSON.stringify(validReview)),
+  });
+  assert.equal(diagnostics[0], 'OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start');
+  assert.doesNotMatch(JSON.stringify(diagnostics), /ghp_SECRET|Bearer/);
 });
