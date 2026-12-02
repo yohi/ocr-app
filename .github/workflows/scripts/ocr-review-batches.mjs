@@ -1,5 +1,6 @@
 // Pure helpers for batching reviewable files and merging batched results.
-const SAFE_PATH = /^[A-Za-z0-9._@/+\- ]{1,256}$/;
+const SAFE_PATH = value => typeof value === 'string' && value.length > 0 && value.length <= 256
+  && !/[\u0000-\u001f\u007f]/.test(value);
 
 function splitSingleHunk(prefix, header, body, maxChars) {
   const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(header);
@@ -69,7 +70,7 @@ export function splitDiffByHunks(diff, maxChars) {
 }
 
 export function groupFilesIntoBatches({ files, diffByFile, relations, limits } = {}) {
-  const fileList = Array.isArray(files) ? files.filter(file => SAFE_PATH.test(file ?? '')) : [];
+  const fileList = Array.isArray(files) ? files.filter(SAFE_PATH) : [];
   const diffMap = diffByFile && typeof diffByFile === 'object' ? diffByFile : {};
   const maxChars = Number.isSafeInteger(limits?.maxDiffChars) && limits.maxDiffChars > 0 ? limits.maxDiffChars : 20_000;
   const maxFiles = Number.isSafeInteger(limits?.maxFilesPerBatch) && limits.maxFilesPerBatch > 0 ? limits.maxFilesPerBatch : 10;

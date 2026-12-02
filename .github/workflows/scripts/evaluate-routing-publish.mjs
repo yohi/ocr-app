@@ -80,7 +80,8 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
     const auditSuccess = successModels.length === 1
       ? finalAudit.executed_review_model === successModel && finalAudit.host_success_model === successModel
       : (finalAudit.executed_review_model === null || successModels.includes(finalAudit.executed_review_model))
-        && finalAudit.host_success_model === finalAudit.executed_review_model;
+        && finalAudit.host_success_model === finalAudit.executed_review_model
+        && finalAudit.review_quality_measured === true;
     if (!successModels.every(model => certified.includes(model) && Array.isArray(availableModels) && availableModels.includes(model))
       || !auditSuccess || finalAudit.selected_review_model !== primary
       || !successEntry || !tierRank[successEntry.capability_tier] || tierRank[successEntry.capability_tier] < tierRank[requiredTier]

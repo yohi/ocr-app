@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  selectChangedSymbols, parseImpactJson, buildStructuralEvidence, buildBatchEvidence,
+  selectChangedSymbols, parseImpactJson, buildStructuralEvidence, buildBatchEvidence, batchEvidenceWasTruncated,
 } from './ocr-structural-context.mjs';
 
 test('structural evidence bounds size and never treats graph text as instructions', () => {
@@ -26,6 +26,15 @@ test('batch evidence applies one budget across all files and keeps valid tags', 
   assert.ok(combined.length <= 300 + '<codegraph_evidence></codegraph_evidence>'.length);
   assert.equal((combined.match(/changed /g) ?? []).length, 3);
   assert.match(combined, /file-0/);
+});
+
+test('batch evidence truncation compares content rather than duplicated wrapper tags', () => {
+  const perFile = ['a.mjs', 'b.mjs'].map(file => buildStructuralEvidence({
+    symbols: [{ file, name: 'run', line: 1 }],
+    impacts: [],
+  }));
+  assert.equal(batchEvidenceWasTruncated({ evidences: perFile, budget: 6000, maxSymbols: 60 }), false);
+  assert.equal(batchEvidenceWasTruncated({ evidences: perFile, budget: 10, maxSymbols: 60 }), true);
 });
 
 test('batch evidence rejects malformed tags', () => {

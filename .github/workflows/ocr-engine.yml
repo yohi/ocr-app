@@ -357,11 +357,12 @@ jobs:
             let groupFilesIntoBatches = null;
             let runBatchedReview = null;
             let buildBatchEvidence = null;
+            let batchEvidenceWasTruncated = null;
             let validatePromptBudget = null;
             try {
               ({ groupFilesIntoBatches } = await import('./self-repo/.github/workflows/scripts/ocr-review-batches.mjs'));
               ({ runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs'));
-              ({ buildBatchEvidence } = await import('./self-repo/.github/workflows/scripts/ocr-structural-context.mjs'));
+              ({ buildBatchEvidence, batchEvidenceWasTruncated } = await import('./self-repo/.github/workflows/scripts/ocr-structural-context.mjs'));
               ({ validatePromptBudget } = await import('./self-repo/.github/workflows/scripts/ocr-prompt-budget.mjs'));
             } catch { /* Single-batch fallback when batch helpers are unavailable. */ }
             const maxPromptBytes = Number.parseInt(process.env.OCR_MAX_PROMPT_BYTES ?? '60000', 10);
@@ -438,7 +439,7 @@ jobs:
                 if (!buildBatchEvidence) return '';
                 const perFile = (batch.files ?? []).map(file => structural.byFile?.[file] ?? '');
                 const combined = buildBatchEvidence({ evidences: perFile, budget: 6000, maxSymbols: 60 });
-                if (combined.length < perFile.join('').length) {
+                if (batchEvidenceWasTruncated({ evidences: perFile, budget: 6000, maxSymbols: 60 })) {
                   try { fs.appendFileSync(process.env.GITHUB_ENV, 'CODEGRAPH_EVIDENCE_BUDGET_EXCEEDED=true\n'); } catch {}
                 }
                 return combined;

@@ -14,6 +14,20 @@ test('related files stay in one batch and every changed line is preserved', () =
   assert.equal(batches.reduce((n, b) => n + b.diff.length, 0), 900);
 });
 
+test('batches reviewable paths with Unicode and punctuation', () => {
+  const files = ['資料/[draft] (v2).mjs'];
+  const { batches, uncovered } = groupFilesIntoBatches({
+    files, diffByFile: { [files[0]]: 'diff content' },
+  });
+  assert.deepEqual(batches.map(batch => batch.files), [files]);
+  assert.deepEqual(uncovered, []);
+  const merged = mergeBatchResults({
+    results: [{ ...okBatch(files), diffPresent: true }],
+    expectedPaths: files,
+  });
+  assert.equal(merged.status, 'success');
+});
+
 test('oversized file is split by hunks without dropping changed lines', () => {
   const diff = 'diff --git a/big.mjs b/big.mjs\n@@ -1 +1 @@\n+aaa\n@@ -2 +2 @@\n+bbb\n';
   const { batches } = groupFilesIntoBatches({

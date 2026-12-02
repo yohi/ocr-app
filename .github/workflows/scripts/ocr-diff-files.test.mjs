@@ -39,6 +39,25 @@ test('parses spaces, Unicode and quoted paths without losing hunks', () => {
   assert.match(parsed.byFile.get('日本語.tf'), /\+unicode/);
 });
 
+test('parses Git headers with unquoted spaces and UTF-8 octal escapes', () => {
+  const diff = [
+    'diff --git a/foo bar.mjs b/foo bar.mjs',
+    '--- a/foo bar.mjs',
+    '+++ b/foo bar.mjs',
+    '@@ -1 +1 @@',
+    '+space',
+    'diff --git "a/\\346\\227\\245\\346\\234\\254\\350\\252\\236.tf" "b/\\346\\227\\245\\346\\234\\254\\350\\252\\236.tf"',
+    '--- "a/\\346\\227\\245\\346\\234\\254\\350\\252\\236.tf"',
+    '+++ "b/\\346\\227\\245\\346\\234\\254\\350\\252\\236.tf"',
+    '@@ -1 +1 @@',
+    '+unicode',
+  ].join('\n');
+  const expectedPaths = ['foo bar.mjs', '日本語.tf'];
+  const coverage = validateDiffCoverage({ diff, expectedPaths });
+  assert.equal(coverage.complete, true);
+  assert.deepEqual([...coverage.files].sort(), expectedPaths);
+});
+
 test('parses added, deleted and renamed files', () => {
   const added = ['diff --git a/new.mjs b/new.mjs', 'new file mode 100644', '--- /dev/null', '+++ b/new.mjs', '@@ -0,0 +1 @@', '+added'].join('\n');
   const deleted = ['diff --git a/old.mjs b/old.mjs', 'deleted file mode 100644', '--- a/old.mjs', '+++ /dev/null', '@@ -1 +0,0 @@', '-deleted'].join('\n');
