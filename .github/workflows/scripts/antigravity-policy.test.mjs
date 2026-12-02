@@ -198,3 +198,33 @@ test('enforce host call suppresses progress and check failure detail', () => {
   assert.match(workflow, /ROUTING_FAILURE_REASON/);
   assert.match(workflow, /DECISION_ROUTING_MODE/);
 });
+
+test('structural context is built by trusted workflow before the review host', () => {
+  assert.match(workflow, /Prepare CodeGraph structural context/);
+  assert.match(workflow, /codegraph init/);
+  assert.match(workflow, /runBatchedReview/);
+  assert.ok(workflow.indexOf('Prepare CodeGraph structural context') < workflow.indexOf('Run Antigravity review host'));
+  const settingsMatch = workflow.match(/settings\.json"?\s*<<'EOF'\n([\s\S]*?)\n\s*EOF/);
+  assert.ok(settingsMatch, 'restrictive settings.json must still be written by the workflow');
+  assert.deepEqual(JSON.parse(settingsMatch[1]).permissions.deny, [
+    'command(*)', 'unsandboxed(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)',
+  ]);
+});
+
+test('codegraph is installed from the pinned lockfile and degraded context is visible', () => {
+  const step = stepRun('Prepare CodeGraph structural context');
+  assert.match(step, /npm ci --ignore-scripts --prefix self-repo\/\.github\/workflows/);
+  assert.match(step, /node_modules\/\.bin/);
+  assert.match(step, /STRUCTURAL_CONTEXT_UNAVAILABLE/);
+  const packageJson = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(packageJson.devDependencies['@colbymchenry/codegraph'], '1.6.7');
+});
+
+test('each batch receives its own structural evidence and a one-based batch index', () => {
+  const host = stepRun('Run Antigravity review host');
+  assert.match(host, /buildPrompt\(batchContext, batch\.evidence\)/);
+  assert.match(host, /evidenceByBatch: batches\.map/);
+  assert.match(host, /batchIndex: batch\.index \+ 1/);
+  assert.match(host, /validatePromptBudget\(\{ prompt, maxBytes: maxPromptBytes \}\)/);
+  assert.match(host, /CODEGRAPH_EVIDENCE_BUDGET_EXCEEDED/);
+});

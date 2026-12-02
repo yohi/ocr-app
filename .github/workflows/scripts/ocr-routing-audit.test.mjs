@@ -17,6 +17,8 @@ import {
   validateRoutingAudit,
   validateRoutingAttempts,
 } from './ocr-routing-audit.mjs';
+import { validateAttemptOrder } from './routing-attempts.mjs';
+import { resolveRetryDelay } from './antigravity-host.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
 
@@ -778,4 +780,143 @@ test('off+Decision audits a configured deep Hydrogen terminal after all three ro
   assert.throws(() => validateRoutingAttempts({
     attempts: badOrder, selectedRoute: selected, certifiedBundle: bundle,
   }), { message: 'AUDIT_EVENT_INVALID' });
+});
+
+const batchRoute = {
+  selected_model_id: 'primary', fallback_models: ['fallback', 'other'],
+  effective_mode: 'enforce', decision_llm_enabled: false, selected_strategy: 'deep',
+};
+const batchBundle = {
+  catalog: { models: ['primary', 'fallback', 'other', 'unapproved'].map(model_id => ({
+    model_id, capability_tier: 'deep', certification_status: 'certified',
+  })) },
+  evidence: { cli_available_models: ['primary', 'fallback', 'other', 'unapproved'] },
+};
+const batchEvent = (fields) => ({
+  schema_version: '1', run_attempt_id: 'a'.repeat(32), attempt_index: 1, event: 'attempt_started',
+  model: 'primary', result: null, timestamp: '2026-10-20T12:00:00.000Z', duration_ms: null,
+  host_status: null, ...fields,
+});
+function batchChain(id, batch, models) {
+  return [
+    ...models.flatMap((model, index) => [
+      batchEvent({ run_attempt_id: id, attempt_index: index + 1, batch_index: batch, model }),
+      batchEvent({ run_attempt_id: id, attempt_index: index + 1, batch_index: batch,
+        event: 'attempt_completed', model, result: model === models.at(-1) ? 'host_validated_success' : 'model_reported_failure', duration_ms: 1 }),
+    ]),
+    batchEvent({ run_attempt_id: id, batch_index: batch, event: 'host_completed', attempt_index: null,
+      model: null, result: null, duration_ms: 1, host_status: 'success' }),
+  ];
+}
+
+test('final audit and publication gate accept two independently successful batches', () => {
+  const record = decision();
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-batch-final-'));
+  try {
+    const primary = deepModel;
+    const fallback = deepPublishRoute.fallback_models[0];
+    const multiCatalog = certifiedRealCatalog;
+    const selectedRoute = deepPublishRoute;
+    const bundle = realBundle;
+    const writeBatch = (id, batch, models) => {
+      const recorder = createAttemptRecorder({
+        runTemp, mode: binding.mode, catalog: multiCatalog, runAttemptId: id, runAttempt: binding.runAttempt, batchIndex: batch,
+      });
+      models.forEach((model, index) => {
+        recorder.onAttemptEvent(event({ run_attempt_id: id, attempt_index: index + 1, batch_index: batch, model }));
+        recorder.onAttemptEvent(event({ run_attempt_id: id, attempt_index: index + 1, batch_index: batch,
+          event: 'attempt_completed', model, result: model === models.at(-1) ? 'host_validated_success' : 'model_reported_failure', duration_ms: 1 }));
+      });
+      recorder.onAttemptEvent(event({ run_attempt_id: id, batch_index: batch, event: 'host_completed', attempt_index: null,
+        model: null, result: null, duration_ms: 1, host_status: 'success' }));
+      recorder.seal();
+    };
+    writeBatch('a'.repeat(32), 1, [primary, fallback]);
+    writeBatch('b'.repeat(32), 2, [primary]);
+    const attempts = readFileSync(join(runTemp, 'ocr-routing', 'attempts.ndjson'), 'utf8').trim().split('\n').map(JSON.parse);
+    const audit = finalizeRoutingAudit({
+      decision: record, attempts, reviewResult: { status: 'success' }, validation: { status: 'passed' },
+      headCheck: { status: 'passed' }, runBinding: binding,
+      policy: { repoId: 42, repo: 'owner/repo', prNumber: 7, ownerApprovalRef: null,
+        proposedReviewModel: primary, selectedReviewModel: primary, review_scope_gap: false, features_incomplete: false },
+      catalog: multiCatalog, selectedRoute, certifiedBundle: bundle, runTemp,
+    });
+    assert.deepEqual(audit.attempted_review_models, [primary, fallback]);
+    assert.equal(audit.host_success_model, null);
+    const publish = evaluatePublishEligibility({
+      mode: 'enforce', expectedBinding: binding, decisionRecord: record, finalAudit: audit,
+      delivery: { outcome: 'success', artifactId: 'artifact-1', runId: binding.workflowRunId, runAttempt: binding.runAttempt },
+      checkRunId: '123', startupAuthorization: { authorized: true, approvalRefs: ['OWNER-APPROVED'] },
+      headSha: binding.headSha, selectedRoute, attempts, certifiedBundle: bundle,
+    });
+    assert.equal(publish.authorized, true, JSON.stringify(publish));
+  } finally {
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+});
+
+test('fallback success in one batch and primary success in another is valid', () => {
+  const attempts = [
+    ...batchChain('a'.repeat(32), 1, ['primary', 'fallback']),
+    ...batchChain('b'.repeat(32), 2, ['primary']),
+  ];
+  const validated = validateRoutingAttempts({ attempts, selectedRoute: batchRoute, certifiedBundle: batchBundle });
+  assert.deepEqual(validated.successModels, ['fallback', 'primary']);
+  assert.deepEqual(validated.attemptedModels, ['primary', 'fallback', 'primary']);
+});
+
+test('different fallback models across batches are validated independently', () => {
+  const attempts = [
+    ...batchChain('a'.repeat(32), 1, ['primary', 'fallback']),
+    ...batchChain('b'.repeat(32), 2, ['primary', 'other']),
+  ];
+  const validated = validateRoutingAttempts({ attempts, selectedRoute: batchRoute, certifiedBundle: batchBundle });
+  assert.deepEqual(validated.successModels, ['fallback', 'other']);
+});
+
+test('unapproved and below-risk-floor models are rejected per batch', () => {
+  const unapproved = batchChain('a'.repeat(32), 1, ['primary', 'unapproved']);
+  assert.throws(() => validateRoutingAttempts({ attempts: unapproved, selectedRoute: batchRoute, certifiedBundle: batchBundle }), /AUDIT_EVENT_INVALID/);
+  const lowTier = batchChain('a'.repeat(32), 1, ['primary', 'other']);
+  const strictRoute = { ...batchRoute, fallback_models: ['other'] };
+  const fastBundle = { ...batchBundle, catalog: { models: batchBundle.catalog.models.map(item => item.model_id === 'other' ? { ...item, capability_tier: 'fast' } : item) } };
+  assert.throws(() => validateRoutingAttempts({ attempts: lowTier, selectedRoute: strictRoute, certifiedBundle: fastBundle }), /AUDIT_EVENT_INVALID/);
+});
+
+test('invalid batch index and duplicate chains are rejected', () => {
+  const invalidIndex = batchChain('a'.repeat(32), 0, ['primary']);
+  assert.throws(() => validateRoutingAttempts({ attempts: invalidIndex, selectedRoute: batchRoute, certifiedBundle: batchBundle }), /AUDIT_EVENT_INVALID/);
+  const duplicate = [...batchChain('a'.repeat(32), 1, ['primary']), ...batchChain('a'.repeat(32), 1, ['primary'])];
+  assert.throws(() => validateRoutingAttempts({ attempts: duplicate, selectedRoute: batchRoute, certifiedBundle: batchBundle }), /AUDIT_EVENT_INVALID/);
+  const gap = [...batchChain('a'.repeat(32), 1, ['primary']), ...batchChain('b'.repeat(32), 3, ['primary'])];
+  assert.throws(() => validateRoutingAttempts({ attempts: gap, selectedRoute: batchRoute, certifiedBundle: batchBundle }), /AUDIT_EVENT_INVALID/);
+});
+
+test('two batch attempt chains validate as independent chains with unioned results', () => {
+  const chain = (id, batch) => [
+    event({ run_attempt_id: id, event: 'attempt_started', batch_index: batch }),
+    event({ run_attempt_id: id, event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10, batch_index: batch }),
+    event({ run_attempt_id: id, event: 'host_completed', attempt_index: null, model: null, result: null,
+      duration_ms: 10, host_status: 'success', batch_index: batch }),
+  ];
+  const order = validateAttemptOrder([...chain('a'.repeat(32), 1), ...chain('b'.repeat(32), 2)], null, false);
+  assert.equal(order.completed.length, 2);
+  assert.equal(order.success.result, 'host_validated_success');
+});
+
+test('attempt events carry batch index and rate limits get backoff', () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-batch-audit-'));
+  const lines = [];
+  try {
+    const recorder = createAttemptRecorder({
+      runTemp, mode: 'shadow', runAttempt: 1, batchIndex: 2,
+      appendFileSync: (_path, data) => lines.push(data),
+    });
+    recorder.onAttemptEvent(event({ run_attempt_id: recorder.runAttemptId }));
+    assert.equal(JSON.parse(lines.at(-1)).batch_index, 2);
+  } finally {
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 2 }), 6000);
+  assert.equal(resolveRetryDelay({ category: 'provider_error', retryDelayMs: 3000, attempt: 2 }), 6000);
 });

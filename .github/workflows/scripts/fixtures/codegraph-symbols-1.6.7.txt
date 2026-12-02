@@ -1,0 +1,7 @@
+**a.js** — 2 symbols, used by 1 file: b.js
+
+**Symbols**
+- `run` (function) () — :1
+- `caller` (function) () — :2
+
+> Drop `symbolsOnly` (or pass `offset`/`limit`) to read the source, like Read.

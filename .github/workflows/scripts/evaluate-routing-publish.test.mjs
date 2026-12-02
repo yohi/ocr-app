@@ -193,6 +193,30 @@ test('fast primary failure followed by allowed deep fallback is publishable', ()
   assert.deepEqual(evaluatePublishEligibility(args({ decisionRecord: fastDecisionRecord, finalAudit: fastFinalAudit, selectedRoute: route, attempts: chain })), { authorized: true, reason: 'PUBLISH_AUTHORIZED' });
 });
 
+test('multi-model success cannot publish when review quality was not measured', () => {
+  const secondaryModel = catalog.models.find(model => model.model_id === selectedRoute.fallback_models[0]);
+  const chain = [
+    event({ batch_index: 1 }),
+    event({ batch_index: 1, event: 'attempt_completed', result: 'host_validated_success', duration_ms: 5 }),
+    event({ batch_index: 1, event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 5, host_status: 'success' }),
+    event({ batch_index: 2 }),
+    event({ batch_index: 2, event: 'attempt_completed', result: 'model_reported_failure', duration_ms: 5 }),
+    event({ batch_index: 2, attempt_index: 2, model: secondaryModel.model_id }),
+    event({ batch_index: 2, attempt_index: 2, event: 'attempt_completed', model: secondaryModel.model_id, result: 'host_validated_success', duration_ms: 5 }),
+    event({ batch_index: 2, event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 5, host_status: 'success' }),
+  ];
+  const audit = {
+    ...finalAudit,
+    executed_review_model: null,
+    host_success_model: null,
+    attempted_review_models: [primaryModel, secondaryModel.model_id],
+    review_quality_measured: false,
+  };
+  assert.doesNotThrow(() => validateRoutingAudit(audit));
+  const result = evaluatePublishEligibility(args({ finalAudit: audit, attempts: chain }));
+  assert.equal(result.authorized, false);
+});
+
 test('publish gate rejects a saved fallback outside the current certified route', () => {
   const extraDeepModel = { ...catalog.models.find(model => model.capability_tier === 'deep'),
     model_id: 'extra-deep-model', certification_reference: `sha256:${'c'.repeat(64)}`, allowed_fallbacks: [] };

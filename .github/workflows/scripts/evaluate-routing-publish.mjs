@@ -61,20 +61,29 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
       validation = validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle });
     }
     catch { return result('ROUTE_ATTEMPT_MISMATCH'); }
-    if (!validation.successModel) return result('ROUTE_ATTEMPT_MISMATCH');
+    const successModels = validation.successModels ?? (validation.successModel ? [validation.successModel] : []);
+    if (successModels.length === 0) return result('ROUTE_ATTEMPT_MISMATCH');
     const primary = selectedRoute.selected_model_id;
-    const successModel = validation.successModel;
-    const fallback = successModel !== primary;
-    if (fallback && (!selectedRoute.fallback_models.includes(successModel)
-      || !attempts.some(event => event.event === 'attempt_completed' && event.model === primary && event.result !== 'host_validated_success'))) return result('ROUTE_ATTEMPT_MISMATCH');
+    const successModel = successModels[0];
+    if (successModels.some(model => model !== primary && !selectedRoute.fallback_models.includes(model))) {
+      return result('ROUTE_ATTEMPT_MISMATCH');
+    }
+    if (successModels.some(model => model !== primary)
+      && !attempts.some(event => event.event === 'attempt_completed' && event.model === primary && event.result !== 'host_validated_success')) {
+      return result('ROUTE_ATTEMPT_MISMATCH');
+    }
     const catalogModels = certifiedBundle?.catalog?.models;
     const certified = certifiedModelIds(certifiedBundle?.catalog);
     const availableModels = certifiedBundle?.evidence?.cli_available_models;
     const successEntry = catalogModels?.find(model => model.model_id === successModel && model.certification_status === 'certified');
     const requiredTier = selectedRoute.selected_strategy ?? decisionRecord.risk_floor;
-    if (!certified.includes(successModel) || !Array.isArray(availableModels)
-      || !availableModels.includes(successModel) || finalAudit.executed_review_model !== successModel
-      || finalAudit.host_success_model !== successModel || finalAudit.selected_review_model !== primary
+    const auditSuccess = successModels.length === 1
+      ? finalAudit.executed_review_model === successModel && finalAudit.host_success_model === successModel
+      : (finalAudit.executed_review_model === null || successModels.includes(finalAudit.executed_review_model))
+        && finalAudit.host_success_model === finalAudit.executed_review_model
+        && finalAudit.review_quality_measured === true;
+    if (!successModels.every(model => certified.includes(model) && Array.isArray(availableModels) && availableModels.includes(model))
+      || !auditSuccess || finalAudit.selected_review_model !== primary
       || !successEntry || !tierRank[successEntry.capability_tier] || tierRank[successEntry.capability_tier] < tierRank[requiredTier]
       || tierRank[successEntry.capability_tier] < tierRank[decisionRecord.risk_floor]) return result('MODEL_NOT_CERTIFIED');
     const evidence = certifiedBundle?.evidence;

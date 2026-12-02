@@ -382,6 +382,13 @@ function isFallbackError(errorMessage) {
   return /no capacity|temporarily unavailable|service unavailable|host timed out|print timed out|resource has been exhausted|rate limit|quota|503|502|500|econnreset|etimedout/i.test(errorMessage);
 }
 
+export function resolveRetryDelay({ category, retryDelayMs = DEFAULT_RETRY_DELAY_MS, attempt = 1 } = {}) {
+  const base = Number.isFinite(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : DEFAULT_RETRY_DELAY_MS;
+  const count = Number.isSafeInteger(attempt) && attempt > 0 ? attempt : 1;
+  if (category === 'rate_limited') return Math.min(30_000, base * 2 ** Math.min(count - 1, 10));
+  return base * count;
+}
+
 
 async function runMode({
   prompt,
@@ -643,8 +650,14 @@ async function runMode({
         shouldFallback = true;
         break;
       }
-      if (attempt < attempts && isTransientError(errorMessage)) {
-        await new Promise(r => setTimeout(r, retryDelayMs * attempt));
+      const agyError = childResult.agyError;
+      const rateLimited = agyError?.category === 'rate_limited'
+        || agyError?.status === 'RESOURCE_EXHAUSTED'
+        || (agyError?.codeKind === 'http' && agyError?.errorCode === '429');
+      if (attempt < attempts && (rateLimited || isTransientError(errorMessage))) {
+        await new Promise(r => setTimeout(r, resolveRetryDelay({
+          category: rateLimited ? 'rate_limited' : agyError?.category, retryDelayMs, attempt,
+        })));
         continue;
       }
       return complete(failure(mode, certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));

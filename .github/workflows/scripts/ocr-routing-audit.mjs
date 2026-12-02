@@ -173,7 +173,7 @@ export function writeRoutingDecision({ runTemp, record, mkdirSync = fs.mkdirSync
   writtenDecisionPaths.add(path);
 }
 
-export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, runAttemptId, runAttempt, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
+export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, runAttemptId, runAttempt, batchIndex, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
   const appliedRoute = mode === 'enforce' || (mode === 'off' && decisionLlmEnabled === true);
   if (!['shadow','enforce'].includes(mode) && !appliedRoute) throw new Error('AUDIT_MODE_INVALID');
   if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) throw new Error('AUDIT_EVENT_INVALID: runAttempt must be a positive safe integer');
@@ -189,8 +189,10 @@ export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = fals
   function onAttemptEvent(event) {
     if (sealed) { markUnavailable('AUDIT_EVENT_INVALID'); return; }
     try {
-      validateAttemptEvent(event, boundRunAttemptId, catalog, appliedRoute);
-      appendFileSync(path, `${JSON.stringify(event)}\n`, { mode: 0o600, flag: 'a' });
+      const stamped = Number.isSafeInteger(batchIndex) && batchIndex > 0 && batchIndex <= 100
+        ? { ...event, batch_index: batchIndex } : event;
+      validateAttemptEvent(stamped, boundRunAttemptId, catalog, appliedRoute);
+      appendFileSync(path, `${JSON.stringify(stamped)}\n`, { mode: 0o600, flag: 'a' });
       chmodSync(path, 0o600);
     } catch (error) {
       markUnavailable(error instanceof Error && error.message === 'AUDIT_MODEL_NOT_CERTIFIED' ? error.message : 'AUDIT_EVENT_INVALID');
@@ -234,7 +236,9 @@ export function finalizeRoutingAudit(input) {
     order = validateAttemptOrder(chain, runBinding, false);
   } else if (!appliedRoute && Array.isArray(attempts) && attempts.length > 0) {
     order = validateAttemptOrder(attempts, runBinding, false);
-    validatedAttempts = { attemptedModels: order.completed.map(item => item.model), successModel: order.success?.model ?? null };
+    validatedAttempts = { attemptedModels: order.completed.map(item => item.model),
+      successModel: order.success?.model ?? null,
+      successModels: order.success ? [order.success.model] : [] };
   } else if (appliedRoute && reviewResult?.status === 'skipped' && decision.reviewable_file_count === 0) {
     order = validateAttemptOrder(chain, runBinding, true);
   }
@@ -242,13 +246,17 @@ export function finalizeRoutingAudit(input) {
   const reviewStatus = status(validation?.status); const headStatus = status(headCheck?.status);
   const completedModels = order.valid ? validatedAttempts.attemptedModels.map(item => appliedRoute ? catalogModel(catalog, item, true) : item).filter(Boolean) : [];
   const attempted = [...new Set(completedModels)];
-  const successfulModel = order.valid && validatedAttempts.successModel ? catalogModel(catalog, validatedAttempts.successModel, appliedRoute) : null;
-  const successfulTier = catalog?.models?.find(item => item.model_id === successfulModel)?.capability_tier;
+  const successModels = validatedAttempts.successModels ?? (validatedAttempts.successModel ? [validatedAttempts.successModel] : []);
+  const catalogSuccessModels = order.valid ? successModels.map(item => catalogModel(catalog, item, appliedRoute)).filter(Boolean) : [];
+  // A single success keeps the legacy field; multiple batch successes are represented as null
+  // rather than being misrepresented by an arbitrary first model.
+  const successfulModel = catalogSuccessModels.length === 1 ? catalogSuccessModels[0] : null;
+  const successfulTiers = catalogSuccessModels.map(item => catalog?.models?.find(model => model.model_id === item)?.capability_tier);
   // A final fast-model result can be recorded, but is not a verified deep review.
-  const riskFloorMet = successfulModel === null || !selectedRoute?.selected_strategy ||
-    RANK[successfulTier] >= RANK[selectedRoute.selected_strategy];
+  const riskFloorMet = catalogSuccessModels.length > 0 && (!selectedRoute?.selected_strategy ||
+    successfulTiers.every(tier => RANK[tier] >= RANK[selectedRoute.selected_strategy]));
   const qualifies = order.valid && order.success && reviewResult?.status === 'success' && reviewStatus === 'passed' &&
-    headStatus === 'passed' && successfulModel !== null && riskFloorMet;
+    headStatus === 'passed' && catalogSuccessModels.length > 0 && riskFloorMet;
   const model = value => catalogModel(catalog, value ?? null, appliedRoute);
   const repoId = policy?.repoId ?? policy?.repo_id; const repo = policy?.repo ?? policy?.repoName; const pr = policy?.prNumber ?? policy?.pr_number;
   if (!Number.isSafeInteger(repoId) || repoId < 1 || !validRepo(repo) || !Number.isSafeInteger(pr) || pr < 1) throw new Error('AUDIT_SCHEMA_INVALID');

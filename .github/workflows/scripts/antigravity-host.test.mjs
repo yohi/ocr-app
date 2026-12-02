@@ -9,6 +9,7 @@ import {
   normalizeAntigravityModel,
   resolveBatchLimits,
   resolveModel,
+  resolveRetryDelay,
   resolvePrintTimeoutMs,
   resolveTimeoutMs,
   runHost,
@@ -547,6 +548,25 @@ test('runHost retries on transient context canceled error and succeeds on subseq
     retryDelayMs: 1,
   });
 
+  assert.equal(attempts, 2);
+  assert.deepEqual(result, validReview);
+});
+
+test('runHost retries a structured RESOURCE_EXHAUSTED 429 with backoff', async () => {
+  let attempts = 0;
+  const spawn = () => {
+    attempts += 1;
+    if (attempts === 1) {
+      return childFor('', {
+        stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n',
+        exitCode: 3,
+      });
+    }
+    return childFor(JSON.stringify(validReview), { exitCode: 0 });
+  };
+  const result = await runHost({
+    prompt: 'Review the diff.', cwd: '/tmp/trusted', spawn, maxRetries: 1, retryDelayMs: 1,
+  });
   assert.equal(attempts, 2);
   assert.deepEqual(result, validReview);
 });
@@ -1395,4 +1415,12 @@ test('off+Decision denies unapproved default and authorization revocation before
   assert.equal(denied.status, 'failed');
   assert.equal(authorized, 2);
   assert.equal(spawnCount, 1);
+});
+
+test('resolveRetryDelay backs off exponentially only for rate limits', () => {
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 1 }), 3000);
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 3 }), 12000);
+  assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 20 }), 30000);
+  assert.equal(resolveRetryDelay({ category: 'service_unavailable', retryDelayMs: 3000, attempt: 3 }), 9000);
+  assert.equal(resolveRetryDelay({}), 3000);
 });
