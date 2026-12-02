@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   parseAuditDiagnostic, parseHostDiagnostic, parseAgyErrorDiagnostic, publicFailureDiagnosticFromEnv,
-  safeHostFailureCode,
+  safeHostFailureCode, formatModelAttemptDiagnostic, parseModelAttemptDiagnostic,
 } from './ocr-public-failure.mjs';
 
 test('preparation failure takes precedence over later host and audit consequences', () => {
@@ -135,4 +135,26 @@ test('input truncation diagnosis does not recommend quota recovery for a side-ef
   assert.match(detail, /入力サイズ/);
   assert.match(detail, /レート制限または利用枠の上限/);
   assert.doesNotMatch(detail, /利用枠の回復を確認してください/);
+});
+
+test('model attempt diagnostic round-trips a pinned model id and bounded attempt', () => {
+  const line = formatModelAttemptDiagnostic({ model: 'gemini-4-hydrogen-high', attempt: 3 });
+  assert.equal(line, 'OCR_MODEL_ATTEMPT model=gemini-4-hydrogen-high attempt=3 phase=start');
+  assert.deepEqual(parseModelAttemptDiagnostic(line),
+    { model: 'gemini-4-hydrogen-high', attempt: '3', phase: 'start' });
+});
+
+test('model attempt diagnostic bounds ids and attempts and rejects hostile lines', () => {
+  assert.equal(formatModelAttemptDiagnostic({ model: 'Bearer ghp_SECRET\nfoo', attempt: 1 }),
+    'OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start');
+  assert.equal(formatModelAttemptDiagnostic({ model: 'valid-id', attempt: 10000 }),
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=start');
+  const invalid = [
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=other',
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=0 phase=start',
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=10000 phase=start',
+    'OCR_MODEL_ATTEMPT model=Bearer ghp_SECRET attempt=1 phase=start',
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=start\ninjected',
+  ];
+  for (const line of invalid) assert.equal(parseModelAttemptDiagnostic(line), null);
 });

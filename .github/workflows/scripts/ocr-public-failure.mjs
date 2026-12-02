@@ -54,6 +54,22 @@ function fixed(value, set) {
   return typeof value === 'string' && set.has(value) ? value : null;
 }
 
+const MODEL_ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
+const MODEL_ATTEMPT_LINE = /^OCR_MODEL_ATTEMPT model=([A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}|unavailable) attempt=([1-9][0-9]{0,3}) phase=start$/;
+
+export function formatModelAttemptDiagnostic({ model, attempt } = {}) {
+  const id = typeof model === 'string' && MODEL_ATTEMPT_ID.test(model) ? model : 'unavailable';
+  const count = Number.isSafeInteger(attempt) && attempt >= 1 && attempt <= 9999 ? attempt : 1;
+  return `OCR_MODEL_ATTEMPT model=${id} attempt=${count} phase=start`;
+}
+
+export function parseModelAttemptDiagnostic(line) {
+  if (typeof line !== 'string' || line.length > 240) return null;
+  const match = MODEL_ATTEMPT_LINE.exec(line);
+  if (!match) return null;
+  return { model: match[1], attempt: match[2], phase: 'start' };
+}
+
 export function safeHostFailureCode(value) {
   if (typeof value === 'string' && value.length <= 2000 && /<truncated\s+\d+\s+bytes>/i.test(value)) {
     return 'REVIEW_INPUT_INCOMPLETE';
