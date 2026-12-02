@@ -9,7 +9,7 @@ const PREPARE_STAGES = new Set(['AUTHORITY_INITIAL_LOAD', 'AUTHORITY_REFRESH_LOA
 const HOST_CODES = new Set([
   'REVIEW_EXECUTION_FAILED', 'ROUTING_ACTIVATION_DENIED',
   'ROUTING_AUTHORITY_UNAVAILABLE', 'AUDIT_INCOMPLETE',
-  'MODEL_REPORTED_FAILURE', 'INVALID_REVIEW_INPUT',
+  'MODEL_REPORTED_FAILURE', 'REVIEW_INPUT_INCOMPLETE', 'INVALID_REVIEW_INPUT',
   'INVALID_FALLBACK_MODELS', 'NO_SELECTED_REVIEW_ROUTE',
   'ROUTING_EXECUTION_CONTEXT_INVALID', 'RUN_BINDING_INVALID', 'RUN_BINDING_MISMATCH',
 ]);
@@ -55,6 +55,9 @@ function fixed(value, set) {
 }
 
 export function safeHostFailureCode(value) {
+  if (typeof value === 'string' && value.length <= 2000 && /<truncated\s+\d+\s+bytes>/i.test(value)) {
+    return 'REVIEW_INPUT_INCOMPLETE';
+  }
   return fixed(value, HOST_CODES) ?? 'REVIEW_EXECUTION_FAILED';
 }
 
@@ -95,6 +98,7 @@ const GUIDANCE = Object.freeze({
   ROUTE_SCHEMA_INVALID: '選択ルートのスキーマと許可モデルを確認してください。',
   REVIEW_EXECUTION_FAILED: '下記の失敗段階を確認してください。認証エラーと断定できる情報ではありません。',
   MODEL_REPORTED_FAILURE: 'モデル側の処理失敗や一時的な提供状況を確認してください。',
+  REVIEW_INPUT_INCOMPLETE: '入力サイズが上限を超えた可能性があります。差分の削減または分割レビューを確認してください。',
   INVALID_FALLBACK_MODELS: '選択モデル・Fallbackの許可リストと能力Tierを確認してください。',
   AUDIT_INCOMPLETE: '試行イベントの欠落や監査レコードの保存状態を確認してください。',
   ENOENT: '前のステップの失敗により監査入力が生成されなかった可能性があります。',
@@ -164,7 +168,9 @@ export function publicFailureDiagnosticFromEnv(env = {}) {
         lines.push(`**提供元エラーコード:** ${provider.errorCode}（${provider.codeKind}）`);
       }
       lines.push(`**agyのretryable判定:** ${provider.retryable}（試行 ${provider.attempt}）`);
-      if (provider.category === 'rate_limited') {
+      if (code === 'REVIEW_INPUT_INCOMPLETE') {
+        lines.push('**補足:** 提供元エラーは主因ではなく副次的な試行の失敗です。');
+      } else if (provider.category === 'rate_limited') {
         lines.push('**対応:** 利用枠の回復を確認してください。retryable=trueでも直ちに回復するとは限りません。');
       }
     }

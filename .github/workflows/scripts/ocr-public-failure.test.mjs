@@ -116,3 +116,23 @@ test('allows fixed AGY_ERROR diagnostics to name rate limit without leaking raw 
   assert.equal(parseAgyErrorDiagnostic(line + ' Bearer ghp_PRIVATE'), null);
   assert.equal(parseAgyErrorDiagnostic(line.replace('error_code=429', 'error_code=999')), null);
 });
+
+test('truncated model input is classified as REVIEW_INPUT_INCOMPLETE without publishing raw text', () => {
+  const message = 'Review failed due to incomplete input: the supplied <ocr_review_context> was truncated (<truncated 78180 bytes>), cutting off scripts/ops-deployment-workflow.mjs mid-diff.';
+  assert.equal(safeHostFailureCode(message), 'REVIEW_INPUT_INCOMPLETE');
+  assert.equal(safeHostFailureCode('x'.repeat(2001) + '<truncated 10 bytes>'), 'REVIEW_EXECUTION_FAILED');
+  assert.equal(safeHostFailureCode('truncated'), 'REVIEW_EXECUTION_FAILED');
+});
+
+test('input truncation diagnosis does not recommend quota recovery for a side-effect 429', () => {
+  const line = 'AGY_ERROR_DIAGNOSTIC category=rate_limited status=RESOURCE_EXHAUSTED error_code=429 code_kind=http retryable=true attempt=3';
+  const detail = publicFailureDiagnosticFromEnv({
+    HOST_FAILURE_CODE: 'REVIEW_INPUT_INCOMPLETE',
+    HOST_DIAG_STAGE: 'model_result', HOST_DIAG_REASON: 'failed_status',
+    HOST_AGY_DIAGNOSTIC: line,
+  });
+  assert.match(detail, /REVIEW_INPUT_INCOMPLETE/);
+  assert.match(detail, /入力サイズ/);
+  assert.match(detail, /レート制限または利用枠の上限/);
+  assert.doesNotMatch(detail, /利用枠の回復を確認してください/);
+});
