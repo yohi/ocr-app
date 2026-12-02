@@ -29,11 +29,26 @@ export function validateAttemptEvent(event, runAttemptId, catalog, requireCertif
   return event;
 }
 
-export function validateAttemptOrder(attempts, _binding, allowEmpty) {
+export function validateAttemptOrder(attempts, _binding, allowEmpty, _grouped = false) {
   if (!Array.isArray(attempts)) invalid();
   if (attempts.length === 0) {
     if (!allowEmpty) invalid();
     return { valid: true, completed: [], success: null };
+  }
+  if (!_grouped && attempts.some(event => Number.isSafeInteger(event?.batch_index))) {
+    const groups = new Map();
+    for (const event of attempts) {
+      const key = Number.isSafeInteger(event?.batch_index) ? event.batch_index : 0;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(event);
+    }
+    const orders = [...groups.values()].map(group => validateAttemptOrder(group, _binding, allowEmpty, true));
+    const successes = orders.filter(order => order.success);
+    return {
+      valid: true,
+      completed: orders.flatMap(order => order.completed),
+      success: successes[0]?.success ?? null,
+    };
   }
   const completed = [];
   let active = null;

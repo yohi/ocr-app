@@ -94,6 +94,9 @@ export function allFilesCovered({ batches, expectedPaths } = {}) {
 
 export function mergeBatchResults({ results, expectedPaths } = {}) {
   const expected = Array.isArray(expectedPaths) ? expectedPaths : [];
+  if (expected.length === 0 || !Array.isArray(results) || results.length === 0) {
+    return { status: 'skipped', coverage: 0, findings: [], message: 'REVIEW_SKIPPED_NO_REVIEWABLE_FILES' };
+  }
   const allowed = new Set(expected);
   const batchResults = Array.isArray(results) ? results : [];
   const covered = new Set();

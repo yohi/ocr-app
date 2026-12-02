@@ -287,11 +287,10 @@ jobs:
           OCR_CONTEXT_PATH: ${{ runner.temp }}/ocr-review-context.json
           OCR_STRUCTURAL_PATH: ${{ runner.temp }}/structural-context.json
         run: |
-          npm install --no-save --ignore-scripts @colbymchenry/codegraph@1.6.7 --prefix "$HOME/.local"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          codegraph init target-repo || true
-          node self-repo/.github/workflows/scripts/build-structural-context.mjs || true
+          npm ci --ignore-scripts --prefix self-repo/.github/workflows
+          export PATH="$PWD/self-repo/.github/workflows/node_modules/.bin:$PATH"
+          codegraph init target-repo || echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
+          node self-repo/.github/workflows/scripts/build-structural-context.mjs || echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
 
       - name: Configure restrictive Antigravity policy
         if: steps.target.outputs.internal == 'true'
@@ -436,7 +435,10 @@ jobs:
             let result = await runBatches({
               context,
               batches,
-              evidenceByBatch: batches.map(() => structural.available ? structural.evidence : ''),
+              evidenceByBatch: batches.map(batch => (batch.files ?? [])
+                .map(file => structural.byFile?.[file] ?? '')
+                .filter(Boolean)
+                .join('\n')),
               invokeBatch: async batch => {
                 const batchContext = {
                   ...context,
@@ -446,7 +448,7 @@ jobs:
                 return runRoutingReview({
                   env: process.env,
                   context: batchContext,
-                  prompt: buildPrompt(batchContext, structural.available ? structural.evidence : ''),
+                  prompt: buildPrompt(batchContext, batch.evidence),
                   cwd: 'target-repo',
                   runHost: options => runHost({ cwd: 'target-repo', ...options, ...(mode === 'enforce' ? { routingMode: 'enforce' } : {}) }),
                   readRoute: async () => {
@@ -460,7 +462,7 @@ jobs:
                   repoIdentity,
                   authorityParams: !routingEnabled ? undefined : { centralRepoFullName: centralRepo.full_name, centralRepoId: centralRepo.id, token: process.env.CENTRAL_GITHUB_TOKEN, protectedRef: 'master', fetchImpl: fetch },
                   createRecorder: options => {
-                    attemptRecorder = createAttemptRecorder({ runTemp: process.env.RUNNER_TEMP, runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT), batchIndex: batch.index, ...options });
+                    attemptRecorder = createAttemptRecorder({ runTemp: process.env.RUNNER_TEMP, runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT), batchIndex: batch.index + 1, ...options });
                     return attemptRecorder;
                   },
                   writeResult: async () => {},

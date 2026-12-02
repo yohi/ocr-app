@@ -37,18 +37,26 @@ export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS } = {}) {
   } catch {
     throw new Error('CODEGRAPH_IMPACT_INVALID');
   }
+  // Pinned CodeGraph 1.6.7: { symbol, targets, definitions:[{roots, edges}], affected:[{id,name,filePath,startLine}] }.
   if (value === null || typeof value !== 'object' || Array.isArray(value)
-    || typeof value.target !== 'string' || !SAFE_SYMBOL.test(value.target)
-    || !Array.isArray(value.related) || value.related.length > maxSymbols) {
+    || typeof value.symbol !== 'string' || !SAFE_SYMBOL.test(value.symbol)
+    || !Array.isArray(value.affected) || value.affected.length > maxSymbols) {
     throw new Error('CODEGRAPH_IMPACT_INVALID');
   }
+  const definitions = Array.isArray(value.definitions) ? value.definitions : [];
+  const roots = new Set(definitions.flatMap(item => Array.isArray(item?.roots) ? item.roots : []));
+  const edges = definitions.flatMap(item => Array.isArray(item?.edges) ? item.edges : []);
   const related = [];
-  for (const item of value.related) {
-    if (!item || !SAFE_PATH.test(item.file ?? '') || !SAFE_SYMBOL.test(item.symbol ?? '')
-      || safeLine(item.line) === null || !RELATIONS.has(item.relation)) continue;
-    related.push({ file: item.file, symbol: item.symbol, line: item.line, relation: item.relation });
+  for (const item of value.affected) {
+    if (!item || !SAFE_PATH.test(item.filePath ?? '') || !SAFE_SYMBOL.test(item.name ?? '')
+      || safeLine(item.startLine) === null) continue;
+    let relation = 'affected';
+    if (roots.has(item.id) && edges.some(edge => edge?.source === item.id)) relation = 'callee';
+    else if (edges.some(edge => edge?.target === item.id && roots.has(edge?.source))) relation = 'caller';
+    else if (edges.some(edge => edge?.source === item.id && roots.has(edge?.target))) relation = 'caller';
+    related.push({ file: item.filePath, symbol: item.name, line: item.startLine, relation });
   }
-  return Object.freeze({ target: value.target, related: Object.freeze(related) });
+  return Object.freeze({ target: value.symbol, related: Object.freeze(related) });
 }
 
 export function buildStructuralEvidence({ symbols, impacts, budget = DEFAULT_BUDGET } = {}) {

@@ -35,6 +35,10 @@ test('merge fails coverage when a reviewable file is missing from all batches', 
   assert.ok(result.coverage < 1);
 });
 
+test('merge skips when there are no reviewable files', () => {
+  assert.equal(mergeBatchResults({ results: [], expectedPaths: [] }).status, 'skipped');
+});
+
 test('allFilesCovered requires every expected file in some batch', () => {
   const batches = [{ files: ['a.mjs'], diff: '' }];
   assert.equal(allFilesCovered({ batches, expectedPaths: ['a.mjs'] }), true);

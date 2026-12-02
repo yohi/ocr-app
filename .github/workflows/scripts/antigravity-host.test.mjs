@@ -552,6 +552,25 @@ test('runHost retries on transient context canceled error and succeeds on subseq
   assert.deepEqual(result, validReview);
 });
 
+test('runHost retries a structured RESOURCE_EXHAUSTED 429 with backoff', async () => {
+  let attempts = 0;
+  const spawn = () => {
+    attempts += 1;
+    if (attempts === 1) {
+      return childFor('', {
+        stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n',
+        exitCode: 3,
+      });
+    }
+    return childFor(JSON.stringify(validReview), { exitCode: 0 });
+  };
+  const result = await runHost({
+    prompt: 'Review the diff.', cwd: '/tmp/trusted', spawn, maxRetries: 1, retryDelayMs: 1,
+  });
+  assert.equal(attempts, 2);
+  assert.deepEqual(result, validReview);
+});
+
 test('runHost retries when headless command permission denial leaves an empty response', async () => {
   let attempts = 0;
   const spawn = () => {

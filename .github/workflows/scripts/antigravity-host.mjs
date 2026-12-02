@@ -650,9 +650,13 @@ async function runMode({
         shouldFallback = true;
         break;
       }
-      if (attempt < attempts && isTransientError(errorMessage)) {
+      const agyError = childResult.agyError;
+      const rateLimited = agyError?.category === 'rate_limited'
+        || agyError?.status === 'RESOURCE_EXHAUSTED'
+        || (agyError?.codeKind === 'http' && agyError?.errorCode === '429');
+      if (attempt < attempts && (rateLimited || isTransientError(errorMessage))) {
         await new Promise(r => setTimeout(r, resolveRetryDelay({
-          category: childResult.agyError?.category, retryDelayMs, attempt,
+          category: rateLimited ? 'rate_limited' : agyError?.category, retryDelayMs, attempt,
         })));
         continue;
       }

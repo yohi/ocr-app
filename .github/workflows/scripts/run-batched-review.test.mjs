@@ -19,6 +19,19 @@ test('runs every batch and merges findings once', async () => {
   assert.equal(result.coverage, 1);
 });
 
+test('empty reviewable set is skipped without invoking any batch', async () => {
+  let invoked = 0;
+  const result = await runBatchedReview({
+    context: { reviewable_files: [], diff: '' },
+    batches: [], evidenceByBatch: [],
+    invokeBatch: async () => { invoked += 1; return { status: 'success' }; },
+    writeResult: () => {},
+  });
+  assert.equal(invoked, 0);
+  assert.equal(result.status, 'skipped');
+  assert.equal(result.coverage, 0);
+});
+
 test('a failed batch fails the whole review and writes one result', async () => {
   let writes = 0;
   const result = await runBatchedReview({

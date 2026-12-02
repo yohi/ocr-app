@@ -4,69 +4,96 @@ import {
   selectChangedSymbols, parseImpactJson, buildStructuralEvidence,
 } from './ocr-structural-context.mjs';
 
-const MAX_HUNKS = 60;
+const MAX_FILES = 60;
+const SAFE_SYMBOL = /^[A-Za-z0-9_$#.\-]{1,128}$/;
 
-function symbolsFromDiff(diff) {
-  const symbols = [];
+function safePath(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256
+    && !value.includes('\0') && !value.startsWith('/') && !value.split(/[\\/]+/).includes('..');
+}
+
+export function hunksFromDiff(diff) {
+  const hunks = [];
   let currentFile = '';
-  for (const line of String(diff).split('\n')) {
+  for (const line of String(diff ?? '').split('\n')) {
     if (line.startsWith('diff --git ')) {
       const match = / b\/([^\s]+)$/.exec(line);
       currentFile = match ? match[1] : '';
       continue;
     }
-    if (!line.startsWith('@@ ') || !currentFile) continue;
-    const header = line.slice(3).split('@@').pop().trim();
-    if (!header || !/^[A-Za-z0-9_$#.\-]{1,128}$/.test(header)) continue;
-    const newRange = /\+(\d+)(?:,(\d+))?/.exec(line);
-    if (!newRange) continue;
-    const lineNumber = Number(newRange[1]);
-    const count = newRange[2] === undefined ? 1 : Number(newRange[2]);
-    symbols.push({ file: currentFile, name: header, line: lineNumber, endLine: lineNumber + Math.max(0, count - 1) });
-    if (symbols.length >= MAX_HUNKS) break;
+    if (!line.startsWith('@@ ') || !safePath(currentFile)) continue;
+    const match = / \+(\d+)(?:,(\d+))?/.exec(line);
+    if (!match) continue;
+    const startLine = Number(match[1]);
+    const count = match[2] === undefined ? 1 : Number(match[2]);
+    hunks.push({ file: currentFile, startLine, endLine: startLine + Math.max(0, count - 1) });
+  }
+  return hunks;
+}
+
+export function parseSymbolMap(source, file) {
+  if (typeof source !== 'string' || !safePath(file)) return [];
+  const symbols = [];
+  for (const line of source.split('\n')) {
+    const match = /^- `([^`]+)` \([^)]*\).*?:(\d+)\s*$/.exec(line.trim());
+    if (!match || !SAFE_SYMBOL.test(match[1])) continue;
+    const lineNumber = Number(match[2]);
+    symbols.push({ file, name: match[1], line: lineNumber, endLine: lineNumber });
+    if (symbols.length >= MAX_FILES) break;
   }
   return symbols;
 }
 
-function normalizeImpact(parsed) {
-  const related = [];
-  const source = parsed?.related ?? parsed?.affected ?? parsed?.impacted ?? [];
-  for (const item of Array.isArray(source) ? source : []) {
-    const file = item?.file ?? item?.path;
-    const symbol = item?.symbol ?? item?.name;
-    const line = item?.line ?? item?.lineNumber;
-    const relation = item?.relation ?? item?.type ?? 'affected';
-    if (typeof file !== 'string' || typeof symbol !== 'string' || !Number.isSafeInteger(line)) continue;
-    related.push({ file, symbol, line, relation: ['caller', 'callee', 'affected'].includes(relation) ? relation : 'affected' });
-  }
-  return { target: parsed.target, related };
-}
-
-export function buildStructuralContext({ context, cliPath = 'codegraph', root = 'target-repo', runCommand = execFileSync } = {}) {
-  const symbols = symbolsFromDiff(context?.diff);
+export function buildStructuralContext({
+  context, cliPath = 'codegraph', root = 'target-repo', runCommand = execFileSync,
+} = {}) {
+  const hunks = hunksFromDiff(context?.diff);
+  const files = [...new Set(hunks.map(hunk => hunk.file))].slice(0, MAX_FILES);
+  const allSymbols = [];
   const impacts = [];
   const relations = [];
-  for (const symbol of symbols) {
+  const byFile = {};
+  for (const file of files) {
     try {
-      const source = runCommand(cliPath, ['impact', symbol.name, '--json', '-d', '2', '-p', root], {
+      const symbolOutput = runCommand(cliPath, ['node', '--file', file, '--symbols-only', '-p', root], {
         encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
       });
-      const parsed = parseImpactJson(source, { maxSymbols: 60 });
-      impacts.push(normalizeImpact(parsed));
-      for (const related of parsed.related) relations.push({ from: symbol.file, to: related.file });
+      const symbols = selectChangedSymbols({
+        symbols: parseSymbolMap(symbolOutput, file),
+        hunks: hunks.filter(hunk => hunk.file === file),
+      });
+      if (symbols.length === 0) continue;
+      const fileImpacts = [];
+      for (const symbol of symbols) {
+        try {
+          const source = runCommand(cliPath, ['impact', symbol.name, '--json', '-d', '2', '-p', root], {
+            encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
+          });
+          const parsed = parseImpactJson(source, { maxSymbols: 60 });
+          fileImpacts.push(parsed);
+          impacts.push(parsed);
+          for (const related of parsed.related) relations.push({ from: file, to: related.file });
+        } catch {
+          continue;
+        }
+      }
+      allSymbols.push(...symbols);
+      byFile[file] = buildStructuralEvidence({ symbols, impacts: fileImpacts });
     } catch {
       continue;
     }
   }
+  const available = impacts.length > 0;
   return Object.freeze({
-    available: true,
-    evidence: buildStructuralEvidence({ symbols, impacts }),
+    available,
+    evidence: available ? buildStructuralEvidence({ symbols: allSymbols, impacts }) : '',
     relations: Object.freeze(relations),
+    byFile: Object.freeze(byFile),
   });
 }
 
 function unavailable() {
-  return Object.freeze({ available: false, evidence: '', relations: Object.freeze([]) });
+  return Object.freeze({ available: false, evidence: '', relations: Object.freeze([]), byFile: Object.freeze({}) });
 }
 
 if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
@@ -78,6 +105,10 @@ if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
     const result = buildStructuralContext({ context });
     fs.writeFileSync(outputPath, JSON.stringify(result));
     console.log(`Structural context: available=${result.available} relations=${result.relations.length}`);
+    if (!result.available) {
+      console.error('STRUCTURAL_CONTEXT_UNAVAILABLE');
+      process.exitCode = 1;
+    }
   } catch (error) {
     console.error('STRUCTURAL_CONTEXT_UNAVAILABLE');
     try {

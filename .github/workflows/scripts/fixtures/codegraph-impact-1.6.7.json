@@ -1,0 +1,135 @@
+{
+  "symbol": "run",
+  "depth": 2,
+  "targets": [
+    {
+      "name": "run",
+      "kind": "function",
+      "filePath": "a.js",
+      "startLine": 1,
+      "id": "function:9860ba6d5d580871b95477ac79d3d864",
+      "qualifiedName": "run",
+      "language": "javascript"
+    }
+  ],
+  "ambiguous": false,
+  "aggregation": "definition",
+  "filteredOut": false,
+  "definitions": [
+    {
+      "definition": {
+        "name": "run",
+        "kind": "function",
+        "filePath": "a.js",
+        "startLine": 1,
+        "id": "function:9860ba6d5d580871b95477ac79d3d864",
+        "qualifiedName": "run",
+        "language": "javascript"
+      },
+      "roots": [
+        "function:9860ba6d5d580871b95477ac79d3d864"
+      ],
+      "nodeCount": 4,
+      "edgeCount": 3,
+      "affected": [
+        {
+          "id": "function:9860ba6d5d580871b95477ac79d3d864",
+          "name": "run",
+          "kind": "function",
+          "filePath": "a.js",
+          "startLine": 1
+        },
+        {
+          "id": "function:7a5c18963b8236a0f42fad2e327a329c",
+          "name": "caller",
+          "kind": "function",
+          "filePath": "a.js",
+          "startLine": 2
+        },
+        {
+          "id": "function:87994bc21660feed1fe6c0f6c17a7efd",
+          "name": "top",
+          "kind": "function",
+          "filePath": "b.js",
+          "startLine": 2
+        },
+        {
+          "id": "file:b.js",
+          "name": "b.js",
+          "kind": "file",
+          "filePath": "b.js",
+          "startLine": 1
+        }
+      ],
+      "edges": [
+        {
+          "source": "function:7a5c18963b8236a0f42fad2e327a329c",
+          "target": "function:9860ba6d5d580871b95477ac79d3d864",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "exact-match",
+            "refName": "run"
+          },
+          "line": 2,
+          "column": 34,
+          "provenance": null
+        },
+        {
+          "source": "function:87994bc21660feed1fe6c0f6c17a7efd",
+          "target": "function:7a5c18963b8236a0f42fad2e327a329c",
+          "kind": "calls",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "caller"
+          },
+          "line": 2,
+          "column": 31,
+          "provenance": null
+        },
+        {
+          "source": "file:b.js",
+          "target": "function:7a5c18963b8236a0f42fad2e327a329c",
+          "kind": "imports",
+          "metadata": {
+            "confidence": 0.9,
+            "resolvedBy": "import",
+            "refName": "caller"
+          },
+          "line": 1,
+          "column": 9,
+          "provenance": null
+        }
+      ]
+    }
+  ],
+  "nodeCount": 4,
+  "edgeCount": 3,
+  "affected": [
+    {
+      "name": "run",
+      "kind": "function",
+      "filePath": "a.js",
+      "startLine": 1
+    },
+    {
+      "name": "caller",
+      "kind": "function",
+      "filePath": "a.js",
+      "startLine": 2
+    },
+    {
+      "name": "top",
+      "kind": "function",
+      "filePath": "b.js",
+      "startLine": 2
+    },
+    {
+      "name": "b.js",
+      "kind": "file",
+      "filePath": "b.js",
+      "startLine": 1
+    }
+  ]
+}

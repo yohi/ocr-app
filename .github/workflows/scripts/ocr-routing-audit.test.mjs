@@ -17,6 +17,7 @@ import {
   validateRoutingAudit,
   validateRoutingAttempts,
 } from './ocr-routing-audit.mjs';
+import { validateAttemptOrder } from './routing-attempts.mjs';
 import { resolveRetryDelay } from './antigravity-host.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
@@ -779,6 +780,18 @@ test('off+Decision audits a configured deep Hydrogen terminal after all three ro
   assert.throws(() => validateRoutingAttempts({
     attempts: badOrder, selectedRoute: selected, certifiedBundle: bundle,
   }), { message: 'AUDIT_EVENT_INVALID' });
+});
+
+test('two batch attempt chains validate as independent chains with unioned results', () => {
+  const chain = (id, batch) => [
+    event({ run_attempt_id: id, event: 'attempt_started', batch_index: batch }),
+    event({ run_attempt_id: id, event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10, batch_index: batch }),
+    event({ run_attempt_id: id, event: 'host_completed', attempt_index: null, model: null, result: null,
+      duration_ms: 10, host_status: 'success', batch_index: batch }),
+  ];
+  const order = validateAttemptOrder([...chain('a'.repeat(32), 1), ...chain('b'.repeat(32), 2)], null, false);
+  assert.equal(order.completed.length, 2);
+  assert.equal(order.success.result, 'host_validated_success');
 });
 
 test('attempt events carry batch index and rate limits get backoff', () => {
