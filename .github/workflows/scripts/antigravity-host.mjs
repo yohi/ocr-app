@@ -51,7 +51,12 @@ function sanitizeProgress(value) {
     .replace(/\u001b[@-_]/g, '')
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
     .replace(/^::/gm, ': :');
-  return sanitize(cleaned);
+  // Child output shares the Actions log stream with host-owned diagnostics.
+  // Escape reserved prefixes so a child cannot forge an indistinguishable row.
+  return sanitize(cleaned.replace(
+    /^(OCR_MODEL_ATTEMPT|ANTIGRAVITY_HOST_DIAGNOSTIC|AGY_ERROR_DIAGNOSTIC|ROUTING_AUDIT_DIAGNOSTIC)\b/gm,
+    '[agy-progress] $1',
+  ));
 }
 
 // Only fixed classifications reach Actions logs; never include stdout, stderr, prompts or error text.
@@ -209,7 +214,8 @@ export function extractPayload(raw) {
 }
 
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
-  executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled, authorizeBeforeSpawn }) {
+  executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
+  authorizeBeforeSpawn, onDiagnostic, attemptIndex, modelCatalog }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   if (typeof authorizeBeforeSpawn === 'function') {
     try {
@@ -245,6 +251,14 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     const workspace = resolvePath(cwd);
     let timer;
     let child;
+    try {
+      const trustedModelIds = Array.isArray(modelCatalog?.models)
+        ? modelCatalog.models.map(entry => entry?.model_id)
+        : [];
+      onDiagnostic(formatModelAttemptDiagnostic({
+        model: effectiveModel, attempt: attemptIndex, trustedModelIds,
+      }));
+    } catch { /* Diagnostic output is best-effort; never change the verdict. */ }
     try {
       const command = certifiedRoute ? executablePath : 'agy';
       child = spawn(command, [
@@ -561,9 +575,6 @@ async function runMode({
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
       const currentIndex = ++attemptIndex;
-      try {
-        onDiagnostic(formatModelAttemptDiagnostic({ model: currentModel, attempt: currentIndex }));
-      } catch { /* Diagnostic output is best-effort; never change the verdict. */ }
       const startedAt = Date.now();
       if (routingMode === 'shadow' || certifiedRoute) {
         emitEvent('attempt_started', currentIndex, normalizeAntigravityModel(currentModel), null, null, null);
@@ -588,6 +599,9 @@ async function runMode({
           routingMode,
           decisionLlmEnabled,
           authorizeBeforeSpawn,
+          onDiagnostic,
+          attemptIndex: currentIndex,
+          modelCatalog,
         });
       } catch (error) {
         childResult = { error };
