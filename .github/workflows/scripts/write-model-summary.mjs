@@ -2,17 +2,47 @@ import fs from 'node:fs';
 import { join } from 'node:path';
 import { createRunBindingFromEnv, assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
 import { validateRoutingDecisionRecord, validateRoutingAudit } from './ocr-routing-audit.mjs';
+import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
 
 const MAX_BYTES = 64 * 1024;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
+const NON_ACTIVE_CERTIFICATION_STATUSES = new Set(['pending', 'suspended', 'revoked']);
 const MODES = new Set(['off', 'shadow', 'enforce']);
 const DECISION_STATUSES = new Set(['succeeded', 'unavailable', 'not_requested', 'invalid_response']);
 const EGRESS_STATUSES = new Set(['allowed', 'denied', 'not_checked']);
 const ROUTE_SOURCES = new Set(['model_decision', 'deterministic_fallback', 'not_requested']);
 const UNKNOWN = '未確認';
 const BACKTICK = String.fromCharCode(96);
-const model = value => typeof value === 'string' && MODEL_ID.test(value) ? BACKTICK + value + BACKTICK : UNKNOWN;
 const enumValue = (value, allowed) => allowed.has(value) ? BACKTICK + value + BACKTICK : UNKNOWN;
+
+function loadTrustedReviewModelIds(catalog) {
+  if (catalog?.schema_version !== '1' || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(catalog.catalog_version)
+    || !Array.isArray(catalog.models) || catalog.models.length === 0) return new Set();
+  const ids = new Set();
+  const trustedIds = new Set();
+  for (const entry of catalog.models) {
+    if (typeof entry?.model_id !== 'string' || !MODEL_ID.test(entry.model_id)
+      || entry.catalog_version !== catalog.catalog_version || ids.has(entry.model_id)) return new Set();
+    ids.add(entry.model_id);
+    if (entry.certification_status === 'certified'
+      && typeof entry.certification_reference === 'string'
+      && /^sha256:[0-9a-f]{64}$/.test(entry.certification_reference)) {
+      if (!isCredentialShapedModelId(entry.model_id)) trustedIds.add(entry.model_id);
+      continue;
+    }
+    if (!NON_ACTIVE_CERTIFICATION_STATUSES.has(entry.certification_status)
+      || entry.certification_reference !== null) return new Set();
+  }
+  return trustedIds;
+}
+
+const model = (value, trustedIds) => typeof value === 'string'
+  && MODEL_ID.test(value) && !isCredentialShapedModelId(value) && trustedIds.has(value)
+  ? BACKTICK + value + BACKTICK : UNKNOWN;
+
+function decisionModelSetting(value) {
+  return typeof value === 'string' && value.length > 0 ? '設定済み（ID非表示）' : UNKNOWN;
+}
 
 function readValidatedRecord(runTemp, filename, binding, validate) {
   try {
@@ -29,7 +59,11 @@ function readValidatedRecord(runTemp, filename, binding, validate) {
   }
 }
 
-export function formatModelSummary({ mode, enabled, configuredDecisionModel, configuredReviewModel, decision = null, selectedRoute = null, audit = null } = {}) {
+export function formatModelSummary({
+  mode, enabled, configuredDecisionModel, configuredReviewModel,
+  decision = null, selectedRoute = null, audit = null, reviewModelCatalog = null,
+} = {}) {
+  const trustedReviewModelIds = loadTrustedReviewModelIds(reviewModelCatalog);
   const decisionEnabled = enabled === 'true';
   let decisionSetting = UNKNOWN;
   if (enabled === 'true') {
@@ -37,12 +71,14 @@ export function formatModelSummary({ mode, enabled, configuredDecisionModel, con
   } else if (enabled === 'false') {
     decisionSetting = '無効';
   }
-  const chosen = selectedRoute?.selected_model_id ?? audit?.selected_review_model ?? null;
-  const actual = audit?.executed_review_model ?? null;
+  const chosen = model(selectedRoute?.selected_model_id ?? audit?.selected_review_model ?? null, trustedReviewModelIds);
+  const actualModelId = audit?.executed_review_model ?? null;
+  const actual = actualModelId === null ? '未確定（有効な監査記録なし）'
+    : model(actualModelId, trustedReviewModelIds);
   let attempts = UNKNOWN;
   if (audit !== null) {
     if (audit.attempted_review_models?.length) {
-      attempts = audit.attempted_review_models.map(model).join(', ');
+      attempts = audit.attempted_review_models.map(value => model(value, trustedReviewModelIds)).join(', ');
     } else {
       attempts = 'なし';
     }
@@ -59,15 +95,15 @@ export function formatModelSummary({ mode, enabled, configuredDecisionModel, con
   const routeSource = selectedRoute ? enumValue(selectedRoute.route_source, ROUTE_SOURCES) : UNKNOWN;
   const rows = [
     ['判断特化LLM', decisionSetting],
-    ['判断特化LLMモデル（設定）', model(configuredDecisionModel)],
+    ['判断特化LLMモデル（設定）', decisionModelSetting(configuredDecisionModel)],
     ['判断特化LLM経路', 'OpenRouter Decisions API'],
     ['判断結果', status],
     ['判断API送信状態', egress],
     ['ルーティングモード', enumValue(mode, MODES)],
-    ['レビュー既定モデル（設定）', model(configuredReviewModel)],
-    ['レビュー選択モデル（実行証明ではない）', model(chosen)],
+    ['レビュー既定モデル（設定）', model(configuredReviewModel, trustedReviewModelIds)],
+    ['レビュー選択モデル（実行証明ではない）', chosen],
     ['モデル選択元', routeSource],
-    ['レビュー実行モデル（監査記録）', actual ? model(actual) : '未確定（有効な監査記録なし）'],
+    ['レビュー実行モデル（監査記録）', actual],
     ['レビュー試行モデル（監査記録）', attempts],
   ];
   // A configured model is not evidence that a call occurred or succeeded.
@@ -87,6 +123,11 @@ export function formatModelSummary({ mode, enabled, configuredDecisionModel, con
 }
 
 export async function renderModelSummary({ env = process.env } = {}) {
+  let reviewModelCatalog = null;
+  try {
+    const { loadReviewModelCatalogFromEnv } = await import('./review-model-catalog-source.mjs');
+    reviewModelCatalog = loadReviewModelCatalogFromEnv(env).catalog;
+  } catch { /* Invalid or absent Variables must not fall back to checked-in configuration. */ }
   let binding = null;
   try { binding = createRunBindingFromEnv(env); } catch { /* No trusted run binding: show configuration only. */ }
   const runTemp = env.RUNNER_TEMP;
@@ -105,6 +146,7 @@ export async function renderModelSummary({ env = process.env } = {}) {
     enabled: env.DECISION_LLM_ENABLED,
     configuredDecisionModel: env.DECISION_LLM_MODEL_ID,
     configuredReviewModel: env.OCR_LLM_MODEL || 'gemini-3.8-flash-medium',
+    reviewModelCatalog,
     decision, selectedRoute, audit,
   });
 }

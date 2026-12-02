@@ -21,6 +21,16 @@ test('preparation failure takes precedence over later host and audit consequence
   assert.doesNotMatch(detail, /ENOENT|json_parse_failed/);
 });
 
+test('catalog configuration errors have fixed public guidance without exposing values', () => {
+  const detail = publicFailureDiagnosticFromEnv({
+    PREPARE_FAILURE_CODE: 'REVIEW_MODEL_CATALOG_INVALID',
+    PREPARE_FAILURE_STAGE: 'OTHER',
+  });
+  assert.match(detail, /REVIEW_MODEL_CATALOG_INVALID/);
+  assert.match(detail, /Repository VariablesとSHA-256/);
+  assert.doesNotMatch(detail, /catalog JSON|sample-model/);
+});
+
 test('host diagnosis exposes stage, reason and bounded exit code without raw text', () => {
   const raw = 'ANTIGRAVITY_HOST_DIAGNOSTIC stage=process_exit reason=nonzero_exit output_format=unknown exit_code=17 attempt=2';
   const parsed = parseHostDiagnostic(raw);
@@ -138,16 +148,22 @@ test('input truncation diagnosis does not recommend quota recovery for a side-ef
 });
 
 test('model attempt diagnostic round-trips a pinned model id and bounded attempt', () => {
-  const line = formatModelAttemptDiagnostic({ model: 'gemini-4-hydrogen-high', attempt: 3 });
+  const line = formatModelAttemptDiagnostic({
+    model: 'gemini-4-hydrogen-high',
+    attempt: 3,
+    trustedModelIds: ['gemini-4-hydrogen-high'],
+  });
   assert.equal(line, 'OCR_MODEL_ATTEMPT model=gemini-4-hydrogen-high attempt=3 phase=start');
   assert.deepEqual(parseModelAttemptDiagnostic(line),
     { model: 'gemini-4-hydrogen-high', attempt: '3', phase: 'start' });
 });
 
 test('model attempt diagnostic bounds ids and attempts and rejects hostile lines', () => {
-  assert.equal(formatModelAttemptDiagnostic({ model: 'Bearer ghp_SECRET\nfoo', attempt: 1 }),
+  assert.equal(formatModelAttemptDiagnostic({
+    model: 'Bearer ghp_SECRET\nfoo', attempt: 1, trustedModelIds: ['Bearer ghp_SECRET\nfoo'],
+  }),
     'OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start');
-  assert.equal(formatModelAttemptDiagnostic({ model: 'valid-id', attempt: 10000 }),
+  assert.equal(formatModelAttemptDiagnostic({ model: 'valid-id', attempt: 10000, trustedModelIds: ['valid-id'] }),
     'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=start');
   const invalid = [
     'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=other',
@@ -157,4 +173,36 @@ test('model attempt diagnostic bounds ids and attempts and rejects hostile lines
     'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=start\ninjected',
   ];
   for (const line of invalid) assert.equal(parseModelAttemptDiagnostic(line), null);
+});
+
+test('model attempt diagnostic only publishes IDs from a trusted inventory', () => {
+  for (const model of [
+    'unlisted-but-valid-model',
+    'ghp_dummy_secret_token_1234567890',
+    'github_pat_dummy_secret_token_1234567890',
+    'sk-dummy_secret_token_1234567890',
+  ]) {
+    assert.equal(formatModelAttemptDiagnostic({
+      model, attempt: 2, trustedModelIds: ['known-model'],
+    }), 'OCR_MODEL_ATTEMPT model=unavailable attempt=2 phase=start');
+  }
+});
+
+test('model attempt diagnostic redacts credential-shaped IDs even when they are catalog-listed', () => {
+  for (const model of [
+    'AKIA1234567890123456',
+    'ASIA1234567890123456',
+    'AIza0123456789abcdefghijklmnopqrstuvwxyzABC',
+    'xoxb-1234567890-1234567890',
+    'ghp_dummy_secret_token_1234567890',
+    'github_pat_dummy_secret_token_1234567890',
+    'sk-dummy_secret_token_1234567890',
+    'oauth-secret-value',
+    'ya29.secret-value',
+    '1//secret-value',
+  ]) {
+    assert.equal(formatModelAttemptDiagnostic({
+      model, attempt: 2, trustedModelIds: [model],
+    }), 'OCR_MODEL_ATTEMPT model=unavailable attempt=2 phase=start', model);
+  }
 });
