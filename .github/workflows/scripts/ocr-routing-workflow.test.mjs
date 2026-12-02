@@ -61,6 +61,15 @@ test('off mode retains legacy Host and skips routing steps', () => {
   assert.match(host, /onProgress: chunk => process\.stderr\.write\(chunk\)/);
 });
 
+test('Host step logs the model used by every attempt', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /parseModelAttemptDiagnostic, parseAgyErrorDiagnostic/);
+  assert.match(host, /const modelAttempt = parseModelAttemptDiagnostic\(line\)/);
+  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt\) return;/);
+  assert.match(host, /console\.error\(line\)/);
+  assert.doesNotMatch(host, /HOST_MODEL_ATTEMPT=/);
+});
+
 test('shadow fallback requires startup approval and handles absent prepared route best-effort', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /if:.*!cancelled\(\)/);

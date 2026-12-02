@@ -352,7 +352,7 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { parseHostDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const context = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             let groupFilesIntoBatches = null;
             let runBatchedReview = null;
@@ -485,12 +485,13 @@ jobs:
                   onDiagnostic: line => {
                     const diagnostic = parseHostDiagnostic(line);
                     const agy = parseAgyErrorDiagnostic(line);
-                    if (!diagnostic && !agy) return;
+                    const modelAttempt = parseModelAttemptDiagnostic(line);
+                    if (!diagnostic && !agy && !modelAttempt) return;
                     console.error(line);
                     try {
                       if (agy) {
                         fs.appendFileSync(process.env.GITHUB_ENV, `HOST_AGY_DIAGNOSTIC=${line}\n`);
-                      } else {
+                      } else if (diagnostic) {
                         fs.appendFileSync(process.env.GITHUB_ENV, [
                           `HOST_DIAG_STAGE=${diagnostic.stage}`,
                           `HOST_DIAG_REASON=${diagnostic.reason}`,
