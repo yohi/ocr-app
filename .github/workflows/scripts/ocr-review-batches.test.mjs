@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   groupFilesIntoBatches, mergeBatchResults, allFilesCovered, splitDiffByHunks,
 } from './ocr-review-batches.mjs';
+import { parseReviewDiff } from './ocr-diff-files.mjs';
 
 test('related files stay in one batch and every changed line is preserved', () => {
   const files = ['a.mjs', 'b.mjs', 'c.mjs'];
@@ -11,7 +12,33 @@ test('related files stay in one batch and every changed line is preserved', () =
   const { batches } = groupFilesIntoBatches({ files, diffByFile, relations, limits: { maxDiffChars: 700, maxFilesPerBatch: 2 } });
   assert.equal(batches.length, 2);
   assert.deepEqual(batches[0].files.sort(), ['a.mjs', 'b.mjs']);
-  assert.equal(batches.reduce((n, b) => n + b.diff.length, 0), 900);
+  assert.equal(batches.reduce((n, b) => n + b.diff.length, 0), 901);
+});
+
+test('batched file diffs retain boundaries when neither diff has a trailing newline', () => {
+  const files = ['a.mjs', 'b.mjs'];
+  const diffByFile = {
+    'a.mjs': [
+      'diff --git a/a.mjs b/a.mjs',
+      '--- a/a.mjs',
+      '+++ b/a.mjs',
+      '@@ -1 +1 @@',
+      '-oldA',
+      '+newA',
+    ].join('\n'),
+    'b.mjs': [
+      'diff --git a/b.mjs b/b.mjs',
+      '--- a/b.mjs',
+      '+++ b/b.mjs',
+      '@@ -1 +1 @@',
+      '-oldB',
+      '+newB',
+    ].join('\n'),
+  };
+  const { batches } = groupFilesIntoBatches({ files, diffByFile });
+
+  assert.equal(batches.length, 1);
+  assert.deepEqual(parseReviewDiff(batches[0].diff).files, files);
 });
 
 test('batches reviewable paths with Unicode and punctuation', () => {

@@ -100,7 +100,7 @@ export function groupFilesIntoBatches({ files, diffByFile, relations, limits } =
   const flush = () => {
     if (!current.length) return;
     batches.push({
-      files: [...current], chars: currentLength, diff: current.map(file => String(diffMap[file] ?? '')).join(''),
+      files: [...current], chars: currentLength, diff: current.map(file => String(diffMap[file] ?? '')).join('\n'),
       diffPresent: current.every(file => typeof diffMap[file] === 'string' && diffMap[file].trim().length > 0),
     });
     current = [];
@@ -116,10 +116,10 @@ export function groupFilesIntoBatches({ files, diffByFile, relations, limits } =
         }
         continue;
       }
-      const added = currentLength + diff.length;
+      const added = currentLength + diff.length + (current.length > 0 ? 1 : 0);
       if (current.length && (added > maxChars || current.length >= maxFiles)) flush();
       current.push(file);
-      currentLength = currentLength + diff.length;
+      currentLength += diff.length + (current.length > 1 ? 1 : 0);
     }
   }
   flush();

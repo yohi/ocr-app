@@ -58,6 +58,33 @@ test('parses Git headers with unquoted spaces and UTF-8 octal escapes', () => {
   assert.deepEqual([...coverage.files].sort(), expectedPaths);
 });
 
+test('uses file metadata to disambiguate unquoted paths containing a b/ sequence', () => {
+  const path = 'dir b/sub b/file.mjs';
+  const diff = [
+    `diff --git a/${path} b/${path}`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    '@@ -1 +1 @@',
+    '+content',
+  ].join('\n');
+
+  const parsed = parseReviewDiff(diff);
+  assert.deepEqual(parsed.files, [path]);
+  assert.equal(parsed.malformed.length, 0);
+});
+
+test('marks ambiguous unquoted Git headers malformed when metadata cannot resolve them', () => {
+  const diff = [
+    'diff --git a/dir b/sub b/file.mjs b/dir b/sub b/file.mjs',
+    '@@ -1 +1 @@',
+    '+content',
+  ].join('\n');
+
+  const parsed = parseReviewDiff(diff);
+  assert.deepEqual(parsed.files, []);
+  assert.equal(parsed.malformed.length, 1);
+});
+
 test('parses added, deleted and renamed files', () => {
   const added = ['diff --git a/new.mjs b/new.mjs', 'new file mode 100644', '--- /dev/null', '+++ b/new.mjs', '@@ -0,0 +1 @@', '+added'].join('\n');
   const deleted = ['diff --git a/old.mjs b/old.mjs', 'deleted file mode 100644', '--- a/old.mjs', '+++ /dev/null', '@@ -1 +0,0 @@', '-deleted'].join('\n');
@@ -67,6 +94,16 @@ test('parses added, deleted and renamed files', () => {
   assert.match(parsed.byFile.get('new.mjs'), /\+added/);
   assert.match(parsed.byFile.get('old.mjs'), /-deleted/);
   assert.ok(parsed.byFile.has('new-name.mjs'));
+});
+
+test('uses the new path for a renamed diff when file metadata is absent', () => {
+  const diff = [
+    'diff --git a/old-name.mjs b/new-name.mjs',
+    '@@ -1 +1 @@',
+    '+updated',
+  ].join('\n');
+
+  assert.deepEqual(parseReviewDiff(diff).files, ['new-name.mjs']);
 });
 
 test('missing diff is never replaced by an empty string success', () => {

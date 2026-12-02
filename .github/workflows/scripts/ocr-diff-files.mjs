@@ -57,6 +57,25 @@ function splitGitTokens(source) {
   return quoted || escaped ? [] : tokens;
 }
 
+function splitGitHeader(header) {
+  const tokens = splitGitTokens(header);
+  if (tokens.length === 2) {
+    const oldPath = decodePrefixed(tokens[0], 'a/');
+    const newPath = decodePrefixed(tokens[1], 'b/');
+    return oldPath && newPath ? [{ oldPath, newPath }] : [];
+  }
+
+  const candidates = [];
+  let separator = header.indexOf(' b/');
+  while (separator !== -1) {
+    const oldPath = decodePrefixed(header.slice(0, separator), 'a/');
+    const newPath = decodePrefixed(header.slice(separator + 1), 'b/');
+    if (oldPath && newPath) candidates.push({ oldPath, newPath });
+    separator = header.indexOf(' b/', separator + 1);
+  }
+  return candidates;
+}
+
 function stripPrefix(path, prefix) {
   return typeof path === 'string' && path.startsWith(prefix) ? path.slice(prefix.length) : null;
 }
@@ -82,8 +101,15 @@ export function parseReviewDiff(diff) {
   let current = null;
   const commit = () => {
     if (!current) return;
-    const path = current.renameTo ?? (current.newPath && current.newPath !== '/dev/null' ? current.newPath : current.oldPath);
-    if (!path || path === '/dev/null') {
+    const candidates = current.pathCandidates.filter(candidate =>
+      (current.oldPathHint === null || current.oldPathHint === '/dev/null' || current.oldPathHint === candidate.oldPath)
+      && (current.newPathHint === null || current.newPathHint === '/dev/null' || current.newPathHint === candidate.newPath)
+      && (current.renameFrom === null || current.renameFrom === candidate.oldPath)
+      && (current.renameTo === null || current.renameTo === candidate.newPath));
+    const selected = candidates.length === 1 ? candidates[0] : null;
+    const path = current.renameTo ?? (current.newPathHint === '/dev/null'
+      ? selected?.oldPath : selected?.newPath);
+    if (!selected || !path || path === '/dev/null') {
       malformed.push(current.header);
     } else {
       byFile.set(path, current.lines.join('\n'));
@@ -95,26 +121,24 @@ export function parseReviewDiff(diff) {
     if (line.startsWith('diff --git ')) {
       commit();
       const header = line.slice('diff --git '.length);
-      let tokens = splitGitTokens(header);
-      if (tokens.length !== 2) {
-        const separator = header.lastIndexOf(' b/');
-        if (header.startsWith('a/') && separator > 1) {
-          tokens = [header.slice(0, separator), header.slice(separator + 1)];
-        }
-      }
-      const oldPath = tokens.length === 2 ? decodePrefixed(tokens[0], 'a/') : null;
-      const newPath = tokens.length === 2 ? decodePrefixed(tokens[1], 'b/') : null;
-      if (!oldPath || !newPath) {
+      const pathCandidates = splitGitHeader(header);
+      if (pathCandidates.length === 0) {
         malformed.push(line);
         current = null;
         continue;
       }
-      current = { header: line, oldPath, newPath, renameTo: null, lines: [line] };
+      current = {
+        header: line, pathCandidates, oldPathHint: null, newPathHint: null,
+        renameFrom: null, renameTo: null, lines: [line],
+      };
       continue;
     }
     if (!current) continue;
     current.lines.push(line);
-    if (line.startsWith('rename to ')) current.renameTo = pathFromLine(line);
+    if (line.startsWith('--- ')) current.oldPathHint = pathFromLine(line);
+    else if (line.startsWith('+++ ')) current.newPathHint = pathFromLine(line);
+    else if (line.startsWith('rename from ')) current.renameFrom = pathFromLine(line);
+    else if (line.startsWith('rename to ')) current.renameTo = pathFromLine(line);
   }
   commit();
   return Object.freeze({
