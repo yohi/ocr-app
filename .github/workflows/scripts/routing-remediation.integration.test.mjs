@@ -18,6 +18,7 @@ import { fetchCurrentRoutingAuthorization } from './routing-authorization.mjs';
 import { evaluateRoutingStartup, hashRoutingSourceManifest } from './routing-authorization.mjs';
 import { readRoutingExecutionContext, writeRoutingExecutionContext } from './routing-execution-context.mjs';
 import { run as postOcrComments } from './post-ocr-comments.mjs';
+import { reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
 
@@ -96,7 +97,8 @@ function routingDecision(runBinding, reviewableFileCount = 1) {
 
 function authorizedTrust(mode, repoId = 7, fullName = 'owner/repo', digests = {}) {
   const policySha256 = digests.policySha256 ?? `sha256:${'b'.repeat(64)}`;
-  const catalogSha256 = digests.catalogSha256 ?? `sha256:${'c'.repeat(64)}`;
+  const catalog = { schema_version: '1', catalog_version: '1', models: [], strategies: {}, unknown_risk_strategy: 'deep' };
+  const catalogSha256 = digests.catalogSha256 ?? reviewModelCatalogSha256(catalog);
   const sourceManifestSha256 = digests.sourceManifestSha256 ?? `sha256:${'d'.repeat(64)}`;
   const kinds = ['owner_operation', 'security', 'audit_operation', 'g1'];
   if (mode === 'enforce') kinds.push('g2', 'g3', 'g4');
@@ -118,7 +120,7 @@ function authorizedTrust(mode, repoId = 7, fullName = 'owner/repo', digests = {}
     issued_at: '2025-01-01T00:00:00.000Z', expires_at: '2027-01-01T00:00:00.000Z', policy_sha256: policySha256,
     catalog_sha256: catalogSha256, approval_refs: approvals.map(item => item.ref) }] };
   return { registry, operationalDossiers, policySha256, catalogSha256, sourceManifestSha256,
-    index: {}, catalog: { schema_version: '1', catalog_version: '1', models: [], strategies: {}, unknown_risk_strategy: 'deep' },
+    index: {}, catalog,
     riskPolicy: JSON.parse(readFileSync(new URL('../config/review-risk-policy.json', import.meta.url), 'utf8')),
     egressPolicy: { schema_version: '1', destination: 'openrouter-decisions', policy_version: '1', approval_reference_format: 'OWNER-<approval-id>', allowed_repositories: [] },
     readEvidence: () => { throw new Error('unexpected evidence read'); }, readCliIdentity: () => { throw new Error('unexpected CLI read'); } };

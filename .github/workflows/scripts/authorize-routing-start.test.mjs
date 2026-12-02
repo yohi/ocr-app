@@ -6,12 +6,14 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
 import { hashRoutingSourceManifest } from './routing-authorization.mjs';
+import { reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
 const timestamp = '2026-10-21T12:00:00.000Z';
 const issuedAt = '2026-10-21T11:00:00.000Z';
 const expiresAt = '2026-10-21T13:00:00.000Z';
 const digest = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const root = process.cwd();
+const catalogFixture = JSON.parse(readFileSync(resolve(root, '.github/workflows/config/review-model-catalog.json')));
 
 function currentHashes() {
   const tracked = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean);
@@ -75,6 +77,8 @@ function baseInput(overrides = {}) {
       env: {
         DECISION_ROUTING_MODE: 'shadow', GITHUB_TOKEN: 'central-token', TARGET_TOKEN: 'target-app-token',
         GITHUB_REPOSITORY: 'central/repo', TARGET_REPO: 'target/repo', SELF_REPO_PATH: root,
+        OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalogFixture),
+        OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalogFixture),
         GITHUB_OUTPUT: '/tmp/output',
       },
       now: () => timestamp,
@@ -130,6 +134,18 @@ test('shadow and enforce startup authorize populated registries and write true e
     input.env.DECISION_ROUTING_MODE = mode;
     await authorizeRoutingStart(input);
     assert.deepEqual(outputs, ['ROUTING_START_AUTHORIZED=true']);
+  }
+});
+
+test('routing startup fails closed when catalog Variables are absent or have an invalid digest', async () => {
+  for (const mutate of [
+    env => { delete env.OCR_REVIEW_MODEL_CATALOG_JSON; },
+    env => { env.OCR_REVIEW_MODEL_CATALOG_SHA256 = 'not-a-sha'; },
+  ]) {
+    const { input, outputs } = baseInput({ fetchCurrentAuthorization: async () => authorizedAuthority('shadow') });
+    mutate(input.env);
+    await assert.rejects(authorizeRoutingStart(input), { message: 'ROUTING_ACTIVATION_DENIED' });
+    assert.deepEqual(outputs, ['ROUTING_START_AUTHORIZED=false']);
   }
 });
 

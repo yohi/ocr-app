@@ -14,6 +14,7 @@ import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic,
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
+import { canonicalizeReviewModelCatalog, reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
 
@@ -66,6 +67,7 @@ function fixture(count = 1) {
     ['/tmp/ocr-result.json', JSON.stringify({ status: count ? 'success' : 'skipped' })],
     ['/run/ocr-review-context.json', '{}'],
     ['/run/ocr-routing-execution-context.json', '{}'],
+    ['/run/ocr-routing/review-model-catalog.json', canonicalizeReviewModelCatalog(catalog)],
   ]);
   const resultBytes = Buffer.from(files.get('/tmp/ocr-result.json'));
   const resultDirectory = fs.mkdtempSync(path.join(tmpdir(), 'ocr-entrypoint-result-'));
@@ -95,6 +97,8 @@ function fixture(count = 1) {
   const env = { RUNNER_TEMP: '/run', GITHUB_OUTPUT: '/out', DECISION_ROUTING_MODE: 'enforce', COMMIT_SHA: binding.headSha,
     GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_REPOSITORY: 'central/repo',
     TARGET_REPO: 'owner/repo', PR_NUMBER: '1', GITHUB_TOKEN: 'target-test', CENTRAL_GITHUB_TOKEN: 'central-test',
+    OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalog),
+    OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalog),
     VALIDATION_STATUS: 'passed', HEAD_STATUS: 'passed', DELIVERY_OUTCOME: 'success', ARTIFACT_ID: 'artifact', CHECK_RUN_ID: '1',
     VALIDATED_RESULT_SHA256: crypto.createHash('sha256').update(resultBytes).digest('hex'),
     OCR_RESULT_PATH: resultPath };
@@ -119,6 +123,14 @@ function fixture(count = 1) {
     'routing-execution-context.mjs': { readRoutingExecutionContext: () => ({}), revalidateRoutingExecutionContext: revalidate },
     'load-review-certification.mjs': { createRoutingEvidenceReader: () => () => Buffer.from('evidence'),
       readInstalledCliIdentity: () => ({ binarySha256: 'e'.repeat(64) }) },
+    'review-model-catalog-source.mjs': {
+      loadReviewModelCatalogFromEnv: input => ({
+        catalog: JSON.parse(input.OCR_REVIEW_MODEL_CATALOG_JSON),
+        catalogSha256: input.OCR_REVIEW_MODEL_CATALOG_SHA256,
+      }),
+      canonicalizeReviewModelCatalog,
+      reviewModelCatalogSha256,
+    },
     'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode },
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
@@ -298,11 +310,12 @@ test('production publisher reports success only after its single real posting ad
   assert.deepEqual(value.outputs, ['PUBLISHED=true\n']);
 });
 
-test('routing artifact upload contains exactly the three public audit files', () => {
+test('routing artifact upload contains the public audit files and catalog snapshot', () => {
   const files = step('Upload routing audit').match(/path: \|\n([\s\S]*?)\n          if-no-files-found/)[1]
     .trim().split('\n').map(line => line.trim());
   assert.deepEqual(files, ['${{ runner.temp }}/ocr-routing/decision.json',
-    '${{ runner.temp }}/ocr-routing/attempts.ndjson', '${{ runner.temp }}/ocr-routing/final.json']);
+    '${{ runner.temp }}/ocr-routing/attempts.ndjson', '${{ runner.temp }}/ocr-routing/final.json',
+    '${{ runner.temp }}/ocr-routing/review-model-catalog.json']);
 });
 
 // Resolve the final step's actual Actions output references, so missing YAML
@@ -524,7 +537,13 @@ for (const [name, reason] of [
       }
       const result = await execute(name, value.imports, value.env);
       assert.equal(result.exitCode, 1);
-      assert.deepEqual(result.logs, [reason]);
+      const diagnostic = name === 'Prepare dynamic routing'
+        ? 'ROUTING_PREPARE_DIAGNOSTIC code=UNKNOWN stage=OTHER'
+        : name === 'Finalize routing audit'
+          ? 'ROUTING_AUDIT_DIAGNOSTIC code=UNKNOWN stage=LOAD_INPUTS reason=OTHER'
+          : null;
+      assert.deepEqual(result.logs, [...(diagnostic ? [diagnostic] : []), reason]);
+      assert.doesNotMatch(result.logs.join('\n'), new RegExp(marker));
       assert.ok(!value.calls.includes('post'));
     });
   }
@@ -545,7 +564,13 @@ for (const [name, reason] of [
       return value.imports(source);
     }, value.env);
     assert.equal(result.exitCode, 1);
-    assert.deepEqual(result.logs, [reason]);
+    const diagnostic = name === 'Prepare dynamic routing'
+      ? 'ROUTING_PREPARE_DIAGNOSTIC code=UNKNOWN stage=OTHER'
+      : name === 'Finalize routing audit'
+        ? 'ROUTING_AUDIT_DIAGNOSTIC code=UNKNOWN stage=LOAD_INPUTS reason=OTHER'
+        : null;
+    assert.deepEqual(result.logs, [...(diagnostic ? [diagnostic] : []), reason]);
+    assert.doesNotMatch(result.logs.join('\n'), /PR_BODY_SECRET_SENTINEL/);
   });
 }
 
@@ -581,7 +606,11 @@ test('production finalizer contains a missing decision after failed preparation'
   value.files.delete('/run/ocr-routing/final.json');
   const result = await execute('Finalize routing audit', value.imports, value.env);
   assert.equal(result.exitCode, 1);
-  assert.deepEqual(result.logs, ['ROUTING_AUDIT_MISSING']);
+  assert.deepEqual(result.logs, [
+    'ROUTING_AUDIT_DIAGNOSTIC code=UNKNOWN stage=LOAD_INPUTS reason=OTHER',
+    'ROUTING_AUDIT_MISSING',
+  ]);
+  assert.doesNotMatch(result.logs.join('\n'), /ENOENT|review-model-catalog/);
   assert.ok(!value.files.has('/run/ocr-routing/final.json'));
   assert.deepEqual(value.calls, []);
 });
@@ -597,7 +626,11 @@ test('production preparation captures enforce source-manifest git stderr', async
   const result = await execute('Prepare dynamic routing', value.imports, value.env);
   assert.equal(result.exitCode, 1);
   assert.deepEqual(options?.stdio, ['ignore', 'pipe', 'pipe']);
-  assert.deepEqual(result.logs, ['ROUTING_ACTIVATION_DENIED']);
+  assert.deepEqual(result.logs, [
+    'ROUTING_PREPARE_DIAGNOSTIC code=UNKNOWN stage=OTHER',
+    'ROUTING_ACTIVATION_DENIED',
+  ]);
+  assert.doesNotMatch(result.logs.join('\n'), /PR_BODY_SECRET_SENTINEL/);
 });
 
 test('failure diagnostics flow to PR Checks without relaxing the posting Gate', () => {
