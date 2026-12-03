@@ -185,25 +185,84 @@ jobs:
           rm -f -- "$archive"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Resolve immutable review snapshots
+        if: steps.target.outputs.internal == 'true'
+        working-directory: target-repo
+        env:
+          BASE_REF: ${{ github.event.client_payload.base_ref }}
+          COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
+          RUNNER_TEMP: ${{ runner.temp }}
+          OCR_RULE_PATH: ../self-repo/.github/workflows/config/markdown-review-rules.json
+          OCR_SNAPSHOTS_PATH: ${{ runner.temp }}/ocr-review-snapshots.json
+          OCR_SELECTION_PATH: ${{ runner.temp }}/ocr-review-selection.json
+        run: |
+          node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          import { createHash } from 'node:crypto';
+          const { resolveReviewSnapshots } = await import('../self-repo/.github/workflows/scripts/prepare-ocr-review-context.mjs');
+          const snapshots = await resolveReviewSnapshots({
+            baseRef: process.env.BASE_REF,
+            commitSha: process.env.COMMIT_SHA,
+            cwd: process.cwd(),
+          });
+          const ruleDigest = createHash('sha256')
+            .update(fs.readFileSync(process.env.OCR_RULE_PATH))
+            .digest('hex');
+          fs.writeFileSync(process.env.OCR_SNAPSHOTS_PATH, JSON.stringify({ ...snapshots, ruleDigest }));
+          fs.appendFileSync(process.env.GITHUB_ENV, [
+            `BASE_TIP_SHA=${snapshots.baseTipSha}`,
+            `MERGE_BASE_SHA=${snapshots.mergeBaseSha}`,
+            `HEAD_SHA=${snapshots.headSha}`,
+            `OCR_RULE_SHA256=${ruleDigest}`,
+            `OCR_SNAPSHOTS_PATH=${process.env.OCR_SNAPSHOTS_PATH}`,
+            `OCR_SELECTION_PATH=${process.env.OCR_SELECTION_PATH}`,
+            '',
+          ].join('\n'));
+          console.log('OCR_REVIEW_SNAPSHOTS_RESOLVED');
+          NODE
+
       - name: Validate deterministic review selection
         if: steps.target.outputs.internal == 'true'
         working-directory: target-repo
         env:
           BASE_REF: ${{ github.event.client_payload.base_ref }}
           COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
+          OCR_RULE_PATH: ../self-repo/.github/workflows/config/markdown-review-rules.json
+          OCR_PREVIEW_PATH: ${{ runner.temp }}/ocr-preview.json
+          OCR_SNAPSHOTS_PATH: ${{ runner.temp }}/ocr-review-snapshots.json
+          OCR_SELECTION_PATH: ${{ runner.temp }}/ocr-review-selection.json
         run: |
           ocr delegate preview --format json \
-            --rule ../self-repo/.github/workflows/config/markdown-review-rules.json \
-            --from "origin/$BASE_REF" \
-            --to "$COMMIT_SHA" > "$RUNNER_TEMP/ocr-preview.json"
-          node --input-type=module - <<'EOF'
+            --rule "$OCR_RULE_PATH" \
+            --from "$BASE_TIP_SHA" \
+            --to "$HEAD_SHA" > "$OCR_PREVIEW_PATH"
+          node --input-type=module - <<'NODE'
           import fs from 'node:fs';
-          import { countReviewableFiles } from '../self-repo/.github/workflows/scripts/validate-ocr-result.mjs';
-          const preview = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-preview.json`, 'utf8'));
-          const count = countReviewableFiles(preview);
-          fs.appendFileSync(process.env.GITHUB_ENV, `OCR_EXPECTED_REVIEWABLE_FILES=${count}\n`);
-          console.log(`OCR selected ${count} reviewable file(s)`);
-          EOF
+          const { readChangedFiles } = await import('../self-repo/.github/workflows/scripts/ocr-diff-files.mjs');
+          const { validateBoundPreview } = await import('../self-repo/.github/workflows/scripts/opencodereview-contract.mjs');
+          const snapshots = JSON.parse(fs.readFileSync(process.env.OCR_SNAPSHOTS_PATH, 'utf8'));
+          const preview = JSON.parse(fs.readFileSync(process.env.OCR_PREVIEW_PATH, 'utf8'));
+          const changedFiles = await readChangedFiles({ snapshots, cwd: process.cwd() });
+          const selection = validateBoundPreview({
+            preview,
+            snapshots,
+            changedFiles,
+            ruleDigest: process.env.OCR_RULE_SHA256,
+          });
+          if (!selection.complete) {
+            console.error('OCR_PREVIEW_SELECTION_INVALID');
+            process.exit(1);
+          }
+          fs.writeFileSync(process.env.OCR_SELECTION_PATH, JSON.stringify({
+            ...selection,
+            snapshots,
+            ruleDigest: process.env.OCR_RULE_SHA256,
+            changedFiles,
+          }));
+          fs.appendFileSync(process.env.GITHUB_ENV,
+            `OCR_EXPECTED_REVIEWABLE_FILES=${selection.reviewableFiles.length}\n`);
+          console.log(`OCR selected ${selection.reviewableFiles.length} verified reviewable file(s)`);
+          NODE
 
       - name: Prepare trusted review context
         if: steps.target.outputs.internal == 'true'
@@ -214,6 +273,9 @@ jobs:
           OCR_RULE_PATH: ../self-repo/.github/workflows/config/markdown-review-rules.json
           OCR_PREVIEW_PATH: ${{ runner.temp }}/ocr-preview.json
           OCR_CONTEXT_PATH: ${{ runner.temp }}/ocr-review-context.json
+          OCR_SNAPSHOTS_PATH: ${{ runner.temp }}/ocr-review-snapshots.json
+          OCR_SELECTION_PATH: ${{ runner.temp }}/ocr-review-selection.json
+          OCR_INTERNAL_CONTEXT_PATH: ${{ runner.temp }}/ocr-internal-context.json
         run: |
           node ../self-repo/.github/workflows/scripts/prepare-ocr-review-context.mjs
 

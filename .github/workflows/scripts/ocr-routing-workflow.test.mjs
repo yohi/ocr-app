@@ -325,3 +325,23 @@ test('certified CLI installer verifies both digests and refuses malformed or mis
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('workflow fixes B/M/H and the trusted rule digest before preview, then validates selection before context', () => {
+  const identity = step('Resolve immutable review snapshots');
+  const preview = step('Validate deterministic review selection');
+  const context = step('Prepare trusted review context');
+  const identityIndex = workflow.indexOf('- name: Resolve immutable review snapshots');
+  const previewIndex = workflow.indexOf('- name: Validate deterministic review selection');
+  const contextIndex = workflow.indexOf('- name: Prepare trusted review context');
+
+  assert.ok(identityIndex >= 0, 'immutable snapshot resolution step must exist');
+  assert.ok(identityIndex < previewIndex && previewIndex < contextIndex);
+  assert.match(identity, /resolveReviewSnapshots/);
+  assert.match(identity, /ruleDigest/);
+  assert.match(preview, /--from "\$BASE_TIP_SHA"/);
+  assert.match(preview, /--to "\$HEAD_SHA"/);
+  assert.match(preview, /readChangedFiles/);
+  assert.match(preview, /validateBoundPreview/);
+  assert.match(context, /OCR_SNAPSHOTS_PATH/);
+  assert.match(context, /OCR_SELECTION_PATH/);
+});

@@ -1,9 +1,15 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { execFile as nodeExecFile } from 'node:child_process';
+import { resolve } from 'node:path';
 import { promisify } from 'node:util';
+
+import { extractChangeRecords } from './ocr-diff-files.mjs';
 
 const execFile = promisify(nodeExecFile);
 const DEFAULT_MAX_DIFF_CHARS = 500_000;
+const SHA_PATTERN = /^[0-9a-f]{40}$/i;
+const DIGEST_PATTERN = /^[0-9a-f]{64}$/i;
 // Only reduce surrounding context; every changed line must remain present.
 const DIFF_CONTEXT_LEVELS = ['80', '20', '3', '0'];
 
@@ -73,8 +79,107 @@ function parseRules(rawRules) {
   return rules;
 }
 
+function normalizeVerifiedSelection(selection) {
+  if (
+    !selection ||
+    selection.complete !== true ||
+    !Array.isArray(selection.reviewableFiles) ||
+    !Array.isArray(selection.excludedFiles)
+  ) {
+    throw new Error('OCR_SELECTION_NOT_VERIFIED');
+  }
+  const seen = new Set();
+  const reviewableFiles = selection.reviewableFiles.map(file => {
+    const path = file?.path;
+    if (!isSafeReviewPath(path) || typeof file.status !== 'string' || file.status.length === 0 || seen.has(path)) {
+      throw new Error('OCR_SELECTION_INVALID');
+    }
+    seen.add(path);
+    return { path, status: file.status };
+  });
+  const excludedFiles = selection.excludedFiles.map(file => {
+    const path = file?.path;
+    if (
+      !isSafeReviewPath(path) ||
+      typeof file.status !== 'string' ||
+      file.status.length === 0 ||
+      typeof file.exclude_reason !== 'string' ||
+      file.exclude_reason.length === 0 ||
+      seen.has(path)
+    ) {
+      throw new Error('OCR_SELECTION_INVALID');
+    }
+    seen.add(path);
+    return { path, status: file.status, exclude_reason: file.exclude_reason };
+  });
+  return { reviewableFiles, excludedFiles };
+}
+
+function normalizeSnapshots(snapshots, commitSha) {
+  if (
+    !snapshots ||
+    !SHA_PATTERN.test(snapshots.baseTipSha ?? '') ||
+    !SHA_PATTERN.test(snapshots.mergeBaseSha ?? '') ||
+    !SHA_PATTERN.test(snapshots.headSha ?? '') ||
+    !isCommitSha(commitSha) ||
+    snapshots.headSha.toLowerCase() !== commitSha.toLowerCase()
+  ) {
+    throw new Error('OCR_SNAPSHOT_IDENTITY_INVALID');
+  }
+  return {
+    baseTipSha: snapshots.baseTipSha.toLowerCase(),
+    mergeBaseSha: snapshots.mergeBaseSha.toLowerCase(),
+    headSha: snapshots.headSha.toLowerCase(),
+  };
+}
+
+export async function resolveReviewSnapshots({
+  baseRef,
+  commitSha,
+  cwd,
+  runCommand = executeCommand,
+} = {}) {
+  if (!isSafeBaseRef(baseRef) || !isCommitSha(commitSha) || typeof cwd !== 'string' || cwd.length === 0) {
+    throw new Error('Review snapshot inputs are invalid');
+  }
+
+  const runGit = async args => {
+    try {
+      const output = await runCommand('git', args, { cwd });
+      return typeof output === 'string' ? output.trim() : '';
+    } catch {
+      throw new Error('Review snapshot resolution failed');
+    }
+  };
+
+  const baseOutput = await runGit([
+    'rev-parse', '--verify', '--end-of-options', `refs/remotes/origin/${baseRef}^{commit}`,
+  ]);
+  if (!SHA_PATTERN.test(baseOutput)) throw new Error('Review base tip resolution failed');
+  const headOutput = await runGit(['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']);
+  if (!SHA_PATTERN.test(headOutput) || headOutput.toLowerCase() !== commitSha.toLowerCase()) {
+    throw new Error('Review head does not match the payload SHA');
+  }
+  const mergeBaseOutput = await runGit([
+    'merge-base', '--all', baseOutput.toLowerCase(), commitSha.toLowerCase(),
+  ]);
+  const mergeBases = mergeBaseOutput.split(/\r?\n/).filter(Boolean);
+  if (mergeBases.length !== 1 || !SHA_PATTERN.test(mergeBases[0])) {
+    throw new Error('Review merge base is missing or ambiguous');
+  }
+
+  return Object.freeze({
+    baseTipSha: baseOutput.toLowerCase(),
+    mergeBaseSha: mergeBases[0].toLowerCase(),
+    headSha: headOutput.toLowerCase(),
+  });
+}
+
 export async function buildReviewContext({
-  preview,
+  selection,
+  snapshots: rawSnapshots,
+  changedFiles = [],
+  ruleDigest,
   baseRef,
   commitSha,
   rulePath,
@@ -82,10 +187,13 @@ export async function buildReviewContext({
   runCommand = executeCommand,
   maxDiffChars = DEFAULT_MAX_DIFF_CHARS,
 }) {
-  const reviewableFiles = normalizeReviewableFiles(preview);
-  const excludedFiles = normalizeExcludedFiles(preview);
+  const snapshots = normalizeSnapshots(rawSnapshots, commitSha);
+  const { reviewableFiles, excludedFiles } = normalizeVerifiedSelection(selection);
   if (!isSafeBaseRef(baseRef)) throw new Error('Base ref is invalid');
-  if (!isCommitSha(commitSha)) throw new Error('Commit SHA is invalid');
+  if (typeof ruleDigest !== 'string' || !DIGEST_PATTERN.test(ruleDigest)) {
+    throw new Error('OCR rule digest is invalid');
+  }
+  if (!Array.isArray(changedFiles)) throw new Error('OCR change ledger is invalid');
   if (typeof rulePath !== 'string' || rulePath.length === 0) throw new Error('Rule path is required');
   if (!Number.isInteger(maxDiffChars) || maxDiffChars <= 0) throw new Error('Maximum diff size is invalid');
 
@@ -101,6 +209,12 @@ export async function buildReviewContext({
   }
 
   const paths = reviewableFiles.map(file => file.path);
+  const selectedPaths = new Set(paths);
+  const diffPaths = [...new Set(changedFiles
+    .filter(file => selectedPaths.has(file?.path))
+    .flatMap(file => [file.oldPath, file.newPath])
+    .filter(path => typeof path === 'string' && path.length > 0))];
+  const pathspecs = diffPaths.length > 0 ? diffPaths : paths;
   const ruleOutput = await runCommand('ocr', [
     'delegate',
     'rule',
@@ -119,11 +233,13 @@ export async function buildReviewContext({
         '--literal-pathspecs',
         'diff',
         '--no-ext-diff',
+        '--no-textconv',
         '--no-color',
         `--unified=${contextLines}`,
-        `origin/${baseRef}...${commitSha}`,
+        snapshots.mergeBaseSha,
+        snapshots.headSha,
         '--',
-        ...paths,
+        ...pathspecs,
       ], { cwd });
     } catch (error) {
       // A bounded stdout buffer may overflow with high surrounding context.
@@ -150,21 +266,121 @@ export async function buildReviewContext({
   };
 }
 
+function verifyRecordCoverage({ records, changedFiles, reviewableFiles }) {
+  const expectedPaths = new Set(reviewableFiles.map(file => file.path));
+  const expectedFiles = changedFiles.filter(file => expectedPaths.has(file.path));
+  if (expectedFiles.length !== expectedPaths.size) return false;
+
+  for (const file of expectedFiles) {
+    const fileRecords = records.filter(record => record.path === file.path);
+    const additions = fileRecords.filter(record => record.kind === 'add').length;
+    const deletions = fileRecords.filter(record => record.kind === 'delete').length;
+    const metadata = fileRecords.some(record =>
+      ['copy', 'file', 'mode', 'rename', 'binary'].includes(record.kind));
+    if (
+      additions !== file.insertions ||
+      deletions !== file.deletions ||
+      (additions === 0 && deletions === 0 && !metadata) ||
+      fileRecords.length === 0
+    ) {
+      return false;
+    }
+  }
+  return records.every(record => expectedPaths.has(record.path));
+}
+
+export async function buildInternalReviewContext(options = {}) {
+  const { selection, snapshots: rawSnapshots, changedFiles = [], ruleDigest } = options;
+  const snapshots = normalizeSnapshots(rawSnapshots, options.commitSha);
+  const normalizedSelection = normalizeVerifiedSelection(selection);
+  if (!Array.isArray(changedFiles)) throw new Error('OCR change ledger is invalid');
+  const legacyContext = await buildReviewContext(options);
+  const reviewablePaths = normalizedSelection.reviewableFiles.map(file => file.path);
+  let records = [];
+
+  if (reviewablePaths.length > 0) {
+    const selectedPaths = new Set(reviewablePaths);
+    const diffPaths = [...new Set(changedFiles
+      .filter(file => selectedPaths.has(file?.path))
+      .flatMap(file => [file.oldPath, file.newPath])
+      .filter(path => typeof path === 'string' && path.length > 0))];
+    const canonicalDiff = await (options.runCommand ?? executeCommand)('git', [
+      '--literal-pathspecs',
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '--unified=0',
+      snapshots.mergeBaseSha,
+      snapshots.headSha,
+      '--',
+      ...(diffPaths.length > 0 ? diffPaths : reviewablePaths),
+    ], { cwd: options.cwd });
+    if (typeof canonicalDiff !== 'string' || canonicalDiff.length === 0) {
+      throw new Error('OCR_CHANGE_RECORDS_INCOMPLETE');
+    }
+    const extracted = extractChangeRecords({ diff: canonicalDiff, snapshots });
+    if (!extracted.complete || !verifyRecordCoverage({
+      records: extracted.records,
+      changedFiles,
+      reviewableFiles: normalizedSelection.reviewableFiles,
+    })) {
+      throw new Error('OCR_CHANGE_RECORDS_INCOMPLETE');
+    }
+    records = extracted.records;
+  }
+
+  return Object.freeze({
+    internalContext: Object.freeze({
+      snapshots,
+      verifiedSelection: Object.freeze({
+        ...normalizedSelection,
+        complete: true,
+        ruleDigest,
+      }),
+      ruleDigest,
+      rules: legacyContext.rules,
+      records: Object.freeze(records),
+      diff: legacyContext.diff,
+      fallbackDiff: legacyContext.diff,
+    }),
+    legacyContext,
+  });
+}
+
 export async function main({ env = process.env } = {}) {
-  const previewPath = env.OCR_PREVIEW_PATH;
   const outputPath = env.OCR_CONTEXT_PATH;
-  if (!previewPath || !outputPath) throw new Error('OCR preview and context paths are required');
-  const preview = JSON.parse(fs.readFileSync(previewPath, 'utf8'));
-  const context = await buildReviewContext({
-    preview,
+  const internalOutputPath = env.OCR_INTERNAL_CONTEXT_PATH;
+  if (!env.OCR_SNAPSHOTS_PATH || !env.OCR_SELECTION_PATH || !outputPath || !internalOutputPath) {
+    throw new Error('OCR snapshot, selection, and context paths are required');
+  }
+  const snapshots = JSON.parse(fs.readFileSync(env.OCR_SNAPSHOTS_PATH, 'utf8'));
+  const selection = JSON.parse(fs.readFileSync(env.OCR_SELECTION_PATH, 'utf8'));
+  const rulePath = env.OCR_RULE_PATH;
+  const ruleBytes = fs.readFileSync(resolve(process.cwd(), rulePath));
+  const actualRuleDigest = createHash('sha256').update(ruleBytes).digest('hex');
+  if (
+    typeof env.OCR_RULE_SHA256 !== 'string' ||
+    env.OCR_RULE_SHA256 !== actualRuleDigest ||
+    snapshots.ruleDigest !== actualRuleDigest
+  ) {
+    throw new Error('OCR trusted rule digest mismatch');
+  }
+  const changedFiles = selection.changedFiles;
+  const { internalContext, legacyContext } = await buildInternalReviewContext({
+    selection,
+    snapshots,
+    changedFiles,
+    ruleDigest: actualRuleDigest,
     baseRef: env.BASE_REF,
     commitSha: env.COMMIT_SHA,
-    rulePath: env.OCR_RULE_PATH,
+    rulePath,
     cwd: process.cwd(),
   });
-  fs.writeFileSync(outputPath, JSON.stringify(context));
-  console.log(`Prepared OCR review context for ${context.reviewable_files.length} file(s); diff_chars=${context.diff.length}`);
-  return context;
+  fs.writeFileSync(outputPath, JSON.stringify(legacyContext));
+  fs.writeFileSync(internalOutputPath, JSON.stringify(internalContext));
+  console.log(`Prepared OCR review context for ${legacyContext.reviewable_files.length} file(s); diff_chars=${legacyContext.diff.length}`);
+  return internalContext;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

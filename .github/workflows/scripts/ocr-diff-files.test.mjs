@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  decodeGitPath, parseReviewDiff, validateDiffCoverage,
-} from './ocr-diff-files.mjs';
+import * as diffFiles from './ocr-diff-files.mjs';
+const { decodeGitPath, parseReviewDiff, validateDiffCoverage } = diffFiles;
 
 const header = (oldPath, newPath) => `diff --git a/${oldPath} b/${newPath}`;
 
@@ -133,4 +132,96 @@ test('prototype-like keys cannot poison the diff map', () => {
   assert.equal(Object.getPrototypeOf(parsed.byFile), Map.prototype);
   assert.match(parsed.byFile.get('__proto__.mjs'), /\+x/);
   assert.match(parsed.byFile.get('constructor'), /\+y/);
+});
+
+test('parses a NUL-framed change ledger with rename, add, delete, and modified paths', () => {
+  const parsed = diffFiles.parseGitNameStatus([
+    'M', 'README.md',
+    'A', 'docs/new file.md',
+    'D', 'old.md',
+    'R100', 'before.md', 'after.md',
+    '',
+  ].join('\0'));
+
+  assert.equal(parsed.complete, true);
+  assert.deepEqual(parsed.files, [
+    { path: 'README.md', oldPath: 'README.md', newPath: 'README.md', status: 'modified' },
+    { path: 'docs/new file.md', oldPath: null, newPath: 'docs/new file.md', status: 'added' },
+    { path: 'old.md', oldPath: 'old.md', newPath: null, status: 'deleted' },
+    { path: 'after.md', oldPath: 'before.md', newPath: 'after.md', status: 'renamed' },
+  ]);
+
+  const invalid = diffFiles.parseGitNameStatus('R100\0before.md\0');
+  assert.equal(invalid.complete, false, 'an incomplete rename record cannot become a complete ledger');
+});
+
+test('extracts stable records only from changed lines and distinct metadata', () => {
+  const snapshots = {
+    baseTipSha: 'b'.repeat(40),
+    mergeBaseSha: 'c'.repeat(40),
+    headSha: 'd'.repeat(40),
+  };
+  const diff = [
+    'diff --git a/src/example.js b/src/example.js',
+    'index 1234567..abcdef0 100644',
+    '--- a/src/example.js',
+    '+++ b/src/example.js',
+    '@@ -10,3 +10,4 @@',
+    ' context before',
+    '-same',
+    '+same',
+    '+same',
+    ' context after',
+    'diff --git a/old-name.md b/new-name.md',
+    'similarity index 100%',
+    'rename from old-name.md',
+    'rename to new-name.md',
+    'diff --git a/scripts/run.sh b/scripts/run.sh',
+    'old mode 100644',
+    'new mode 100755',
+  ].join('\n');
+
+  const extracted = diffFiles.extractChangeRecords({ diff, snapshots });
+  assert.equal(extracted.complete, true);
+  assert.equal(extracted.records.length, 5);
+  assert.deepEqual(
+    extracted.records.map(({ path, side, line, kind, content }) => ({ path, side, line, kind, content })),
+    [
+      { path: 'src/example.js', side: 'base', line: 11, kind: 'delete', content: 'same' },
+      { path: 'src/example.js', side: 'head', line: 11, kind: 'add', content: 'same' },
+      { path: 'src/example.js', side: 'head', line: 12, kind: 'add', content: 'same' },
+      { path: 'new-name.md', side: 'head', line: null, kind: 'rename', content: 'old-name.md -> new-name.md' },
+      { path: 'scripts/run.sh', side: 'head', line: null, kind: 'mode', content: '100644 -> 100755' },
+    ],
+  );
+  assert.equal(new Set(extracted.records.map(record => record.id)).size, 5);
+  assert.doesNotMatch(JSON.stringify(extracted.records), /context before|context after/);
+  assert.deepEqual(
+    diffFiles.extractChangeRecords({ diff, snapshots }).records.map(record => record.id),
+    extracted.records.map(record => record.id),
+  );
+  assert.notEqual(
+    diffFiles.extractChangeRecords({
+      diff,
+      snapshots: { ...snapshots, headSha: 'e'.repeat(40) },
+    }).records[0].id,
+    extracted.records[0].id,
+    'record identity must bind the immutable snapshots',
+  );
+});
+
+test('extractChangeRecords marks ambiguous diffs and invalid snapshot identities incomplete', () => {
+  const snapshots = {
+    baseTipSha: 'b'.repeat(40),
+    mergeBaseSha: 'c'.repeat(40),
+    headSha: 'd'.repeat(40),
+  };
+  const ambiguous = diffFiles.extractChangeRecords({
+    diff: 'diff --git a/dir b/sub b/file b/dir b/sub b/file\n@@ -1 +1 @@\n+x',
+    snapshots,
+  });
+  assert.equal(ambiguous.complete, false);
+
+  const invalidIdentity = diffFiles.extractChangeRecords({ diff: '+x', snapshots: {} });
+  assert.equal(invalidIdentity.complete, false);
 });
