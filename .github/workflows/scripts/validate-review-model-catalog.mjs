@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
+import { validatePinnedModelCertification } from './pinned-model-certification.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('../config/review-model-catalog.schema.json', import.meta.url), 'utf8'));
 const validateSchema = new Ajv2020({ allErrors: true }).compile(schema);
@@ -131,18 +132,10 @@ export function resolvePinnedModels(catalog, strategy, evidence) {
       && available.includes(model.model_id)
       && tierRank[model.capability_tier] >= tierRank[strategy];
     if (![primary, ...fallbacks].every(eligible)) throw new Error('not_allowlisted');
-    // Expiration is ignored in advisory mode; explicit revocation is not.
-    // Bind the static catalog allowlist to the pinned certification index.
-    const revoked = evidence?.revokedRefs;
-    const index = evidence?.index;
-    if (!Array.isArray(revoked) || !revoked.every(ref => typeof ref === 'string')
-      || !Array.isArray(index?.certifications)
-      || typeof index?.cli_inventory?.approval_ref !== 'string'
-      || revoked.includes(index.cli_inventory.approval_ref)) throw new Error('revoked_or_unbound');
-    for (const model of [primary, ...fallbacks]) {
-      const matching = index.certifications.filter(entry => `sha256:${entry.sha256}` === model.certification_reference
-        && typeof entry.approval_ref === 'string');
-      if (matching.length !== 1 || revoked.includes(matching[0].approval_ref)) throw new Error('revoked_or_unbound');
+    // Expiration is ignored in advisory mode; explicit revocation and the
+    // exact model-specific certificate contents remain required.
+    if ([primary, ...fallbacks].some(model => !validatePinnedModelCertification({ model, evidence }))) {
+      throw new Error('revoked_or_unbound');
     }
     return {
       primaryModelId: primary.model_id,
@@ -161,17 +154,8 @@ export function isPinnedTerminalModelApproved(catalog, modelId, evidence) {
   const models = catalog.models.filter(model => model?.model_id === modelId);
   if (models.length !== 1 || models[0].certification_status !== 'certified') return false;
   const available = evidence?.cliAvailableModels;
-  const revoked = evidence?.revokedRefs;
-  const index = evidence?.index;
-  if (!Array.isArray(available) || !available.includes(modelId)
-    || !Array.isArray(revoked) || !revoked.every(ref => typeof ref === 'string')
-    || !Array.isArray(index?.certifications)
-    || typeof index?.cli_inventory?.approval_ref !== 'string'
-    || revoked.includes(index.cli_inventory.approval_ref)) return false;
-  const matching = index.certifications.filter(entry =>
-    `sha256:${entry?.sha256}` === models[0].certification_reference
-      && typeof entry?.approval_ref === 'string');
-  return matching.length === 1 && !revoked.includes(matching[0].approval_ref);
+  return Array.isArray(available) && available.includes(modelId)
+    && validatePinnedModelCertification({ model: models[0], evidence }) !== null;
 }
 
 export function resolveCertifiedModels(catalog, strategy, evidence) {

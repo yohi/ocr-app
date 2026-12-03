@@ -15,6 +15,7 @@ import { createRoutingDecisionRecord, writeRoutingDecision } from './ocr-routing
 import { evaluateRoutingStartup, fetchCurrentRoutingAuthorization, hashRoutingSourceManifest } from './routing-authorization.mjs';
 import { loadVerifiedCertification, loadPinnedCliInventory, readInstalledCliIdentity } from './load-review-certification.mjs';
 import { readRoutingExecutionContext, writeRoutingExecutionContext, revalidateRoutingExecutionContext } from './routing-execution-context.mjs';
+import { canonicalizeReviewModelCatalog, loadReviewModelCatalogFromEnv, reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
 const ROUTE_KEYS = Object.freeze([
   'schema_version', 'workflow_run_id', 'run_attempt', 'head_sha', 'effective_mode', 'decision_llm_enabled', 'status',
@@ -66,6 +67,16 @@ function validateRoute(value) {
   if (value.status === 'no_reviewable_files' && value.reviewable_file_count !== 0) routeError();
   if (value.route_source === 'not_requested' && value.reviewable_file_count !== 0) routeError();
   return value;
+}
+
+function writeCatalogSnapshot({ runTemp, catalog, catalogSha256, fileSystem }) {
+  const canonicalJson = canonicalizeReviewModelCatalog(catalog);
+  if (reviewModelCatalogSha256(catalog) !== catalogSha256) throw new Error('REVIEW_MODEL_CATALOG_HASH_MISMATCH');
+  const directory = join(runTemp, 'ocr-routing');
+  const path = join(directory, 'review-model-catalog.json');
+  (fileSystem.mkdirSync ?? fs.mkdirSync)(directory, { recursive: true, mode: 0o700 });
+  fileSystem.writeFileSync(path, canonicalJson, { mode: 0o600, flag: 'wx' });
+  (fileSystem.chmodSync ?? fs.chmodSync)(path, 0o600);
 }
 
 export function createRunBindingFromEnv(env) {
@@ -178,7 +189,7 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
     const readTrusted = path => fileSystem.readFileSync(resolve(trustedRoot, path));
     const digestFile = path => `sha256:${createHash('sha256').update(readTrusted(path)).digest('hex')}`;
     const riskPolicy = JSON.parse(readTrusted('.github/workflows/config/review-risk-policy.json'));
-    const catalog = JSON.parse(readTrusted('.github/workflows/config/review-model-catalog.json'));
+    const { catalog, catalogSha256 } = loadReviewModelCatalogFromEnv(env);
     const egressPolicy = JSON.parse(readTrusted('.github/workflows/config/decision-egress-policy.json'));
     const sourceManifestSha256 = hashRoutingSourceManifest({ trustedRoot,
       readFile: (path, root) => fileSystem.readFileSync(resolve(root, path)),
@@ -187,7 +198,7 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
         : execGit('/usr/bin/git', ['-C', root, 'ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean) });
     const inputsFromDisk = {
       policySha256: digestFile('.github/workflows/config/decision-egress-policy.json'),
-      catalogSha256: digestFile('.github/workflows/config/review-model-catalog.json'), sourceManifestSha256,
+      catalogSha256, sourceManifestSha256,
       registry: {}, operationalDossiers: {},
       index: JSON.parse(readTrusted('.github/workflows/config/review-certification-index.json')),
       catalog, riskPolicy, egressPolicy,
@@ -223,6 +234,7 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
       operationalDossiers: inputs.operationalDossiers, policySha256: inputs.policySha256,
       catalogSha256: inputs.catalogSha256, sourceManifestSha256: inputs.sourceManifestSha256, now: checkedAt });
   if (!startup.authorized) activationDenied();
+  writeCatalogSnapshot({ runTemp: env.RUNNER_TEMP, catalog, catalogSha256: inputs.catalogSha256, fileSystem });
   const checkoutIdentity = await readCheckoutIdentity({ cwd: env.TARGET_REPO_PATH || 'target-repo', expectedRepo: env.TARGET_REPO, expectedHeadSha: binding.headSha, ...(runGit ? { runGit } : {}) });
   const preview = JSON.parse(fileSystem.readFileSync(env.OCR_PREVIEW_PATH, 'utf8'));
   const features = classifyPRRisk(await extractPRFeatures({ cwd: env.TARGET_REPO_PATH || 'target-repo', baseRef: env.BASE_REF, headSha: binding.headSha, preview, ...(runGit ? { runGit } : {}) }),
@@ -266,7 +278,10 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
     const inventory = loadPinnedCliInventory({ index: inputs.index,
       readEvidence: readEvidence ?? inputs.readEvidence, cliBinarySha256: cliIdentity.binarySha256 });
     verifiedBundle = { catalog, evidence: { cliAvailableModels: inventory.cliAvailableModels,
-      index: inputs.index, revokedRefs: latestAuthorization.registry.revoked_refs } };
+      inventorySha256: inventory.inventorySha256, cliBinarySha256: inventory.cliBinarySha256,
+      index: inputs.index,
+      revokedRefs: latestAuthorization.registry.revoked_refs,
+      readEvidence: readEvidence ?? inputs.readEvidence } };
   }
   if (decisionLlmEnabled && features.reviewable_file_count > 0 && !features.features_incomplete && grant.allowed) {
     decision = await requestReviewDecision({ decisionState: buildDecisionState(features), grant, expectedBinding: binding, apiKey: env.OPENROUTER_API_KEY, apiUrl: env.DECISION_LLM_API_URL, modelId: env.DECISION_LLM_MODEL_ID, fetchImpl, timeoutMs: 5000 });

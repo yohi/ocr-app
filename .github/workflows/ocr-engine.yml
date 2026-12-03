@@ -19,6 +19,8 @@ jobs:
     env:
       DECISION_ROUTING_MODE: ${{ vars.DECISION_ROUTING_MODE || 'off' }}
       DECISION_LLM_ENABLED: ${{ vars.DECISION_LLM_ENABLED || 'false' }}
+      OCR_REVIEW_MODEL_CATALOG_JSON: ${{ vars.OCR_REVIEW_MODEL_CATALOG_JSON || '' }}
+      OCR_REVIEW_MODEL_CATALOG_SHA256: ${{ vars.OCR_REVIEW_MODEL_CATALOG_SHA256 || '' }}
       # One configured terminal model, captured in the run-bound route before execution.
       OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL || 'gemini-3.8-flash-medium' }}
       # Human Owner selected agy 1.5.8. Never silently return to 1.5.1.
@@ -250,9 +252,12 @@ jobs:
             if (process.env.DECISION_ROUTING_MODE !== 'enforce' && !globalOptIn) throw error;
             // Report only fixed error classes and stages; never emit raw exceptions or sensitive input.
             const knownCodes = new Set(['ROUTING_ACTIVATION_DENIED', 'REVIEW_CERTIFICATION_INVALID',
-              'REVIEW_CLI_UNAVAILABLE', 'RUN_BINDING_MISMATCH', 'ROUTING_SOURCE_MANIFEST_INVALID', 'ROUTE_SCHEMA_INVALID']);
+              'REVIEW_CLI_UNAVAILABLE', 'RUN_BINDING_MISMATCH', 'ROUTING_SOURCE_MANIFEST_INVALID',
+              'ROUTE_SCHEMA_INVALID', 'REVIEW_MODEL_CATALOG_INVALID']);
             const rawCode = error?.code ?? error?.message;
-            const code = knownCodes.has(rawCode) ? rawCode : 'UNKNOWN';
+            const code = knownCodes.has(rawCode) ? rawCode
+              : typeof rawCode === 'string' && rawCode.startsWith('REVIEW_MODEL_CATALOG_')
+                ? 'REVIEW_MODEL_CATALOG_INVALID' : 'UNKNOWN';
             const stage = ['AUTHORITY_INITIAL_LOAD', 'AUTHORITY_REFRESH_LOAD'].includes(error?.stage) ? error.stage : 'OTHER';
             console.error(`ROUTING_PREPARE_DIAGNOSTIC code=${code} stage=${stage}`);
             try {
@@ -352,7 +357,7 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { parseHostDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const context = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             let groupFilesIntoBatches = null;
             let runBatchedReview = null;
@@ -402,13 +407,28 @@ jobs:
             const decisionLlmEnabled = process.env.DECISION_LLM_ENABLED === 'true';
             const globalOptIn = mode === 'off' && decisionLlmEnabled;
             const routingEnabled = mode !== 'off' || globalOptIn;
+            const { loadReviewModelCatalogForDiagnosticsFromEnv } = await import('./self-repo/.github/workflows/scripts/review-model-catalog-metadata.mjs');
+            const loadReviewModelCatalogFromEnv = routingEnabled
+              ? (await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs')).loadReviewModelCatalogFromEnv
+              : null;
             const commandOptions = { encoding: 'utf8', ...(mode === 'enforce' ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}) };
             const runBinding = routingEnabled ? createRunBindingFromEnv(process.env) : null;
             const routePath = `${process.env.RUNNER_TEMP}/ocr-selected-route.json`;
             const decisionPath = `${process.env.RUNNER_TEMP}/ocr-routing/decision.json`;
-            const catalogPath = './self-repo/.github/workflows/config/review-model-catalog.json';
             const policyPath = './self-repo/.github/workflows/config/decision-egress-policy.json';
-            const catalog = routingEnabled ? JSON.parse(fs.readFileSync(catalogPath, 'utf8')) : null;
+            let catalog = null;
+            let catalogSha256 = null;
+            try {
+              const loadedCatalog = routingEnabled
+                ? loadReviewModelCatalogFromEnv(process.env)
+                : loadReviewModelCatalogForDiagnosticsFromEnv(process.env);
+              catalog = loadedCatalog.catalog;
+              catalogSha256 = loadedCatalog.catalogSha256;
+            } catch (error) {
+              if (routingEnabled) throw error;
+              // Legacy review execution remains available if optional log-safety
+              // metadata cannot be loaded; unknown model IDs will log as unavailable.
+            }
             const hashFile = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
             const trustedRoot = resolve('self-repo');
             const centralRepo = routingEnabled ? JSON.parse(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`], commandOptions)) : null;
@@ -416,7 +436,7 @@ jobs:
               catalog,
               index: JSON.parse(fs.readFileSync('./self-repo/.github/workflows/config/review-certification-index.json', 'utf8')),
               policySha256: hashFile(policyPath),
-              catalogSha256: hashFile(catalogPath),
+              catalogSha256,
               sourceManifestSha256: hashRoutingSourceManifest({ trustedRoot,
                 readFile: path => fs.readFileSync(resolve(trustedRoot, path)),
                 listTrackedPaths: root => execFileSync('git', ['-C', root, 'ls-files', '-z'], commandOptions).split('\0').filter(Boolean) }),
@@ -464,7 +484,12 @@ jobs:
                     return prompt;
                   })(),
                   cwd: 'target-repo',
-                  runHost: options => runHost({ cwd: 'target-repo', ...options, ...(mode === 'enforce' ? { routingMode: 'enforce' } : {}) }),
+                  runHost: options => runHost({
+                    cwd: 'target-repo',
+                    ...options,
+                    modelCatalog: options.modelCatalog ?? catalog,
+                    ...(mode === 'enforce' ? { routingMode: 'enforce' } : {}),
+                  }),
                   readRoute: async () => {
                     if (!fs.existsSync(routePath)) return null;
                     const { readSelectedReviewRoute } = await import('./self-repo/.github/workflows/scripts/prepare-review-routing.mjs');
@@ -485,12 +510,13 @@ jobs:
                   onDiagnostic: line => {
                     const diagnostic = parseHostDiagnostic(line);
                     const agy = parseAgyErrorDiagnostic(line);
-                    if (!diagnostic && !agy) return;
+                    const modelAttempt = parseModelAttemptDiagnostic(line);
+                    if (!diagnostic && !agy && !modelAttempt) return;
                     console.error(line);
                     try {
                       if (agy) {
                         fs.appendFileSync(process.env.GITHUB_ENV, `HOST_AGY_DIAGNOSTIC=${line}\n`);
-                      } else {
+                      } else if (diagnostic) {
                         fs.appendFileSync(process.env.GITHUB_ENV, [
                           `HOST_DIAG_STAGE=${diagnostic.stage}`,
                           `HOST_DIAG_REASON=${diagnostic.reason}`,
@@ -614,6 +640,7 @@ jobs:
             const { fetchCurrentRoutingAuthorization, hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { readRoutingExecutionContext, revalidateRoutingExecutionContext } = await import('./self-repo/.github/workflows/scripts/routing-execution-context.mjs');
             const { createRoutingEvidenceReader, readInstalledCliIdentity } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
+            const { canonicalizeReviewModelCatalog, loadReviewModelCatalogFromEnv, reviewModelCatalogSha256 } = await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs');
             const runBinding = createRunBindingFromEnv(process.env);
             const commandOptions = { encoding: 'utf8', ...(runBinding.mode === 'enforce' ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}) };
             const directory = `${process.env.RUNNER_TEMP}/ocr-routing`;
@@ -629,7 +656,12 @@ jobs:
               validatedResultSha256: process.env.VALIDATED_RESULT_SHA256 || null,
               validationStatus: process.env.VALIDATION_STATUS });
             const repositoryId = Number(execFileSync('gh', ['api', `repos/${process.env.TARGET_REPO}`, '--jq', '.id'], commandOptions).trim());
-            const catalog = JSON.parse(fs.readFileSync('./self-repo/.github/workflows/config/review-model-catalog.json', 'utf8'));
+            const { catalog, catalogSha256 } = loadReviewModelCatalogFromEnv(process.env);
+            const catalogSnapshot = fs.readFileSync(`${directory}/review-model-catalog.json`, 'utf8');
+            if (catalogSnapshot !== canonicalizeReviewModelCatalog(catalog)
+              || reviewModelCatalogSha256(JSON.parse(catalogSnapshot)) !== catalogSha256) {
+              throw new Error('REVIEW_MODEL_CATALOG_SNAPSHOT_MISMATCH');
+            }
             const proposedReviewModel = route.proposed_strategy === null ? null : catalog.strategies[route.proposed_strategy]?.preferred_model_id ?? null;
             const trustedRoot = resolve('self-repo');
             const digest = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
@@ -643,7 +675,7 @@ jobs:
               certificationRepoIdentity: globalOptIn ? { repo_id: Number(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`, '--jq', '.id'], commandOptions).trim()), full_name: process.env.GITHUB_REPOSITORY } : undefined,
               needsModel: (runBinding.mode === 'enforce' || globalOptIn) && decision.reviewable_file_count > 0,
               policySha256: digest(resolve(trustedRoot, '.github/workflows/config/decision-egress-policy.json')),
-              catalogSha256: digest(resolve(trustedRoot, '.github/workflows/config/review-model-catalog.json')),
+              catalogSha256,
               index: JSON.parse(fs.readFileSync(resolve(trustedRoot, '.github/workflows/config/review-certification-index.json'), 'utf8')),
               sourceManifestSha256: hashRoutingSourceManifest({ trustedRoot, readFile: path => fs.readFileSync(resolve(trustedRoot, path)),
                 listTrackedPaths: root => execFileSync('git', ['-C', root, 'ls-files', '-z'], commandOptions).split('\0').filter(Boolean) }) };
@@ -713,6 +745,7 @@ jobs:
           import { fetchCurrentRoutingAuthorization, hashRoutingSourceManifest } from './self-repo/.github/workflows/scripts/routing-authorization.mjs';
           import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from './self-repo/.github/workflows/scripts/routing-execution-context.mjs';
           import { createRoutingEvidenceReader, readInstalledCliIdentity } from './self-repo/.github/workflows/scripts/load-review-certification.mjs';
+          import { loadReviewModelCatalogFromEnv } from './self-repo/.github/workflows/scripts/review-model-catalog-source.mjs';
           import { validateRoutingDecisionRecord, validateRoutingAudit } from './self-repo/.github/workflows/scripts/ocr-routing-audit.mjs';
           const output = authorized => fs.appendFileSync(process.env.GITHUB_OUTPUT, `AUTHORIZED=${authorized}\n`);
           let authorized = false;
@@ -731,21 +764,20 @@ jobs:
             const targetRoot = resolve('target-repo');
             const centralRoot = resolve('self-repo');
             const repo = JSON.parse(execFileSync('gh', ['api', `repos/${process.env.TARGET_REPO}`], { encoding: 'utf8' }));
-            const central = JSON.parse(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`], { encoding: 'utf8' }));
-            const policyPath = resolve(centralRoot, '.github/workflows/config/decision-egress-policy.json');
-            const catalogPath = resolve(centralRoot, '.github/workflows/config/review-model-catalog.json');
-            const digest = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
-            const sourceManifestSha256 = hashRoutingSourceManifest({ trustedRoot: centralRoot,
+             const central = JSON.parse(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`], { encoding: 'utf8' }));
+             const policyPath = resolve(centralRoot, '.github/workflows/config/decision-egress-policy.json');
+             const digest = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
+             const sourceManifestSha256 = hashRoutingSourceManifest({ trustedRoot: centralRoot,
               readFile: path => fs.readFileSync(resolve(centralRoot, path)),
               listTrackedPaths: root => execFileSync('git', ['-C', root, 'ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean) });
-            const current = await fetchCurrentRoutingAuthorization({ centralRepoId: central.id,
-              centralRepoFullName: central.full_name, protectedRef: 'master', token: process.env.CENTRAL_GITHUB_TOKEN, fetchImpl: fetch, now: new Date().toISOString() });
-            if (!current?.registry) throw new Error('ROUTING_AUTHORITY_UNAVAILABLE');
-            const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
-            const readEvidence = createRoutingEvidenceReader({ trustedRoot: centralRoot, fileSystem: fs });
-            const globalOptIn = binding.mode === 'off' && binding.decisionLlmEnabled;
-            const needsModel = (binding.mode === 'enforce' || globalOptIn) && JSON.parse(fs.readFileSync(`${runTemp}/ocr-routing/decision.json`, 'utf8')).reviewable_file_count > 0;
-            const trustedInputs = { ...current, policySha256: digest(policyPath), catalogSha256: digest(catalogPath), sourceManifestSha256,
+             const current = await fetchCurrentRoutingAuthorization({ centralRepoId: central.id,
+               centralRepoFullName: central.full_name, protectedRef: 'master', token: process.env.CENTRAL_GITHUB_TOKEN, fetchImpl: fetch, now: new Date().toISOString() });
+             if (!current?.registry) throw new Error('ROUTING_AUTHORITY_UNAVAILABLE');
+             const { catalog, catalogSha256 } = loadReviewModelCatalogFromEnv(process.env);
+             const readEvidence = createRoutingEvidenceReader({ trustedRoot: centralRoot, fileSystem: fs });
+             const globalOptIn = binding.mode === 'off' && binding.decisionLlmEnabled;
+             const needsModel = (binding.mode === 'enforce' || globalOptIn) && JSON.parse(fs.readFileSync(`${runTemp}/ocr-routing/decision.json`, 'utf8')).reviewable_file_count > 0;
+             const trustedInputs = { ...current, policySha256: digest(policyPath), catalogSha256, sourceManifestSha256,
               catalog, index: JSON.parse(fs.readFileSync(resolve(centralRoot, '.github/workflows/config/review-certification-index.json'), 'utf8')),
               readEvidence, needsModel,
               ...(globalOptIn ? { certificationRepoIdentity: { repo_id: central.id, full_name: central.full_name } } : {}) };
@@ -776,6 +808,7 @@ jobs:
             ${{ runner.temp }}/ocr-routing/decision.json
             ${{ runner.temp }}/ocr-routing/attempts.ndjson
             ${{ runner.temp }}/ocr-routing/final.json
+            ${{ runner.temp }}/ocr-routing/review-model-catalog.json
           if-no-files-found: error
           retention-days: 30
 
@@ -806,6 +839,7 @@ jobs:
           import { fetchCurrentRoutingAuthorization, hashRoutingSourceManifest } from './self-repo/.github/workflows/scripts/routing-authorization.mjs';
           import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from './self-repo/.github/workflows/scripts/routing-execution-context.mjs';
           import { createRoutingEvidenceReader, readInstalledCliIdentity } from './self-repo/.github/workflows/scripts/load-review-certification.mjs';
+          import { loadReviewModelCatalogFromEnv } from './self-repo/.github/workflows/scripts/review-model-catalog-source.mjs';
           const output = value => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${value}\n`);
           try {
             const binding = createRunBindingFromEnv(process.env);
@@ -816,22 +850,21 @@ jobs:
             const selectedRoute = readSelectedReviewRoute({ runBinding: binding, runTemp });
             const targetRepo = JSON.parse(execFileSync('gh', ['api', `repos/${process.env.TARGET_REPO}`], { encoding: 'utf8' }));
             const centralRepo = JSON.parse(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`], { encoding: 'utf8' }));
-            const centralRoot = resolve('self-repo');
-            const policyPath = resolve(centralRoot, '.github/workflows/config/decision-egress-policy.json');
-            const catalogPath = resolve(centralRoot, '.github/workflows/config/review-model-catalog.json');
-            const digest = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
+             const centralRoot = resolve('self-repo');
+             const policyPath = resolve(centralRoot, '.github/workflows/config/decision-egress-policy.json');
+             const digest = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
             const sourceManifestSha256 = hashRoutingSourceManifest({ trustedRoot: centralRoot,
               readFile: path => fs.readFileSync(resolve(centralRoot, path)),
               listTrackedPaths: root => execFileSync('git', ['-C', root, 'ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean) });
-            const current = await fetchCurrentRoutingAuthorization({ centralRepoId: centralRepo.id,
-              centralRepoFullName: centralRepo.full_name, protectedRef: 'master', token: process.env.CENTRAL_GITHUB_TOKEN, fetchImpl: fetch, now: new Date().toISOString() });
-            if (!current?.registry) throw new Error('ROUTING_AUTHORITY_UNAVAILABLE');
-            const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
-            const index = JSON.parse(fs.readFileSync(resolve(centralRoot, '.github/workflows/config/review-certification-index.json'), 'utf8'));
+             const current = await fetchCurrentRoutingAuthorization({ centralRepoId: centralRepo.id,
+               centralRepoFullName: centralRepo.full_name, protectedRef: 'master', token: process.env.CENTRAL_GITHUB_TOKEN, fetchImpl: fetch, now: new Date().toISOString() });
+             if (!current?.registry) throw new Error('ROUTING_AUTHORITY_UNAVAILABLE');
+             const { catalog, catalogSha256 } = loadReviewModelCatalogFromEnv(process.env);
+             const index = JSON.parse(fs.readFileSync(resolve(centralRoot, '.github/workflows/config/review-certification-index.json'), 'utf8'));
             const readEvidence = createRoutingEvidenceReader({ trustedRoot: centralRoot, fileSystem: fs });
-            const needsModel = decision.reviewable_file_count > 0;
-            const trustedInputs = { registry: current.registry, operationalDossiers: current.operationalDossiers,
-              policySha256: digest(policyPath), catalogSha256: digest(catalogPath), sourceManifestSha256,
+             const needsModel = decision.reviewable_file_count > 0;
+             const trustedInputs = { registry: current.registry, operationalDossiers: current.operationalDossiers,
+               policySha256: digest(policyPath), catalogSha256, sourceManifestSha256,
               catalog, index, readEvidence, needsModel };
             const cli = needsModel ? await readInstalledCliIdentity({ env: process.env, targetRoot: resolve('target-repo') }) : null;
             const sealed = readRoutingExecutionContext({ runTemp, expectedBinding: binding });
@@ -895,6 +928,7 @@ jobs:
           import { run as postReview } from './self-repo/.github/workflows/scripts/post-ocr-comments.mjs';
           import { hashRoutingSourceManifest } from './self-repo/.github/workflows/scripts/routing-authorization.mjs';
           import { createRoutingEvidenceReader } from './self-repo/.github/workflows/scripts/load-review-certification.mjs';
+          import { loadReviewModelCatalogFromEnv } from './self-repo/.github/workflows/scripts/review-model-catalog-source.mjs';
           try {
             const runBinding = createRunBindingFromEnv(process.env);
             const runTemp = process.env.RUNNER_TEMP;
@@ -904,12 +938,11 @@ jobs:
             const finalAudit = JSON.parse(fs.readFileSync(`${runTemp}/ocr-routing/final.json`, 'utf8'));
             const targetRepo = JSON.parse(execFileSync('gh', ['api', `repos/${process.env.TARGET_REPO}`], { encoding: 'utf8' }));
             const centralRepo = JSON.parse(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`], { encoding: 'utf8' }));
-            const trustedRoot = resolve('self-repo');
-            const policyPath = resolve(trustedRoot, '.github/workflows/config/decision-egress-policy.json');
-            const catalogPath = resolve(trustedRoot, '.github/workflows/config/review-model-catalog.json');
-            const indexPath = resolve(trustedRoot, '.github/workflows/config/review-certification-index.json');
-            const digest = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
-            const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+             const trustedRoot = resolve('self-repo');
+             const policyPath = resolve(trustedRoot, '.github/workflows/config/decision-egress-policy.json');
+             const indexPath = resolve(trustedRoot, '.github/workflows/config/review-certification-index.json');
+             const digest = path => `sha256:${createHash('sha256').update(fs.readFileSync(path)).digest('hex')}`;
+             const { catalog, catalogSha256 } = loadReviewModelCatalogFromEnv(process.env);
             const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
             const readEvidence = createRoutingEvidenceReader({ trustedRoot, fileSystem: fs });
             const sourceManifestSha256 = hashRoutingSourceManifest({ trustedRoot,
@@ -926,8 +959,8 @@ jobs:
                 runId: String(process.env.GITHUB_RUN_ID), runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT) },
               checkRunId: process.env.CHECK_RUN_ID,
               trustedInputs: { centralRepoId: centralRepo.id, centralRepoFullName: centralRepo.full_name, protectedRef: 'master',
-                repoIdentity: { repo_id: targetRepo.id, full_name: targetRepo.full_name },
-                policySha256: digest(policyPath), catalogSha256: digest(catalogPath), sourceManifestSha256,
+               repoIdentity: { repo_id: targetRepo.id, full_name: targetRepo.full_name },
+                policySha256: digest(policyPath), catalogSha256, sourceManifestSha256,
                 catalog, index, readEvidence },
               postReview,
               writeOutput: async ({ content }) => fs.appendFileSync(process.env.GITHUB_OUTPUT, content),

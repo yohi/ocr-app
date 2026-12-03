@@ -3,6 +3,8 @@ import { resolve as resolvePath } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
+import { formatModelAttemptDiagnostic } from './ocr-public-failure.mjs';
+import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
 
 const SCHEMA_VERSION = '1.0';
 const REVIEW_MODE = 'review';
@@ -34,13 +36,13 @@ export function resolveModel(env = process.env) {
 }
 
 function sanitize(value) {
-  return String(value ?? '')
-    .replace(/(?:gh[pousr]|github_pat|sk-[a-z0-9_-]+|oauth)[a-z0-9._-]*/gi, '[REDACTED]')
+  return redactCredentialShapedModelIds(String(value ?? '')
+    .replace(/(?:gh[pousr]|github_pat|oauth)[a-z0-9._-]*|(?<![A-Za-z0-9])sk-[a-z0-9_-]{16,}/gi, '[REDACTED]')
     .replace(/bearer\s+[^\s]+/gi, 'Bearer [REDACTED]')
     .replace(/(token|secret|password|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
     .replace(/(["']?(?:access|refresh|id)[_-]?token["']?|oauth[_-]?token)\s*[:=]\s*["']?[^"'\s,;}]+["']?/gi, '$1=[REDACTED]')
     .replace(/\bya29\.[a-z0-9._-]+\b/gi, '[REDACTED]')
-    .replace(/\b1\/\/[a-z0-9._~-]+\b/gi, '[REDACTED]');
+    .replace(/\b1\/\/[a-z0-9._~-]+\b/gi, '[REDACTED]'));
 }
 
 function sanitizeProgress(value) {
@@ -50,7 +52,12 @@ function sanitizeProgress(value) {
     .replace(/\u001b[@-_]/g, '')
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
     .replace(/^::/gm, ': :');
-  return sanitize(cleaned);
+  // Child output shares the Actions log stream with host-owned diagnostics.
+  // Escape reserved prefixes so a child cannot forge an indistinguishable row.
+  return sanitize(cleaned.replace(
+    /^(OCR_MODEL_ATTEMPT|ANTIGRAVITY_HOST_DIAGNOSTIC|AGY_ERROR_DIAGNOSTIC|ROUTING_AUDIT_DIAGNOSTIC)\b/gm,
+    '[agy-progress] $1',
+  ));
 }
 
 // Only fixed classifications reach Actions logs; never include stdout, stderr, prompts or error text.
@@ -208,7 +215,8 @@ export function extractPayload(raw) {
 }
 
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
-  executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled, authorizeBeforeSpawn }) {
+  executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
+  authorizeBeforeSpawn, onDiagnostic, attemptIndex, modelCatalog }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   if (typeof authorizeBeforeSpawn === 'function') {
     try {
@@ -244,6 +252,14 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     const workspace = resolvePath(cwd);
     let timer;
     let child;
+    try {
+      const trustedModelIds = Array.isArray(modelCatalog?.models)
+        ? modelCatalog.models.map(entry => entry?.model_id)
+        : [];
+      onDiagnostic(formatModelAttemptDiagnostic({
+        model: effectiveModel, attempt: attemptIndex, trustedModelIds,
+      }));
+    } catch { /* Diagnostic output is best-effort; never change the verdict. */ }
     try {
       const command = certifiedRoute ? executablePath : 'agy';
       child = spawn(command, [
@@ -584,6 +600,9 @@ async function runMode({
           routingMode,
           decisionLlmEnabled,
           authorizeBeforeSpawn,
+          onDiagnostic,
+          attemptIndex: currentIndex,
+          modelCatalog,
         });
       } catch (error) {
         childResult = { error };

@@ -12,7 +12,16 @@ import { resolveCertifiedModels } from './validate-review-model-catalog.mjs';
 import { validateRoutingDecisionRecord } from './ocr-routing-audit.mjs';
 
 const validContext = { binding: { mode: 'enforce' }, repo_identity: { repoId: 1, fullName: 'owner/repo' } };
-const pendingCatalog = JSON.parse(readFileSync(new URL('../config/review-model-catalog.json', import.meta.url), 'utf8'));
+const readConfig = name => readFileSync(new URL('../config/' + name, import.meta.url));
+const pendingCatalog = JSON.parse(readConfig('review-model-catalog.json'));
+const pinnedIndex = JSON.parse(readConfig('review-certification-index.json'));
+const pinnedInventory = JSON.parse(readConfig(pinnedIndex.cli_inventory.path));
+const readPinnedEvidence = path => readConfig(path);
+function pinnedEvidence(revokedRefs = []) {
+  return { certification_refs: [], cli_available_models: pinnedInventory.models,
+    index: pinnedIndex, revokedRefs, inventorySha256: pinnedIndex.cli_inventory.sha256,
+    cliBinarySha256: pinnedInventory.cli_binary_sha256, readEvidence: readPinnedEvidence };
+}
 const certifiedCatalog = structuredClone(pendingCatalog);
 certifiedCatalog.models = certifiedCatalog.models.map((model, index) => ({
   ...model,
@@ -357,38 +366,41 @@ test('Given off mode with decision opt-in, When invoked, Then the certified sele
   let hostOptions;
   let startupEvaluations = 0;
   const registry = { schema_version: '1', approvals: [], activations: [], revoked_refs: [] };
+  const primary = 'claude-opus-5-5-high';
+  const fallbacks = ['gemini-4-argon-high', 'claude-sonnet-5-5-high'];
   const fixture = input({
     env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true', TARGET_REPO_PATH: '/tmp/justice' },
     readRoute: async () => ({ schema_version: '1', effective_mode: 'off', decision_llm_enabled: true,
-      selected_model_id: 'certified-primary', selected_strategy: 'deep', fallback_models: ['certified-fallback'],
-      terminal_model_id: 'certified-primary', reviewable_file_count: 2, status: 'prepared' }),
+      selected_model_id: primary, selected_strategy: 'deep', fallback_models: fallbacks,
+      terminal_model_id: primary, reviewable_file_count: 2, status: 'prepared' }),
     readExecutionContext: async () => ({ binding: fixture.args.expectedBinding }),
     fetchCurrentAuthorization: async () => ({ registry, operationalDossiers: {} }),
     evaluateStartup: () => { startupEvaluations++; throw new Error('target activation must not be evaluated'); },
     revalidateExecutionContext: async ({ trustedInputs }) => {
       assert.equal(trustedInputs.needsModel, true);
-      return { certifiedBundle: { catalog: { models: [{ model_id: 'certified-primary', certification_status: 'certified', capability_tier: 'deep' }] },
-        evidence: { certification_refs: ['certified-primary'], cli_available_models: ['certified-primary', 'certified-fallback'] } } };
+      return { certifiedBundle: { catalog: pendingCatalog, evidence: pinnedEvidence() } };
     },
     readInstalledCliIdentity: async () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
     createRecorder: async () => ({ onAttemptEvent: () => {}, runAttemptId: 'a'.repeat(32), seal: () => {} }),
+    resolveModels: undefined,
     runHost: async options => {
       hostOptions = options;
       assert.equal(await options.authorizeBeforeSpawn(), true);
       return { status: 'success' };
     },
   });
-  fixture.args.trustedInputs = { certificationRepoIdentity: { repo_id: 1, full_name: 'central-org/central-repo' } };
+  fixture.args.trustedInputs = { catalog: pendingCatalog, index: pinnedIndex, readEvidence: readPinnedEvidence,
+    certificationRepoIdentity: { repo_id: 1, full_name: 'central-org/central-repo' } };
 
   const result = await runRoutingReview(fixture.args);
 
-  assert.equal(result.status, 'success');
+  assert.equal(result.status, 'success', result.message);
   assert.equal(startupEvaluations, 0);
   assert.equal(hostOptions.routingMode, 'off');
   assert.equal(hostOptions.decisionLlmEnabled, true);
-  assert.equal(hostOptions.model, 'certified-primary');
-  assert.deepEqual(hostOptions.fallbackModels, ['certified-fallback']);
-  assert.equal(hostOptions.terminalDefaultModel, 'certified-primary');
+  assert.equal(hostOptions.model, primary);
+  assert.deepEqual(hostOptions.fallbackModels, fallbacks);
+  assert.equal(hostOptions.terminalDefaultModel, primary);
   assert.equal(hostOptions.executablePath, '/attested/agy');
 });
 
@@ -560,17 +572,10 @@ test('RED 3-2: off and shadow modes do not read CLI identity', async () => {
 });
 
 test('off-mode Decision LLM route remains usable after owner expiry while enforcing pinned model list', async () => {
-  const pinnedCatalog = structuredClone(certifiedCatalog);
-  pinnedCatalog.models = pinnedCatalog.models.map(model => ({
-    ...model, certification_reference: `sha256:${createHash('sha256').update(model.model_id).digest('hex')}`,
-  }));
+  const pinnedCatalog = pendingCatalog;
   const primary = pinnedCatalog.strategies.deep.preferred_model_id;
   const fallback = pinnedCatalog.models.find(item => item.model_id === primary).allowed_fallbacks;
-  const available = pinnedCatalog.models.map(item => item.model_id);
-  const index = { cli_inventory: { approval_ref: 'OWNER-CLI' },
-    certifications: pinnedCatalog.models.map(model => ({
-      sha256: model.certification_reference.slice(7), approval_ref: `OWNER-${model.model_id}`,
-    })) };
+  const index = pinnedIndex;
   const fixture = input({
     env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true', TARGET_REPO_PATH: '/tmp/repo',
       OCR_LLM_MODEL: 'gpt-oss-120b-medium' },
@@ -580,10 +585,9 @@ test('off-mode Decision LLM route remains usable after owner expiry while enforc
     fetchCurrentAuthorization: async () => ({ registry: { schema_version: '1', approvals: [], activations: [],
       revoked_refs: [] }, operationalDossiers: {} }),
     revalidateExecutionContext: async () => ({ certifiedBundle: { catalog: pinnedCatalog,
-      evidence: { certification_refs: [], cli_available_models: available,
-        index, revokedRefs: [] } } }),
+      evidence: pinnedEvidence() } }),
     readInstalledCliIdentity: async () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
-    trustedInputs: { catalog: pinnedCatalog, index },
+    trustedInputs: { catalog: pinnedCatalog, index, readEvidence: readPinnedEvidence },
     resolveModels: undefined,
     now: () => '2028-01-01T00:00:00.000Z',
     runHost: async options => {
@@ -608,17 +612,12 @@ test('off-mode Decision LLM route remains usable after owner expiry while enforc
 
 
 test('off-mode execution denies a newly revoked model before CLI spawn', async () => {
-  const pinnedCatalog = structuredClone(certifiedCatalog);
-  pinnedCatalog.models = pinnedCatalog.models.map(model => ({
-    ...model, certification_reference: `sha256:${createHash('sha256').update(model.model_id).digest('hex')}`,
-  }));
+  const pinnedCatalog = pendingCatalog;
   const primary = pinnedCatalog.strategies.deep.preferred_model_id;
   const fallback = pinnedCatalog.models.find(item => item.model_id === primary).allowed_fallbacks;
-  const available = pinnedCatalog.models.map(item => item.model_id);
-  const index = { cli_inventory: { approval_ref: 'OWNER-CLI' },
-    certifications: pinnedCatalog.models.map(model => ({
-      sha256: model.certification_reference.slice(7), approval_ref: `OWNER-${model.model_id}`,
-    })) };
+  const index = pinnedIndex;
+  const primaryReference = pinnedCatalog.models.find(item => item.model_id === primary).certification_reference;
+  const primaryApproval = index.certifications.find(entry => `sha256:${entry.sha256}` === primaryReference).approval_ref;
   let reads = 0;
   const fixture = input({
     env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true', TARGET_REPO_PATH: '/tmp/repo' },
@@ -629,13 +628,12 @@ test('off-mode execution denies a newly revoked model before CLI spawn', async (
     readExecutionContext: async () => ({}),
     fetchCurrentAuthorization: async () => ({
       registry: { schema_version: '1', approvals: [], activations: [],
-        revoked_refs: reads++ === 0 ? [] : [`OWNER-${primary}`] },
+        revoked_refs: reads++ === 0 ? [] : [primaryApproval] },
       operationalDossiers: {},
     }),
     revalidateExecutionContext: async ({ trustedInputs }) => ({ certifiedBundle: {
       catalog: pinnedCatalog,
-      evidence: { certification_refs: [], cli_available_models: available, index,
-        revokedRefs: trustedInputs.registry.revoked_refs },
+      evidence: pinnedEvidence(trustedInputs.registry.revoked_refs),
     } }),
     readInstalledCliIdentity: async () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
     runHost: async options => {
@@ -643,6 +641,7 @@ test('off-mode execution denies a newly revoked model before CLI spawn', async (
       return { status: 'failed', message: 'ROUTING_ACTIVATION_DENIED' };
     },
   });
+  fixture.args.trustedInputs = { catalog: pinnedCatalog, index, readEvidence: readPinnedEvidence };
   assert.equal((await runRoutingReview(fixture.args)).status, 'failed');
   assert.equal(reads, 2);
 });

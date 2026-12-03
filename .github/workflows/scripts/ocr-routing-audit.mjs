@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals } from './ocr-run-binding.mjs';
 import { validateAttemptEvent, validateAttemptOrder, validateRoutingAttempts } from './routing-attempts.mjs';
+import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
 export { validateRoutingAttempts } from './routing-attempts.mjs';
 
 const RANK = Object.freeze({ fast: 0, deep: 1 });
@@ -19,6 +20,10 @@ const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const writtenDecisionPaths = new Set();
 const writtenAuditPaths = new Set();
+
+function safeLogModelId(modelId) {
+  return typeof modelId === 'string' && isCredentialShapedModelId(modelId) ? 'unavailable' : modelId;
+}
 
 function ownRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
@@ -127,10 +132,10 @@ export function createRoutingLogSummary(record) {
     selection_llm_succeeded: record.decision_status === 'succeeded',
     selection_llm_status: record.decision_status,
     selection_llm_egress_status: record.egress_status,
-    selected_review_model: record.selected_review_model,
-    executed_review_model: record.executed_review_model,
+    selected_review_model: safeLogModelId(record.selected_review_model),
+    executed_review_model: safeLogModelId(record.executed_review_model),
     review_quality_measured: record.review_quality_measured,
-    attempted_review_models: Object.freeze([...record.attempted_review_models]),
+    attempted_review_models: Object.freeze(record.attempted_review_models.map(safeLogModelId)),
     audit_status: record.audit_status,
   });
 }

@@ -8,6 +8,7 @@ import {
   fetchCurrentRoutingAuthorization,
   hashRoutingSourceManifest,
 } from './routing-authorization.mjs';
+import { loadReviewModelCatalogFromEnv } from './review-model-catalog-source.mjs';
 
 const ERROR_DENIED = 'ROUTING_ACTIVATION_DENIED';
 
@@ -84,7 +85,7 @@ export async function authorizeRoutingStart({
       }).split('\0').filter(Boolean),
     });
     const policySha256 = sha256File(resolve(root, '.github/workflows/config/decision-egress-policy.json'));
-    const catalogSha256 = sha256File(resolve(root, '.github/workflows/config/review-model-catalog.json'));
+    const { catalogSha256 } = loadReviewModelCatalogFromEnv(env);
     stage = 'authorization_fetch';
     const authority = await fetchCurrentAuthorization({
       centralRepoId: centralIdentity.id,

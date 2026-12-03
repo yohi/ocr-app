@@ -64,6 +64,24 @@ test('valid shadow grants only shadow and enforce requires all stage approvals',
   } }).authorized, true);
 });
 
+test('accepts a changed variable catalog digest without rewriting fixed activation or dossiers', () => {
+  const { input, activation, operationalDossiers } = fixture();
+  const historicCatalogDigest = activation.catalog_sha256;
+  input.catalogSha256 = digest('catalog maintained in repository variable');
+
+  assert.notEqual(input.catalogSha256, historicCatalogDigest);
+  assert.equal(evaluateRoutingStartup(input).authorized, true);
+  assert.equal(activation.catalog_sha256, historicCatalogDigest);
+  assert.equal(JSON.parse(operationalDossiers['OWNER-OWNER-OPERATION'].toString()).catalog_sha256,
+    historicCatalogDigest);
+});
+
+test('requires historic activation and operational dossier catalog digests to remain internally consistent', () => {
+  const candidate = fixture();
+  candidate.activation.catalog_sha256 = digest('different historic catalog');
+  assert.equal(evaluateRoutingStartup(candidate.input).authorized, false);
+});
+
 test('empty default registry and basic policy approval do not authorize startup', async () => {
   const defaultRegistry = JSON.parse(readFileSync(new URL('../config/routing-authorization.json', import.meta.url), 'utf8'));
   const empty = evaluateRoutingStartup({ ...fixture().input, registry: defaultRegistry });
@@ -85,7 +103,6 @@ test('startup rejects missing stale revoked wrong-scope and wrong-stage approval
     { ...input, repoIdentity: { repo_id: 42, full_name: 'Owner/repo' } },
     { ...input, sourceManifestSha256: digest('changed') },
     { ...input, policySha256: digest('changed') },
-    { ...input, catalogSha256: digest('changed') },
     { ...fixture(requiredShadow.filter((kind) => kind !== 'security')).input },
     { ...fixture(requiredShadow.filter((kind) => kind !== 'audit_operation')).input },
   ];

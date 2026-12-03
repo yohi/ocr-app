@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   parseAuditDiagnostic, parseHostDiagnostic, parseAgyErrorDiagnostic, publicFailureDiagnosticFromEnv,
-  safeHostFailureCode,
+  safeHostFailureCode, formatModelAttemptDiagnostic, parseModelAttemptDiagnostic,
 } from './ocr-public-failure.mjs';
 
 test('preparation failure takes precedence over later host and audit consequences', () => {
@@ -21,6 +21,16 @@ test('preparation failure takes precedence over later host and audit consequence
   assert.doesNotMatch(detail, /ENOENT|json_parse_failed/);
 });
 
+test('catalog configuration errors have fixed public guidance without exposing values', () => {
+  const detail = publicFailureDiagnosticFromEnv({
+    PREPARE_FAILURE_CODE: 'REVIEW_MODEL_CATALOG_INVALID',
+    PREPARE_FAILURE_STAGE: 'OTHER',
+  });
+  assert.match(detail, /REVIEW_MODEL_CATALOG_INVALID/);
+  assert.match(detail, /Repository VariablesとSHA-256/);
+  assert.doesNotMatch(detail, /catalog JSON|sample-model/);
+});
+
 test('host diagnosis exposes stage, reason and bounded exit code without raw text', () => {
   const raw = 'ANTIGRAVITY_HOST_DIAGNOSTIC stage=process_exit reason=nonzero_exit output_format=unknown exit_code=17 attempt=2';
   const parsed = parseHostDiagnostic(raw);
@@ -35,7 +45,7 @@ test('host diagnosis exposes stage, reason and bounded exit code without raw tex
   assert.match(detail, /CLIプロセス異常終了/);
   assert.match(detail, /終了コードが0ではありません/);
   assert.match(detail, /終了コード:.*17/);
-  assert.match(detail, /記録された試行: 2/);
+  assert.match(detail, /\*\*記録された試行:\*\* 2/);
 });
 
 test('host JSON parsing failure is distinguishable from credentials or API key failures', () => {
@@ -135,4 +145,78 @@ test('input truncation diagnosis does not recommend quota recovery for a side-ef
   assert.match(detail, /入力サイズ/);
   assert.match(detail, /レート制限または利用枠の上限/);
   assert.doesNotMatch(detail, /利用枠の回復を確認してください/);
+});
+
+test('model attempt diagnostic round-trips a pinned model id and bounded attempt', () => {
+  const line = formatModelAttemptDiagnostic({
+    model: 'gemini-4-hydrogen-high',
+    attempt: 3,
+    trustedModelIds: ['gemini-4-hydrogen-high'],
+  });
+  assert.equal(line, 'OCR_MODEL_ATTEMPT model=gemini-4-hydrogen-high attempt=3 phase=start');
+  assert.deepEqual(parseModelAttemptDiagnostic(line),
+    { model: 'gemini-4-hydrogen-high', attempt: '3', phase: 'start' });
+});
+
+test('model attempt diagnostic bounds ids and attempts and rejects hostile lines', () => {
+  assert.equal(formatModelAttemptDiagnostic({
+    model: 'Bearer ghp_SECRET\nfoo', attempt: 1, trustedModelIds: ['Bearer ghp_SECRET\nfoo'],
+  }),
+    'OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start');
+  assert.equal(formatModelAttemptDiagnostic({ model: 'valid-id', attempt: 10000, trustedModelIds: ['valid-id'] }),
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=start');
+  const invalid = [
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=other',
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=0 phase=start',
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=10000 phase=start',
+    'OCR_MODEL_ATTEMPT model=Bearer ghp_SECRET attempt=1 phase=start',
+    'OCR_MODEL_ATTEMPT model=valid-id attempt=1 phase=start\ninjected',
+  ];
+  for (const line of invalid) assert.equal(parseModelAttemptDiagnostic(line), null);
+});
+
+test('model attempt diagnostic only publishes IDs from a trusted inventory', () => {
+  for (const model of [
+    'unlisted-but-valid-model',
+    'ghp_dummy_secret_token_1234567890',
+    'github_pat_dummy_secret_token_1234567890',
+    'sk-dummy_secret_token_1234567890',
+  ]) {
+    assert.equal(formatModelAttemptDiagnostic({
+      model, attempt: 2, trustedModelIds: ['known-model'],
+    }), 'OCR_MODEL_ATTEMPT model=unavailable attempt=2 phase=start');
+  }
+});
+
+test('model attempt diagnostic redacts credential-shaped IDs even when they are catalog-listed', () => {
+  for (const model of [
+    'AKIA1234567890123456',
+    'AKIA1234567890123456.',
+    'ASIA1234567890123456',
+    'ASIA1234567890123456_suffix',
+    'prefix_AKIA1234567890123456',
+    'AIza0123456789abcdefghijklmnopqrstuvwxyzABC',
+    'xoxb-1234567890-1234567890',
+    'ghp_dummy_secret_token_1234567890',
+    'github_pat_dummy_secret_token_1234567890',
+    'sk-dummy_secret_token_1234567890',
+    'oauth-secret-value',
+    'ya29.secret-value',
+    '1//secret-value',
+  ]) {
+    assert.equal(formatModelAttemptDiagnostic({
+      model, attempt: 2, trustedModelIds: [model],
+    }), 'OCR_MODEL_ATTEMPT model=unavailable attempt=2 phase=start', model);
+  }
+});
+
+test('model attempt diagnostics preserve model IDs with ordinary sk-hyphen substrings', () => {
+  for (const model of [
+    'task-processor-execution-model',
+    'disk-cache-execution-model',
+  ]) {
+    assert.equal(formatModelAttemptDiagnostic({
+      model, attempt: 2, trustedModelIds: [model],
+    }), `OCR_MODEL_ATTEMPT model=${model} attempt=2 phase=start`);
+  }
 });

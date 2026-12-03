@@ -31,6 +31,47 @@ const pendingCertificationState = models => models.map(model => ({
   certification_reference: null,
 }));
 
+const readConfig = name => readFileSync(new URL('../config/' + name, import.meta.url));
+const pinnedIndex = JSON.parse(readConfig('review-certification-index.json'));
+const pinnedInventorySha256 = pinnedIndex.cli_inventory.sha256;
+
+function pinnedEvidence() {
+  const inventory = JSON.parse(readConfig(pinnedIndex.cli_inventory.path));
+  return {
+    cliAvailableModels: inventory.models,
+    index: structuredClone(pinnedIndex),
+    revokedRefs: [],
+    inventorySha256: pinnedInventorySha256,
+    cliBinarySha256: JSON.parse(readConfig(pinnedIndex.cli_inventory.path)).cli_binary_sha256,
+    readEvidence: readConfig,
+  };
+}
+
+function pinnedEvidenceWithCertificateMutation(modelId, mutateCertificate) {
+  const candidate = structuredClone(catalog);
+  const model = candidate.models.find(item => item.model_id === modelId);
+  const pinned = pinnedEvidence();
+  const index = pinned.index;
+  const entryIndex = index.certifications.findIndex(entry =>
+    `sha256:${entry.sha256}` === model.certification_reference);
+  const entry = index.certifications[entryIndex];
+  const certificate = JSON.parse(readConfig(entry.path));
+  mutateCertificate(certificate);
+  const bytes = Buffer.from(JSON.stringify(certificate));
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const path = `routing-evidence/test-pinned-${modelId}.json`;
+  index.certifications[entryIndex] = { ...entry, path, sha256: digest };
+  model.certification_reference = `sha256:${digest}`;
+  return {
+    catalog: candidate,
+    evidence: {
+      ...pinned,
+      index,
+      readEvidence: evidencePath => evidencePath === path ? bytes : pinned.readEvidence(evidencePath),
+    },
+  };
+}
+
 test('accepts the R4 pending catalog shape and rejects unknown root/model properties', () => {
   assert.doesNotThrow(() => validateCatalogShape(catalog));
   assert.throws(() => validateCatalogShape({ ...catalog, surprise: true }));
@@ -102,11 +143,15 @@ test('refuses pending, suspended, and revoked models as primary or fallback', ()
     const candidate = structuredClone(catalog);
     candidate.strategies.fast.preferred_model_id = candidate.models[1].model_id;
     candidate.models[1].certification_status = status;
+    candidate.models[1].certification_reference = null;
+    assert.doesNotThrow(() => validateCatalogShape(candidate));
     assert.throws(() => resolveCertifiedModels(candidate, 'fast', evidence), /review_model_unavailable/);
 
     const fallback = structuredClone(certifiedCatalog);
     fallback.models[1].certification_status = status;
+    fallback.models[1].certification_reference = null;
     fallback.models[0].allowed_fallbacks = [fallback.models[1].model_id];
+    assert.doesNotThrow(() => validateCatalogShape(fallback));
     assert.throws(() => resolveCertifiedModels(fallback, 'fast', evidence), /review_model_unavailable/);
   }
 });
@@ -155,7 +200,6 @@ test('resolves certified primary and fallback models for fast and deep strategie
     allowedFallbackModels: [
       'gemini-4-argon-high',
       'claude-sonnet-5-5-high',
-      'gpt-oss-120b-medium',
     ],
     capabilityTier: 'deep',
   });
@@ -219,12 +263,7 @@ test('RED 3-1: rejects preferred/fallback references to a model with a mismatche
 });
 
 test('off-mode pinned resolver selects only allowlisted models from exact CLI snapshot', () => {
-  const index = { cli_inventory: { approval_ref: 'OWNER-CLI' },
-    certifications: catalog.models.filter(model => model.certification_reference !== null).map(model => ({
-      sha256: model.certification_reference.slice(7), approval_ref: `OWNER-${model.model_id}`,
-    })) };
-  const available = { cliAvailableModels: catalog.models.map(model => model.model_id),
-    index, revokedRefs: [] };
+  const available = pinnedEvidence();
   assert.deepEqual(resolvePinnedModels(catalog, 'deep', available), {
     primaryModelId: 'claude-opus-5-5-high',
     allowedFallbackModels: ['gemini-4-argon-high', 'claude-sonnet-5-5-high'],
@@ -245,33 +284,79 @@ test('off-mode pinned resolver selects only allowlisted models from exact CLI sn
   assert.throws(() => resolvePinnedModels(pendingFallback, 'deep', available), /review_model_unavailable/);
   assert.throws(() => resolvePinnedModels(catalog, 'invalid', available), /review_model_unavailable/);
   assert.throws(() => resolvePinnedModels(catalog, 'deep', {
-    ...available, revokedRefs: ['OWNER-CLI'],
+    ...available, revokedRefs: [available.index.cli_inventory.approval_ref],
   }), /review_model_unavailable/);
+  const opusApproval = available.index.certifications.find(entry =>
+    `sha256:${entry.sha256}` === catalog.models.find(model =>
+      model.model_id === 'claude-opus-5-5-high').certification_reference).approval_ref;
   assert.throws(() => resolvePinnedModels(catalog, 'deep', {
-    ...available, revokedRefs: ['OWNER-claude-opus-5-5-high'],
+    ...available, revokedRefs: [opusApproval],
   }), /review_model_unavailable/);
   assert.throws(() => resolvePinnedModels(catalog, 'deep', { cliAvailableModels: ['claude-opus-5-5-high'] }), /review_model_unavailable/);
+});
+
+test('pinned resolver and terminal approval reject a valid certificate hash belonging to another model', () => {
+  const candidate = structuredClone(catalog);
+  const opus = candidate.models.find(model => model.model_id === 'claude-opus-5-5-high');
+  opus.certification_reference = candidate.models.find(model => model.model_id === 'gemini-4-argon-high').certification_reference;
+  const pinned = pinnedEvidence();
+  assert.throws(() => resolvePinnedModels(candidate, 'deep', pinned), /review_model_unavailable/);
+  assert.equal(isPinnedTerminalModelApproved(candidate, opus.model_id, pinned), false);
+});
+
+test('pinned resolvers reject certification evidence bound to another model, tier, version, or CLI inventory', () => {
+  const modelId = 'claude-opus-5-5-high';
+  const mismatches = [
+    ['model_id', certificate => { certificate.model_id = 'gemini-4-argon-high'; }],
+    ['capability_tier', certificate => { certificate.capability_tier = 'fast'; }],
+    ['catalog_version', certificate => { certificate.catalog_version = '2.0.0'; }],
+  ];
+  for (const [field, mutateCertificate] of mismatches) {
+    const { catalog: candidate, evidence: pinned } =
+      pinnedEvidenceWithCertificateMutation(modelId, mutateCertificate);
+    assert.throws(() => resolvePinnedModels(candidate, 'deep', pinned), /review_model_unavailable/, field);
+    assert.equal(isPinnedTerminalModelApproved(candidate, modelId, pinned), false, field);
+  }
+  const wrongInventory = { ...pinnedEvidence(), inventorySha256: '0'.repeat(64) };
+  assert.throws(() => resolvePinnedModels(catalog, 'deep', wrongInventory), /review_model_unavailable/);
+  assert.equal(isPinnedTerminalModelApproved(catalog, modelId, wrongInventory), false);
+  const wrongCli = { ...pinnedEvidence(), cliBinarySha256: '0'.repeat(64) };
+  assert.throws(() => resolvePinnedModels(catalog, 'deep', wrongCli), /review_model_unavailable/);
+  assert.equal(isPinnedTerminalModelApproved(catalog, modelId, wrongCli), false);
+});
+
+test('pinned resolvers fail closed when certification bytes are missing or corrupt', () => {
+  const modelId = 'claude-opus-5-5-high';
+  const model = catalog.models.find(item => item.model_id === modelId);
+  const entry = pinnedIndex.certifications.find(item => `sha256:${item.sha256}` === model.certification_reference);
+  const missing = { ...pinnedEvidence(), readEvidence: path => {
+    if (path === entry.path) throw new Error('missing pinned certificate');
+    return readConfig(path);
+  } };
+  assert.throws(() => resolvePinnedModels(catalog, 'deep', missing), /review_model_unavailable/);
+  assert.equal(isPinnedTerminalModelApproved(catalog, modelId, missing), false);
+  const corrupt = { ...pinnedEvidence(), readEvidence: path =>
+    path === entry.path ? Buffer.from('{"model_id":"forged"}') : readConfig(path) };
+  assert.throws(() => resolvePinnedModels(catalog, 'deep', corrupt), /review_model_unavailable/);
+  assert.equal(isPinnedTerminalModelApproved(catalog, modelId, corrupt), false);
 });
 
 test('terminal OCR_LLM_MODEL can differ from fast preferred but must be pinned and unrevoked', () => {
   const terminal = 'gpt-oss-120b-medium';
   assert.notEqual(terminal, catalog.strategies.fast.preferred_model_id);
-  const index = { cli_inventory: { approval_ref: 'OWNER-CLI' },
-    certifications: catalog.models.filter(model => model.certification_reference !== null).map(model => ({
-      sha256: model.certification_reference.slice(7), approval_ref: `OWNER-${model.model_id}`,
-    })) };
-  const pinned = { cliAvailableModels: catalog.models.map(model => model.model_id),
-    index, revokedRefs: [] };
+  const pinned = pinnedEvidence();
+  const terminalApproval = pinned.index.certifications.find(item =>
+    `sha256:${item.sha256}` === catalog.models.find(model => model.model_id === terminal).certification_reference).approval_ref;
   assert.equal(isPinnedTerminalModelApproved(catalog, terminal, pinned), true);
   assert.equal(isPinnedTerminalModelApproved(catalog, 'not-in-catalog', pinned), false);
   assert.equal(isPinnedTerminalModelApproved(catalog, terminal, {
     ...pinned, cliAvailableModels: pinned.cliAvailableModels.filter(id => id !== terminal),
   }), false);
   assert.equal(isPinnedTerminalModelApproved(catalog, terminal, {
-    ...pinned, revokedRefs: [`OWNER-${terminal}`],
+    ...pinned, revokedRefs: [terminalApproval],
   }), false);
   assert.equal(isPinnedTerminalModelApproved(catalog, terminal, {
-    ...pinned, revokedRefs: ['OWNER-CLI'],
+    ...pinned, revokedRefs: [pinned.index.cli_inventory.approval_ref],
   }), false);
   const tampered = structuredClone(catalog);
   tampered.models.find(model => model.model_id === terminal).certification_status = 'pending';
@@ -332,7 +417,8 @@ test('Hydrogen High terminal approval binds the successful strict OAuth smoke to
     assert.equal(approvals[0].expires_at, certificate.expires_at);
     assert.ok(!registry.revoked_refs.includes(ref));
   }
-  const pinned = { cliAvailableModels: inventory.models, index, revokedRefs: registry.revoked_refs };
+  const pinned = { cliAvailableModels: inventory.models, index, revokedRefs: registry.revoked_refs,
+    inventorySha256: inventoryHash, cliBinarySha256: inventory.cli_binary_sha256, readEvidence: readConfig };
   assert.equal(isPinnedTerminalModelApproved(catalog, model, pinned), true);
   assert.equal(isPinnedTerminalModelApproved(catalog, model,
     { ...pinned, revokedRefs: [reference[0].approval_ref] }), false);

@@ -1,8 +1,10 @@
 // Public diagnostics contain fixed enums only. Never publish raw exceptions,
 // child stdout/stderr, prompts, API response bodies, or tokens.
+import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
+
 const PREPARE_CODES = new Set([
   'ROUTING_ACTIVATION_DENIED', 'REVIEW_CERTIFICATION_INVALID',
-  'REVIEW_CLI_UNAVAILABLE', 'RUN_BINDING_MISMATCH',
+  'REVIEW_CLI_UNAVAILABLE', 'REVIEW_MODEL_CATALOG_INVALID', 'RUN_BINDING_MISMATCH',
   'ROUTING_SOURCE_MANIFEST_INVALID', 'ROUTE_SCHEMA_INVALID', 'UNKNOWN',
 ]);
 const PREPARE_STAGES = new Set(['AUTHORITY_INITIAL_LOAD', 'AUTHORITY_REFRESH_LOAD', 'OTHER']);
@@ -54,6 +56,29 @@ function fixed(value, set) {
   return typeof value === 'string' && set.has(value) ? value : null;
 }
 
+const MODEL_ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
+const MODEL_ATTEMPT_LINE = /^OCR_MODEL_ATTEMPT model=([A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}|unavailable) attempt=([1-9][0-9]{0,3}) phase=start$/;
+
+export function formatModelAttemptDiagnostic({ model, attempt, trustedModelIds = [] } = {}) {
+  const trustedIds = trustedModelIds instanceof Set
+    ? trustedModelIds
+    : new Set(Array.isArray(trustedModelIds) ? trustedModelIds : []);
+  const isTrustedModel = typeof model === 'string'
+    && MODEL_ATTEMPT_ID.test(model)
+    && !isCredentialShapedModelId(model)
+    && trustedIds.has(model);
+  const id = isTrustedModel ? model : 'unavailable';
+  const count = Number.isSafeInteger(attempt) && attempt >= 1 && attempt <= 9999 ? attempt : 1;
+  return `OCR_MODEL_ATTEMPT model=${id} attempt=${count} phase=start`;
+}
+
+export function parseModelAttemptDiagnostic(line) {
+  if (typeof line !== 'string' || line.length > 240) return null;
+  const match = MODEL_ATTEMPT_LINE.exec(line);
+  if (!match) return null;
+  return { model: match[1], attempt: match[2], phase: 'start' };
+}
+
 export function safeHostFailureCode(value) {
   if (typeof value === 'string' && value.length <= 2000 && /<truncated\s+\d+\s+bytes>/i.test(value)) {
     return 'REVIEW_INPUT_INCOMPLETE';
@@ -91,6 +116,7 @@ export function parseAuditDiagnostic(line) {
 
 const GUIDANCE = Object.freeze({
   REVIEW_CERTIFICATION_INVALID: '認定証跡の期限・整合性・承認状態を確認してください。期限切れとは限りません。',
+  REVIEW_MODEL_CATALOG_INVALID: 'レビュー用モデルカタログのRepository VariablesとSHA-256を確認してください。',
   REVIEW_CLI_UNAVAILABLE: '固定CLIの配置・実行権限・バイナリSHA-256を確認してください。',
   ROUTING_ACTIVATION_DENIED: 'ルーティングの権限・取消し・実行時のHead一致を確認してください。',
   RUN_BINDING_MISMATCH: '対象PRのHead SHAとワークフロー実行の識別情報を確認してください。',

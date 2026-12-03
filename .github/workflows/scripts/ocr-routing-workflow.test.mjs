@@ -15,9 +15,11 @@ const condition = name => step(name).match(/^        if: (.+)$/m)?.[1] ?? '';
 test('PR Summary publisher receives configured reviewer model in off, shadow, and enforce paths', () => {
   const legacy = step('Post review comments');
   const enforce = step('Publish enforce review');
-  assert.match(legacy, /OCR_LLM_MODEL:/);
+  const jobHeader = workflow.split('    steps:')[0];
+  assert.match(jobHeader, /OCR_LLM_MODEL:\s*\$\{\{\s*vars\.OCR_LLM_MODEL\s*\|\|\s*'gemini-3\.8-flash-medium'\s*\}\}/);
+  assert.doesNotMatch(legacy, /OCR_LLM_MODEL:/);
   assert.ok(legacy.includes('DECISION_LLM_MODEL_ID: ${{ vars.DECISION_LLM_MODEL_ID'));
-  assert.match(enforce, /OCR_LLM_MODEL:/);
+  assert.doesNotMatch(enforce, /OCR_LLM_MODEL:/);
   assert.match(legacy, /post-ocr-comments\.mjs/);
   assert.match(enforce, /postReview/);
   assert.match(legacy, /EXPECTED_SHA:/);
@@ -29,18 +31,40 @@ test('PR Summary publisher receives configured reviewer model in off, shadow, an
 
 test('Actions Summary displays decision settings and evidence-backed reviewer model without changing the gate', () => {
   const summary = step('Write LLM model summary');
+  const jobHeader = workflow.split('    steps:')[0];
   assert.match(summary, /if: always\(\) && steps\.target\.outputs\.internal == 'true'/);
   assert.match(summary, /continue-on-error: true/);
   assert.match(summary, /GITHUB_RUN_ID: \u0024\{\{ github\.run_id \}\}/);
   assert.match(summary, /GITHUB_RUN_ATTEMPT: \u0024\{\{ github\.run_attempt \}\}/);
   assert.match(summary, /COMMIT_SHA: \u0024\{\{ github\.event\.client_payload\.commit_sha \}\}/);
   assert.match(summary, /DECISION_LLM_ENABLED: \u0024\{\{ env\.DECISION_LLM_ENABLED \}\}/);
-  assert.match(summary, /OCR_LLM_MODEL:/);
+  assert.match(jobHeader, /OCR_LLM_MODEL:\s*\$\{\{\s*vars\.OCR_LLM_MODEL\s*\|\|\s*'gemini-3\.8-flash-medium'\s*\}\}/);
+  assert.doesNotMatch(summary, /OCR_LLM_MODEL:/);
   assert.ok(summary.includes('DECISION_LLM_MODEL_ID: ${{ vars.DECISION_LLM_MODEL_ID'));
   assert.match(summary, /write-model-summary\.mjs/);
   assert.doesNotMatch(summary, /gh api|curl|publish-routing-review|post-ocr-comments/);
   assert.match(step('Finalize routing audit'), /writeRoutingAudit/);
   assert.match(step('Update Check Run completed'), /update-check-run\.mjs/);
+});
+
+test('workflow supplies one variable-backed catalog pair and routing stages use the shared loader', () => {
+  const jobHeader = workflow.split('    steps:')[0];
+  assert.match(jobHeader, /OCR_REVIEW_MODEL_CATALOG_JSON:\s*\$\{\{\s*vars\.OCR_REVIEW_MODEL_CATALOG_JSON\s*\|\|\s*''\s*\}\}/);
+  assert.match(jobHeader, /OCR_REVIEW_MODEL_CATALOG_SHA256:\s*\$\{\{\s*vars\.OCR_REVIEW_MODEL_CATALOG_SHA256\s*\|\|\s*''\s*\}\}/);
+
+  for (const name of ['Prepare dynamic routing', 'Run Antigravity review host', 'Finalize routing audit',
+    'Reauthorize routing audit upload', 'Evaluate routing publish eligibility', 'Publish enforce review']) {
+    const body = step(name);
+    assert.match(body, /process\.env/, `${name} must receive the job environment`);
+    if (name !== 'Prepare dynamic routing') {
+      assert.match(body, /loadReviewModelCatalogFromEnv/);
+      assert.doesNotMatch(body, /config\/review-model-catalog\.json/);
+    }
+  }
+
+  const prepare = fs.readFileSync(new URL('./prepare-review-routing.mjs', import.meta.url), 'utf8');
+  assert.match(prepare, /loadReviewModelCatalogFromEnv/);
+  assert.doesNotMatch(prepare, /readTrusted\('\.github\/workflows\/config\/review-model-catalog\.json'\)/);
 });
 
 test('off mode retains legacy Host and skips routing steps', () => {
@@ -53,12 +77,34 @@ test('off mode retains legacy Host and skips routing steps', () => {
   assert.match(step('Prepare dynamic routing'), /env\.DECISION_ROUTING_MODE == 'shadow'.*env\.DECISION_ROUTING_MODE == 'enforce'/);
   const host = step('Run Antigravity review host');
   assert.match(host, /routingEnabled \? createRunBindingFromEnv/);
-  assert.match(host, /routingEnabled \? JSON\.parse\(fs\.readFileSync\(catalogPath/);
+  assert.match(host, /loadReviewModelCatalogForDiagnosticsFromEnv/);
+  assert.match(host, /const loadedCatalog = routingEnabled\s*\?\s*loadReviewModelCatalogFromEnv\(process\.env\)\s*:\s*loadReviewModelCatalogForDiagnosticsFromEnv\(process\.env\)/);
+  assert.ok(host.indexOf("await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs')")
+    > host.indexOf('const routingEnabled = mode !=='));
+  assert.match(host, /if \(routingEnabled\) throw error/);
   assert.match(host, /trustedInputs = !routingEnabled \? \{\} : \{/);
   assert.match(host, /repoIdentity = !routingEnabled \? null/);
   assert.match(host, /authorityParams: !routingEnabled \? undefined/);
-  assert.match(host, /runHost: options => runHost\(\{ cwd: 'target-repo', \.\.\.options/);
+  assert.match(host, /runHost: options => runHost\(\{[\s\S]*?cwd: 'target-repo',[\s\S]*?\.\.\.options,[\s\S]*?modelCatalog: options\.modelCatalog \?\? catalog,/);
   assert.match(host, /onProgress: chunk => process\.stderr\.write\(chunk\)/);
+});
+
+test('Host step logs the model used by every attempt', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /parseModelAttemptDiagnostic, parseAgyErrorDiagnostic/);
+  assert.match(host, /const modelAttempt = parseModelAttemptDiagnostic\(line\)/);
+  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt\) return;/);
+  assert.match(host, /console\.error\(line\)/);
+  assert.doesNotMatch(host, /HOST_MODEL_ATTEMPT=/);
+});
+
+test('off-mode attempt logging gets trusted IDs from the optional model catalog', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /let catalog = null;/);
+  assert.match(host, /loadReviewModelCatalogForDiagnosticsFromEnv/);
+  assert.match(host, /const loadedCatalog = routingEnabled\s*\?\s*loadReviewModelCatalogFromEnv\(process\.env\)\s*:\s*loadReviewModelCatalogForDiagnosticsFromEnv\(process\.env\)/);
+  assert.match(host, /if \(routingEnabled\) throw error/);
+  assert.match(host, /modelCatalog: options\.modelCatalog \?\? catalog/);
 });
 
 test('shadow fallback requires startup approval and handles absent prepared route best-effort', () => {
@@ -114,6 +160,7 @@ test('routing evidence upload requires fresh upload authorization', () => {
   assert.match(step('Reauthorize routing audit upload'), /SHADOW_AUDIT_UNAVAILABLE/);
   assert.match(step('Upload routing audit'), /SHADOW_AUDIT_UNAVAILABLE != 'true'/);
   assert.match(step('Upload routing audit'), /continue-on-error: true/);
+  assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/review-model-catalog\.json/);
 });
 
 test('enforce routing gate revalidates context and startup authorization before eligibility', () => {
@@ -164,7 +211,8 @@ test('enforce has one publish boundary and legacy posting is off or shadow only'
   assert.match(step('Publish enforce review'), /post-ocr-comments\.mjs/);
   const publisher = step('Publish enforce review');
   assert.match(publisher, /policySha256:/);
-  assert.match(publisher, /catalogSha256:/);
+  assert.match(publisher, /loadReviewModelCatalogFromEnv\(process\.env\)/);
+  assert.match(publisher, /catalogSha256[,}]/);
   assert.match(publisher, /sourceManifestSha256[,}]/);
   assert.match(publisher, /centralRepoId:/);
   assert.match(publisher, /centralRepoFullName:/);

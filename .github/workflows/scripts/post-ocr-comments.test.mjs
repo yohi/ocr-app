@@ -2,14 +2,28 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, mock, test } from 'node:test';
 
 import { run } from './post-ocr-comments.mjs';
+import { reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
 const temporaryDirectories = [];
+const catalogFixture = JSON.parse(readFileSync(new URL('../config/review-model-catalog.json', import.meta.url), 'utf8'));
+
+function catalogWithModel(modelId) {
+  const catalog = structuredClone(catalogFixture);
+  const certified = catalog.models.find(entry => entry.certification_status === 'certified');
+  catalog.models.push({ ...certified, model_id: modelId,
+    certification_reference: `sha256:${'e'.repeat(64)}`, allowed_fallbacks: [] });
+  return {
+    OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalog),
+    OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalog),
+  };
+}
 
 async function createResultFile(content) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'post-ocr-comments-'));
@@ -490,7 +504,7 @@ test('posts one Summary issue comment with generated counts and all valid findin
   assert.match(summaryBody, /\n\n---\n\*Posted by OpenCodeReview\*$/);
 });
 
-test('PR Summary includes configured decision model without claiming unsealed review execution', async () => {
+test('PR Summary reports decision model configuration without publishing its ID', async () => {
   const resultPath = await createResultFile({ comments: [], summary: {} });
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-summary-evidence-'));
   temporaryDirectories.push(directory);
@@ -505,6 +519,8 @@ test('PR Summary includes configured decision model without claiming unsealed re
     token: 'test-token',
     expectedSha: 'a'.repeat(40),
     env: {
+      OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalogFixture),
+      OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalogFixture),
       DECISION_ROUTING_MODE: 'off',
       DECISION_LLM_ENABLED: 'true',
       DECISION_LLM_MODEL_ID: 'parallel/decisions-fast:free',
@@ -518,7 +534,8 @@ test('PR Summary includes configured decision model without claiming unsealed re
   assert.equal(exitCode, 0);
   const body = requests.at(-1).body.body;
   assert.match(body, /判断特化LLM \| 有効/);
-  assert.ok(body.includes('判断特化LLMモデル（設定） | `parallel/decisions-fast:free`'));
+  assert.ok(body.includes('判断特化LLMモデル（設定） | 設定済み（ID非表示）'));
+  assert.doesNotMatch(body, /parallel\/decisions-fast:free/);
   assert.match(body, /レビュー既定モデル（設定） \| `gemini-3\.8-flash-medium`/);
   assert.match(body, /レビュー実行モデル（監査記録） \| 未確定（有効な監査記録なし）/);
   assert.doesNotMatch(body, /レビュー実行モデル（監査記録） \| `gemini-3\.8-flash-medium`/);
@@ -1261,6 +1278,39 @@ test('off-mode failure comment cannot bypass denied mutation authorization', asy
     authorizeBeforeMutation: async () => false,
   }), /ROUTING_ACTIVATION_DENIED/);
   assert.equal(requests.length, 0);
+});
+
+test('PR Summary uses the active reviewer model from the verified runtime catalog', async () => {
+  const externalModel = 'external-provider/reviewer-v2';
+  const resultPath = await createResultFile({ comments: [], summary: {} });
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-summary-runtime-catalog-'));
+  temporaryDirectories.push(directory);
+  const requests = installHttpsMock([
+    { data: [], status: 200 },
+    { data: [], status: 200 },
+    { data: { head: { sha: 'a'.repeat(40) } }, status: 200 },
+    { data: {}, status: 201 },
+  ]);
+  const exitCode = await run({
+    args: ['--repo', 'owner/repo', '--pr', '123', '--result', resultPath],
+    token: 'test-token',
+    expectedSha: 'a'.repeat(40),
+    env: {
+      ...catalogWithModel(externalModel),
+      DECISION_ROUTING_MODE: 'off',
+      DECISION_LLM_ENABLED: 'false',
+      GITHUB_RUN_ID: '123',
+      GITHUB_RUN_ATTEMPT: '1',
+      RUNNER_TEMP: directory,
+      OCR_LLM_MODEL: externalModel,
+    },
+    authorizeBeforeMutation: async () => true,
+  });
+
+  assert.equal(exitCode, 0);
+  const body = requests.at(-1).body.body;
+  assert.match(body, /レビュー既定モデル（設定） \| `external-provider\/reviewer-v2`/);
+  assert.doesNotMatch(body, /OCR_REVIEW_MODEL_CATALOG_JSON|certification_reference/);
 });
 
 test('approved terminal lower-tier success labels PR summary as degraded', async () => {

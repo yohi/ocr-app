@@ -89,7 +89,8 @@ function validDossier(dossier, approval, activation, input, now) {
     || !exactStringSet(value.allowed_modes, ['shadow', 'enforce']) || !value.allowed_modes.includes(activation.mode)
     || !exactStringSet(value.allowed_effects, ['routing'])
     || value.source_manifest_sha256 !== input.sourceManifestSha256 || value.policy_sha256 !== input.policySha256
-    || value.catalog_sha256 !== input.catalogSha256 || !activeWindow(value, now)) return false;
+    || !HASH.test(value.catalog_sha256) || value.catalog_sha256 !== activation.catalog_sha256
+    || !activeWindow(value, now)) return false;
   return approval.subject_sha256 === `sha256:${sha256(bytes)}`;
 }
 
@@ -108,10 +109,11 @@ export function evaluateRoutingStartup(input, onDenied = () => {}) {
       || Array.isArray(input.operationalDossiers) || Object.getPrototypeOf(input.operationalDossiers) !== Object.prototype) return deny('startup_input_invalid');
     const registry = parseRegistry(input.registry);
     if (!registry) return deny('registry_invalid');
-    const activation = registry.activations.find((entry) => entry.mode === input.mode
+    const activations = registry.activations.filter((entry) => entry.mode === input.mode
       && entry.repo_id === input.repoIdentity.repo_id && entry.full_name === input.repoIdentity.full_name
-      && entry.policy_sha256 === input.policySha256 && entry.catalog_sha256 === input.catalogSha256 && activeWindow(entry, input.now));
-    if (!activation) return deny('activation_missing_or_expired');
+      && entry.policy_sha256 === input.policySha256 && activeWindow(entry, input.now));
+    if (activations.length !== 1) return deny('activation_missing_or_expired');
+    const [activation] = activations;
     if (!uniqueStrings(activation.approval_refs)) return deny('activation_approval_refs_invalid');
     const needed = STAGE_KINDS[input.mode];
     const selected = activation.approval_refs.map((ref) => registry.approvals.find((item) => item.ref === ref));

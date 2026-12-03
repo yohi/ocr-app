@@ -1,3 +1,5 @@
+import { validatePinnedModelCertification } from './pinned-model-certification.mjs';
+
 const KEYS = ['schema_version', 'run_attempt_id', 'attempt_index', 'event', 'model', 'result', 'timestamp', 'duration_ms', 'host_status'];
 const OPTIONAL_KEYS = ['batch_index'];
 const RESULTS = ['spawn_failed', 'timeout', 'transport_error', 'invalid_output', 'model_reported_failure', 'host_validated_success', 'host_skipped', 'other_failure'];
@@ -104,6 +106,15 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   if (indices.some((index, position) => index !== position + 1)) invalid();
   const batchOrders = [...groups.values()].map(group => validateAttemptOrder(group, null, false, true));
   const available = certifiedBundle?.evidence?.cli_available_models;
+  const evidence = certifiedBundle?.evidence;
+  const pinnedEvidence = {
+    cliAvailableModels: evidence?.cliAvailableModels ?? evidence?.cli_available_models,
+    index: evidence?.index,
+    revokedRefs: evidence?.revokedRefs,
+    inventorySha256: evidence?.inventorySha256,
+    cliBinarySha256: evidence?.cliBinarySha256,
+    readEvidence: evidence?.readEvidence,
+  };
   const required = selectedRoute.selected_strategy ?? selectedRoute.proposed_strategy;
   const validateSequence = models => {
     let prior = 0;
@@ -125,16 +136,18 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
           (inTerminal && (!entry || entry.certification_status !== 'certified')) ||
           (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required])) invalid();
       if (inTerminal) {
-        const evidence = certifiedBundle?.evidence;
-        const matches = evidence?.index?.certifications?.filter(ref => `sha256:${ref.sha256}` === entry.certification_reference) ?? [];
-        if (matches.length !== 1 || !Array.isArray(evidence?.revokedRefs)
-          || evidence.revokedRefs.includes(matches[0].approval_ref)
-          || evidence.revokedRefs.includes(evidence.index?.cli_inventory?.approval_ref)) invalid();
+        if (!validatePinnedModelCertification({ model: entry, evidence: pinnedEvidence })) invalid();
       }
     }
   };
   for (const batchOrder of batchOrders) validateSequence(batchOrder.completed.map(event => event.model));
   const attemptedModels = batchOrders.flatMap(order => order.completed.map(event => event.model));
+  if (advisory) {
+    for (const modelId of new Set(attemptedModels)) {
+      const matches = certifiedBundle?.catalog?.models?.filter(item => item.model_id === modelId) ?? [];
+      if (matches.length !== 1 || !validatePinnedModelCertification({ model: matches[0], evidence: pinnedEvidence })) invalid();
+    }
+  }
   const successModels = [...new Set(batchOrders.map(order => order.success?.model).filter(Boolean))];
   const result = {
     attemptedModels,
