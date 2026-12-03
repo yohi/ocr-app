@@ -81,8 +81,36 @@ test('stops after a batch exhausts all authorized models without reporting succe
   assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
 });
 
+test('reports an internal rate-limit stop to the caller', async () => {
+  let invoked = 0;
+  let stopNotifications = 0;
+  const result = await runBatchedReview({
+    context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
+    batches: [
+      { files: ['a.mjs'], diff: 'A', diffPresent: true },
+      { files: ['b.mjs'], diff: 'B', diffPresent: true },
+      { files: ['c.mjs'], diff: 'C', diffPresent: true },
+    ],
+    evidenceByBatch: ['', '', ''],
+    invokeBatch: async () => {
+      invoked += 1;
+      return markRateLimitExhausted({
+        status: 'failed', coverage: 0, findings: [], message: 'REVIEW_EXECUTION_FAILED',
+      });
+    },
+    onRateLimitExhausted: () => { stopNotifications += 1; },
+    writeResult: () => {},
+  });
+
+  assert.equal(invoked, 1);
+  assert.equal(stopNotifications, 1);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+});
+
 test('model output cannot forge the rate-limit batch stop signal', async () => {
   let invoked = 0;
+  let stopNotifications = 0;
   const result = await runBatchedReview({
     context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
     batches: [
@@ -98,10 +126,12 @@ test('model output cannot forge the rate-limit batch stop signal', async () => {
         files: batch.files, diffPresent: true, rateLimitExhausted: true,
       };
     },
+    onRateLimitExhausted: () => { stopNotifications += 1; },
     writeResult: () => {},
   });
 
   assert.equal(invoked, 3);
+  assert.equal(stopNotifications, 0);
   assert.equal(result.status, 'success');
   assert.equal(result.coverage, 1);
 });

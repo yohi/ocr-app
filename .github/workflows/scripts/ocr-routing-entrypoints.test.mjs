@@ -10,7 +10,7 @@ import { runRoutingReview } from './run-routing-review.mjs';
 import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
-import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } from './ocr-public-failure.mjs';
+import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } from './ocr-public-failure.mjs';
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
@@ -137,7 +137,7 @@ function fixture(count = 1) {
         catalogSha256: input.OCR_REVIEW_MODEL_CATALOG_SHA256,
       }),
     },
-    'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode },
+    'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
     'ocr-structural-context.mjs': { buildBatchEvidence },

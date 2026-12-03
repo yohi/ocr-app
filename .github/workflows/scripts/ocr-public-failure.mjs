@@ -85,6 +85,22 @@ export function parseTerminalModelDiagnostic(line) {
     : null;
 }
 
+export function formatOcrReviewFailureSummary({
+  status, rateLimitExhausted, terminalModelSkipped, coverageIncomplete,
+} = {}) {
+  if (status !== 'failed') return null;
+  return [
+    'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。',
+    rateLimitExhausted === true
+      ? '許可済み候補がすべてレート制限となり、後続バッチを停止しました。'
+      : '',
+    terminalModelSkipped === true
+      ? '未承認の最終フォールバックはスキップされました。'
+      : '',
+    coverageIncomplete === true ? 'レビュー範囲は未完了です。' : '',
+  ].join('');
+}
+
 export function safeHostFailureCode(value) {
   if (typeof value === 'string' && value.length <= 2000 && /<truncated\s+\d+\s+bytes>/i.test(value)) {
     return 'REVIEW_INPUT_INCOMPLETE';

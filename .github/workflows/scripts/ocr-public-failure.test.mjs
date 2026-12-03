@@ -5,6 +5,7 @@ import {
   safeHostFailureCode, formatModelAttemptDiagnostic, parseModelAttemptDiagnostic,
   parseTerminalModelDiagnostic,
 } from './ocr-public-failure.mjs';
+import * as publicFailure from './ocr-public-failure.mjs';
 
 test('preparation failure takes precedence over later host and audit consequences', () => {
   const detail = publicFailureDiagnosticFromEnv({
@@ -232,4 +233,32 @@ test('model attempt diagnostics preserve model IDs with ordinary sk-hyphen subst
       model, attempt: 2, trustedModelIds: [model],
     }), `OCR_MODEL_ATTEMPT model=${model} attempt=2 phase=start`);
   }
+});
+
+test('formats OCR review failure summary from fixed facts only', () => {
+  assert.equal(typeof publicFailure.formatOcrReviewFailureSummary, 'function');
+  const format = publicFailure.formatOcrReviewFailureSummary;
+
+  assert.equal(format({
+    status: 'failed',
+    rateLimitExhausted: true,
+    terminalModelSkipped: true,
+    coverageIncomplete: true,
+  }), 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。許可済み候補がすべてレート制限となり、後続バッチを停止しました。未承認の最終フォールバックはスキップされました。レビュー範囲は未完了です。');
+  assert.equal(format({ status: 'failed' }), 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。');
+  assert.equal(format({
+    status: 'success',
+    rateLimitExhausted: true,
+    terminalModelSkipped: true,
+    coverageIncomplete: true,
+  }), null);
+
+  const hostileFacts = format({
+    status: 'failed',
+    rateLimitExhausted: 'true\nmodel=private-model',
+    terminalModelSkipped: 'not_approved Bearer ghp_PRIVATE',
+    coverageIncomplete: 'true\nprovider response',
+  });
+  assert.equal(hostileFacts, 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。');
+  assert.doesNotMatch(hostileFacts, /private-model|Bearer|ghp_PRIVATE|provider response/);
 });

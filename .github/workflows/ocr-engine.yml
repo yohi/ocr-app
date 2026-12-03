@@ -357,7 +357,7 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const context = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             let groupFilesIntoBatches = null;
             let runBatchedReview = null;
@@ -445,6 +445,8 @@ jobs:
             };
             const repoIdentity = !routingEnabled ? null : { repo_id: Number(execFileSync('gh', ['api', `repos/${process.env.TARGET_REPO}`, '--jq', '.id'], commandOptions).trim()), full_name: process.env.TARGET_REPO };
             let attemptRecorder = null;
+            let rateLimitExhausted = false;
+            let terminalModelSkipped = false;
             const runBatches = runBatchedReview
               ? options => runBatchedReview(options)
               : async ({ batches: fallbackBatches, invokeBatch, writeResult }) => {
@@ -516,6 +518,7 @@ jobs:
                     console.error(line);
                     try {
                       if (terminalModel) {
+                        terminalModelSkipped = true;
                         fs.appendFileSync(process.env.GITHUB_ENV, 'TERMINAL_MODEL_STATUS=not_approved\n');
                       } else if (agy) {
                         fs.appendFileSync(process.env.GITHUB_ENV, `HOST_AGY_DIAGNOSTIC=${line}\n`);
@@ -533,10 +536,21 @@ jobs:
                   },
                 });
               },
+              onRateLimitExhausted: () => {
+                rateLimitExhausted = true;
+                try { fs.appendFileSync(process.env.GITHUB_ENV, 'RATE_LIMIT_BATCH_STOPPED=true\n'); } catch {}
+              },
               writeResult: async value => fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(value)),
             });
             attemptRecorder?.seal();
             fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(result));
+            const failureSummary = formatOcrReviewFailureSummary({
+              status: result.status,
+              rateLimitExhausted,
+              terminalModelSkipped,
+              coverageIncomplete: result.message === 'BATCH_REVIEW_INCOMPLETE',
+            });
+            if (failureSummary) console.error(failureSummary);
             if (result.status === 'failed' && routingEnabled) {
               try { fs.appendFileSync(process.env.GITHUB_ENV,
                 `HOST_FAILURE_CODE=${safeHostFailureCode(result.message)}\n`); } catch {}
