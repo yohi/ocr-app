@@ -273,7 +273,7 @@ test('off mode with the global flag uses pinned allowlisted models despite expir
     DECISION_LLM_API_URL: 'https://openrouter.ai/api/alpha/decisions', DECISION_LLM_MODEL_ID: 'parallel/decisions-fast:free',
     RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: targetRepo,
     GITHUB_TOKEN: 'target-app-token', CENTRAL_GITHUB_TOKEN: 'central-token', OPENROUTER_API_KEY: 'test-key',
-    OCR_LLM_MODEL: 'certified-fallback' };
+    OCR_LLM_MODEL: 'gemini-3.8-flash' };
   writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
   const sha = 'a'.repeat(40);
   const oldSha = 'b'.repeat(40);
@@ -299,7 +299,7 @@ test('off mode with the global flag uses pinned allowlisted models despite expir
     assert.equal(decisionPosts, 1);
     assert.equal(result.route.effective_mode, 'off');
     assert.equal(result.route.selected_model_id, 'certified-primary');
-    assert.equal(result.route.terminal_model_id, environment.OCR_LLM_MODEL);
+    assert.equal(result.route.terminal_model_id, 'gemini-3.8-flash-medium');
     const context = JSON.parse(readFileSync(join(runTemp, 'ocr-routing-execution-context.json'), 'utf8'));
     assert.deepEqual(context.certification_refs, []);
     assert.equal(context.cli_inventory_sha256, fixture.trust.index.cli_inventory.sha256);

@@ -5,6 +5,7 @@ import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from '
 import { assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
 import { validateRoutingDecisionRecord } from './ocr-routing-audit.mjs';
 import { terminalModelDenialReason, probeTerminalModelAvailability, writeTerminalAuthorization } from './terminal-model-authorization.mjs';
+import { normalizeAntigravityModel } from './antigravity-host.mjs';
 
 function denied(code) {
   const error = Object.assign(new Error(code), { code });
@@ -196,7 +197,8 @@ export async function runRoutingReview({
         let reason = terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence });
         if (!reason && !isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence)) {
           if (env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED !== 'true') reason = 'owner_configuration_missing';
-          else if (env.OCR_LLM_MODEL !== terminalDefault) reason = 'configuration_mismatch';
+          else if (typeof env.OCR_LLM_MODEL !== 'string' || !env.OCR_LLM_MODEL.trim() ||
+              normalizeAntigravityModel(env.OCR_LLM_MODEL) !== terminalDefault) reason = 'configuration_mismatch';
           else if (!await probeTerminalAvailability({ model: terminalDefault, cliIdentity, env })) reason = 'unavailable';
           else {
             try {

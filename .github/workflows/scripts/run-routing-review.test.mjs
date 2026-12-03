@@ -719,6 +719,24 @@ test('off-mode opt-in authorizes an owner-selected live terminal without catalog
   assert.deepEqual(scenario.diagnostics, []);
 });
 
+test('off-mode opt-in normalizes the configured terminal alias before owner comparison', async () => {
+  const terminalModel = 'gemini-3.7-flash-medium';
+  const scenario = offModeTerminalFixture({ terminalModel, configuredModel: 'gemini-3.7-flash',
+    ownerFlag: 'true', probeAvailable: true });
+  scenario.fixture.args.persistTerminalAuthorization = async args => {
+    scenario.persistCalls.push(args);
+  };
+
+  const result = await runRoutingReview(scenario.fixture.args);
+
+  assert.equal(result.status, 'success');
+  assert.equal(scenario.hostOptions.terminalDefaultModel, terminalModel);
+  assert.equal(scenario.hostOptions.independentTerminalModel, terminalModel);
+  assert.equal(scenario.probeCalls[0]?.model, terminalModel);
+  assert.equal(scenario.persistCalls[0]?.model, terminalModel);
+  assert.deepEqual(scenario.diagnostics, []);
+});
+
 test('off-mode opt-in cannot independently authorize a terminal without a valid explicit-owner signal', async () => {
   for (const ownerFlag of [undefined, 'false', 'owner-configured']) {
     const scenario = offModeTerminalFixture({
