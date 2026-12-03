@@ -1,4 +1,5 @@
 import { mergeBatchResults } from './ocr-review-batches.mjs';
+import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 
 // Orchestrates one review per batch and publishes a single merged result.
 // invokeBatch is injected so the workflow can supply runRoutingReview.
@@ -20,6 +21,7 @@ export async function runBatchedReview({
         files: Array.isArray(batch?.files) ? batch.files : [],
         diffPresent: batch?.diffPresent === true,
       });
+      if (isRateLimitExhausted(result)) break;
     } catch {
       results.push({
         status: 'failed', coverage: 0, findings: [], message: 'BATCH_EXECUTION_FAILED',

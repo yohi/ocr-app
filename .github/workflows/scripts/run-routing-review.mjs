@@ -92,7 +92,7 @@ export async function runRoutingReview({
     let cliIdentity = null;
     let certification = null;
     let terminalDefault = null;
-    const verifyCertifiedRoute = async (checked, attemptedModel = null) => {
+    const getCertifiedRouteEvidence = checked => {
       const evidence = checked.certifiedBundle?.evidence;
       const available = new Set(evidence?.cli_available_models ?? evidence?.cliAvailableModels ?? []);
       const models = freshInputs.catalog?.models?.filter(model => available.has(model.model_id)) ?? [];
@@ -101,6 +101,10 @@ export async function runRoutingReview({
         ...(globalOptIn ? { index: evidence?.index, revokedRefs: evidence?.revokedRefs,
           inventorySha256: evidence?.inventorySha256, cliBinarySha256: evidence?.cliBinarySha256,
           readEvidence: evidence?.readEvidence } : {}) };
+      return { models, resolveEvidence };
+    };
+    const verifyCertifiedRoute = async (checked, attemptedModel = null) => {
+      const { models, resolveEvidence } = getCertifiedRouteEvidence(checked);
       const resolver = resolveModels ?? (globalOptIn ? resolvePinnedModels : resolveCertifiedModels);
       const resolved = resolver(globalOptIn ? freshInputs.catalog : { ...freshInputs.catalog, models }, route.selected_strategy, resolveEvidence);
       if (resolved.primaryModelId !== route.selected_model_id
@@ -180,6 +184,13 @@ export async function runRoutingReview({
         trustedInputs: { ...freshInputs, needsModel: true }, repoIdentity, now: now(),
         cliBinarySha256: cliIdentity.binarySha256 });
       certification = await verifyCertifiedRoute(checked);
+      if (globalOptIn) {
+        const { resolveEvidence } = getCertifiedRouteEvidence(checked);
+        if (!isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence)) {
+          terminalDefault = null;
+          try { hostOptions.onDiagnostic?.('OCR_TERMINAL_MODEL_SKIPPED reason=not_approved'); } catch {}
+        }
+      }
     } else {
       await revalidateExecutionContext({ context: sealed, expectedBinding,
         trustedInputs: { ...freshInputs, needsModel: false }, repoIdentity, now: now(), cliBinarySha256: null });
@@ -207,7 +218,7 @@ export async function runRoutingReview({
         model: route.selected_model_id,
         fallbackModels: [...route.fallback_models],
         modelCatalog: certification,
-        ...(globalOptIn ? { terminalDefaultModel: terminalDefault } : {}),
+         ...(globalOptIn && terminalDefault ? { terminalDefaultModel: terminalDefault } : {}),
         executablePath: cliIdentity.resolvedPath,
         executableIdentity: cliIdentity,
         targetRoot: env.TARGET_REPO_PATH,

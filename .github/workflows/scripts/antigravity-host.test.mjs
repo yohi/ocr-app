@@ -16,6 +16,7 @@ import {
   runThreadHost,
 } from './antigravity-host.mjs';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
+import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 
 function childFor(output, { stderr = '', stderrChunks = [], exitCode = 0, delayMs = 0 } = {}) {
   const child = new EventEmitter();
@@ -1426,6 +1427,34 @@ test('off+Decision permits a successful routed review even if its unused termina
   assert.deepEqual(attempted, ['cert-primary']);
 });
 
+test('off+Decision continues to authorized routed fallbacks when the terminal candidate is omitted', async () => {
+  const scenarios = [
+    {
+      name: 'model failure result',
+      primaryOutput: JSON.stringify({ ...validReview, status: 'failed', coverage: 0, findings: [], message: 'Primary failed.' }),
+    },
+    { name: 'ordinary output error', primaryOutput: '{invalid-json' },
+  ];
+
+  for (const scenario of scenarios) {
+    const seen = [];
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off', decisionLlmEnabled: true,
+      model: 'cert-primary', fallbackModels: ['cert-fallback-a'], modelCatalog: certifiedCatalog,
+      env: { OCR_LLM_MODEL: 'unapproved-terminal' },
+      ...attestedExecutable(), maxRetries: 0, onAttemptEvent: () => {},
+      spawn: (_command, args) => {
+        const currentModel = args[args.indexOf('--model') + 1];
+        seen.push(currentModel);
+        return childFor(currentModel === 'cert-primary' ? scenario.primaryOutput : JSON.stringify(validReview));
+      },
+    });
+
+    assert.equal(result.status, 'success', scenario.name);
+    assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a'], scenario.name);
+  }
+});
+
 test('certified Antigravity failures emit bounded stage-only diagnostics without leaking child output', async () => {
   const secret = 'ghp_sensitive-child-output-should-never-appear';
   const scenarios = [
@@ -1546,6 +1575,94 @@ test('off+Decision attempts configured default LAST after all routed models fail
   assert.match(diagnostics.filter(line => line.startsWith('AGY_ERROR_DIAGNOSTIC'))[0],
     /category=rate_limited status=RESOURCE_EXHAUSTED error_code=429/);
   assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE_SECRET|Bearer|short_error|error_id/);
+});
+
+test('runHost marks exhaustion only when all authorized candidates are rate limited', async () => {
+  const seen = [];
+  const rateLimit = 'AGY_ERROR: ' + JSON.stringify({
+    status: 'RESOURCE_EXHAUSTED', error_code: 429, code_kind: 'http',
+    retryable: true, short_error: 'Quota reached',
+  }) + '\n';
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {},
+    spawn: (_command, args) => {
+      seen.push(args[args.indexOf('--model') + 1]);
+      return childFor('', { stderr: rateLimit, exitCode: 3 });
+    },
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(isRateLimitExhausted(result), true);
+  assert.doesNotMatch(JSON.stringify(result), /rateLimitExhausted/);
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a']);
+});
+
+test('mixed-failure candidates do not mark rate limit exhaustion', async () => {
+  let spawnCount = 0;
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {},
+    spawn: () => {
+      spawnCount += 1;
+      return spawnCount === 1
+        ? childFor('', { stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n', exitCode: 3 })
+        : childFor('', { stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","short_error":"Quota reached"}\n', exitCode: 3 });
+    },
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(isRateLimitExhausted(result), false);
+  assert.equal(spawnCount, 2);
+});
+
+test('rate-limit exhaustion marker survives fail-closed audit write failures', async () => {
+  const scenarios = [
+    {
+      name: 'intermediate attempt completion',
+      shouldFail: event => event.event === 'attempt_completed' && event.attempt_index === 1,
+      expectedModels: ['cert-primary'],
+      expectedSignal: false,
+    },
+    {
+      name: 'final attempt completion',
+      shouldFail: event => event.event === 'attempt_completed' && event.attempt_index === 2,
+      expectedModels: ['cert-primary', 'cert-fallback-a'],
+      expectedSignal: true,
+    },
+    {
+      name: 'host completion',
+      shouldFail: event => event.event === 'host_completed',
+      expectedModels: ['cert-primary', 'cert-fallback-a'],
+      expectedSignal: true,
+    },
+  ];
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+
+  for (const scenario of scenarios) {
+    const seen = [];
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+      modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+      onAttemptEvent: event => {
+        if (scenario.shouldFail(event)) throw new Error('audit unavailable');
+      },
+      spawn: (_command, args) => {
+        seen.push(args[args.indexOf('--model') + 1]);
+        return childFor('', { stderr: rateLimit, exitCode: 3 });
+      },
+    });
+
+    assert.equal(result.status, 'failed', scenario.name);
+    assert.equal(result.message, 'AUDIT_INCOMPLETE', scenario.name);
+    assert.equal(isRateLimitExhausted(result), scenario.expectedSignal, scenario.name);
+    assert.deepEqual(seen, scenario.expectedModels, scenario.name);
+  }
 });
 
 test('off+Decision repeats default as final when it was first; enforce never does so', async () => {

@@ -5,6 +5,7 @@ import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
 import { formatModelAttemptDiagnostic } from './ocr-public-failure.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
+import { isRateLimitExhausted, markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 
 const SCHEMA_VERSION = '1.0';
 const REVIEW_MODE = 'review';
@@ -465,7 +466,11 @@ async function runMode({
     if (routingMode === 'shadow' || certifiedRoute) {
       emitEvent('host_completed', null, null, null, null, status);
     }
-    return certifiedRoute && auditIncomplete ? failure(mode, 'AUDIT_INCOMPLETE') : result;
+    if (certifiedRoute && auditIncomplete) {
+      const incomplete = failure(mode, 'AUDIT_INCOMPLETE');
+      return isRateLimitExhausted(result) ? markRateLimitExhausted(incomplete) : incomplete;
+    }
+    return result;
   };
   const fixedFailure = code => complete(failure(mode, code));
 
@@ -478,8 +483,9 @@ async function runMode({
     ? printTimeoutMs
     : resolvePrintTimeoutMs(env);
   const effectiveModel = model ? normalizeAntigravityModel(model) : resolveModel(env);
-  const terminalEnabled = routingMode === 'off' && decisionLlmEnabled === true;
-  const terminalModel = terminalEnabled ? resolveModel(env) : null;
+  const terminalFlowEnabled = routingMode === 'off' && decisionLlmEnabled === true;
+  const terminalCandidateEnabled = terminalFlowEnabled && typeof terminalDefaultModel === 'string';
+  const terminalModel = terminalCandidateEnabled ? resolveModel(env) : null;
   let fallbackCandidates;
   if (certifiedRoute) {
     const catalogModels = Array.isArray(modelCatalog?.models) ? modelCatalog.models : [];
@@ -508,7 +514,7 @@ async function runMode({
     // The run-scoped terminal model is the final candidate. Its eligibility is
     // checked only if reached, so an unapproved terminal model cannot prevent
     // an otherwise valid primary review from succeeding.
-    if (terminalEnabled && terminalDefaultModel !== terminalModel) {
+    if (terminalCandidateEnabled && terminalDefaultModel !== terminalModel) {
       return fixedFailure('INVALID_FALLBACK_MODELS');
     }
   } else {
@@ -518,7 +524,7 @@ async function runMode({
   const standardModels = [effectiveModel, ...fallbackCandidates]
     .filter((candidate, index, candidates) => candidate && candidates.indexOf(candidate) === index);
   // Re-try default as the final candidate even when it was initially selected.
-  const models = terminalEnabled ? [...standardModels, terminalModel] : standardModels;
+  const models = terminalCandidateEnabled ? [...standardModels, terminalModel] : standardModels;
   const progressSink = certifiedRoute ? undefined : onProgress;
   const emitSafeFailureDiagnostic = (childResult, validatedResult, attemptIndex) => {
     if (!certifiedRoute) return;
@@ -563,10 +569,19 @@ async function runMode({
   };
 
   const attempts = Math.max(1, maxRetries + 1);
+  let allCandidatesRateLimited = true;
   for (let modelIndex = 0; modelIndex < models.length; modelIndex++) {
     const currentModel = models[modelIndex];
+    let candidateRateLimited = false;
+    const candidateFailure = message => {
+      const result = failure(mode, message);
+      return mode === REVIEW_MODE && modelIndex === models.length - 1
+        && allCandidatesRateLimited && candidateRateLimited
+        ? markRateLimitExhausted(result)
+        : result;
+    };
     // Model approval is required before, not after, the last-resort attempt.
-    if (certifiedRoute && terminalEnabled && modelIndex === models.length - 1) {
+    if (certifiedRoute && terminalCandidateEnabled && modelIndex === models.length - 1) {
       const entry = modelCatalog?.models?.find(item => item?.model_id === currentModel);
       if (entry?.certification_status !== 'certified' || !['fast', 'deep'].includes(entry.capability_tier)) {
         return fixedFailure('INVALID_FALLBACK_MODELS');
@@ -639,15 +654,20 @@ async function runMode({
           validationMessage = error.message;
         }
       }
+      const agyError = childResult.agyError;
+      const rateLimited = !validatedResult && (agyError?.category === 'rate_limited'
+        || agyError?.status === 'RESOURCE_EXHAUSTED'
+        || (agyError?.codeKind === 'http' && agyError?.errorCode === '429'));
+      candidateRateLimited = rateLimited;
       if (routingMode === 'shadow' || certifiedRoute) {
         emitEvent('attempt_completed', currentIndex, normalizeAntigravityModel(currentModel), attemptResult, Date.now() - startedAt, null);
-        if (certifiedRoute && auditIncomplete) return fixedFailure('AUDIT_INCOMPLETE');
+        if (certifiedRoute && auditIncomplete) return complete(candidateFailure('AUDIT_INCOMPLETE'));
       }
       if (!validatedResult || validatedResult.status === 'failed') {
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }
       if (validatedResult) {
-        if (terminalEnabled && validatedResult.status === 'failed' && modelIndex < models.length - 1) {
+        if (terminalFlowEnabled && validatedResult.status === 'failed' && modelIndex < models.length - 1) {
           shouldFallback = true;
           break;
         }
@@ -661,27 +681,30 @@ async function runMode({
           shouldFallback = true;
           break;
         }
-        return complete(failure(mode, certifiedRoute ? 'MODEL_REPORTED_FAILURE' : errorMessage));
+        return complete(candidateFailure(certifiedRoute ? 'MODEL_REPORTED_FAILURE' : errorMessage));
       }
       // All authorized candidates are attempted in advisory mode, with the
       // configured default last; authorization failures above still stop.
-      if (terminalEnabled && modelIndex < models.length - 1) {
+      if (terminalFlowEnabled && modelIndex < models.length - 1) {
         shouldFallback = true;
         break;
       }
-      const agyError = childResult.agyError;
-      const rateLimited = agyError?.category === 'rate_limited'
-        || agyError?.status === 'RESOURCE_EXHAUSTED'
-        || (agyError?.codeKind === 'http' && agyError?.errorCode === '429');
       if (attempt < attempts && (rateLimited || isTransientError(errorMessage))) {
         await new Promise(r => setTimeout(r, resolveRetryDelay({
           category: rateLimited ? 'rate_limited' : agyError?.category, retryDelayMs, attempt,
         })));
         continue;
       }
-      return complete(failure(mode, certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));
+      if (rateLimited && modelIndex < models.length - 1) {
+        shouldFallback = true;
+        break;
+      }
+      return complete(candidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));
     }
-    if (shouldFallback) continue;
+    if (shouldFallback) {
+      allCandidatesRateLimited = allCandidatesRateLimited && candidateRateLimited;
+      continue;
+    }
   }
   return complete(failure(mode, certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : 'Antigravity host failed without a response'));
 }
