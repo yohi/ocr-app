@@ -918,3 +918,42 @@ test('attempt events carry batch index and rate limits get backoff', () => {
   assert.equal(resolveRetryDelay({ category: 'rate_limited', retryDelayMs: 3000, attempt: 2 }), 6000);
   assert.equal(resolveRetryDelay({ category: 'provider_error', retryDelayMs: 3000, attempt: 2 }), 6000);
 });
+
+test('independent terminal requires the run-bound proof and cannot qualify as certified review', () => {
+  const terminal = 'gemini-4-neon-high';
+  const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
+  const selected = { ...deepPublishRoute, effective_mode: 'off', decision_llm_enabled: true,
+    workflow_run_id: run.workflowRunId, run_attempt: run.runAttempt, head_sha: run.headSha,
+    terminal_model_id: terminal };
+  const planned = [selected.selected_model_id, ...selected.fallback_models, terminal];
+  const chain = planned.flatMap((model, i) => [
+    event({ event: 'attempt_started', attempt_index: i + 1, model }),
+    event({ event: 'attempt_completed', attempt_index: i + 1, model, duration_ms: 10,
+      result: model === terminal ? 'host_validated_success' : 'model_reported_failure' }),
+  ]);
+  chain.push(event({ event: 'host_completed', attempt_index: null, model: null, result: null,
+    duration_ms: null, host_status: 'success' }));
+  const bundle = { catalog: realCatalog, evidence: pinnedEvidence(),
+    terminalAuthorization: { schema_version: '1', source: 'owner_configured_live_cli', model_id: terminal,
+      workflow_run_id: run.workflowRunId, run_attempt: run.runAttempt, head_sha: run.headSha,
+      effective_mode: 'off', decision_llm_enabled: true, cli_binary_sha256: pinnedInventory.cli_binary_sha256,
+      repo_id: 42, repo: 'owner/repo' } };
+  assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: selected,
+    certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence() } }), /AUDIT_EVENT_INVALID/);
+  const dir = mkdtempSync(join(tmpdir(), 'ocr-independent-terminal-'));
+  try {
+    mkdirSync(join(dir, 'ocr-routing'));
+    writeFileSync(join(dir, 'ocr-routing', 'attempts.ndjson'), chain.map(JSON.stringify).join('\n') + '\n');
+    const record = createRoutingDecisionRecord({ runBinding: run, features,
+      decision: { latencyMs: null, cost: null }, egressStatus: 'denied', route, policyVersions: versions });
+    const audited = finalizeRoutingAudit({ decision: record, attempts: chain,
+      reviewResult: { status: 'success' }, validation: { status: 'passed' }, headCheck: { status: 'passed' },
+      runBinding: run, policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
+        review_scope_gap: false, features_incomplete: false }, catalog: realCatalog,
+      selectedRoute: selected, certifiedBundle: bundle, runTemp: dir });
+    assert.equal(audited.host_success_model, terminal);
+    assert.equal(audited.executed_review_model, null);
+    assert.equal(audited.review_quality_measured, false);
+    assert.deepEqual(audited.attempted_review_models, planned);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

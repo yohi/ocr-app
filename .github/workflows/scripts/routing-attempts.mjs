@@ -1,4 +1,5 @@
 import { validatePinnedModelCertification } from './pinned-model-certification.mjs';
+import { independentTerminalForRoute, isSafeTerminalModelId, terminalModelDenialReason } from './terminal-model-authorization.mjs';
 
 const KEYS = ['schema_version', 'run_attempt_id', 'attempt_index', 'event', 'model', 'result', 'timestamp', 'duration_ms', 'host_status'];
 const OPTIONAL_KEYS = ['batch_index'];
@@ -6,7 +7,7 @@ const RESULTS = ['spawn_failed', 'timeout', 'transport_error', 'invalid_output',
 const RANK = { fast: 0, deep: 1 };
 const invalid = () => { throw new Error('AUDIT_EVENT_INVALID'); };
 
-export function validateAttemptEvent(event, runAttemptId, catalog, requireCertified = false) {
+export function validateAttemptEvent(event, runAttemptId, catalog, requireCertified = false, independentTerminal = null) {
   const optional = OPTIONAL_KEYS.filter(key => Object.hasOwn(event ?? {}, key));
   if (!event || Object.getPrototypeOf(event) !== Object.prototype || Reflect.ownKeys(event).length !== KEYS.length + optional.length
     || KEYS.some(key => !Object.hasOwn(event, key) || event[key] === undefined)
@@ -25,7 +26,8 @@ export function validateAttemptEvent(event, runAttemptId, catalog, requireCertif
     if (!Number.isSafeInteger(event.attempt_index) || event.attempt_index < 1 || event.host_status !== null) invalid();
     if (typeof event.model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(event.model)
       || (catalog && !catalog.models?.some(model => model.model_id === event.model
-        && (!requireCertified || model.certification_status === 'certified')))) throw new Error('AUDIT_MODEL_NOT_CERTIFIED');
+        && (!requireCertified || model.certification_status === 'certified'))
+        && !(event.model === independentTerminal && isSafeTerminalModelId(independentTerminal)))) throw new Error('AUDIT_MODEL_NOT_CERTIFIED');
     if (event.event === 'attempt_started' ? event.result !== null || event.duration_ms !== null : !RESULTS.includes(event.result)) invalid();
   }
   return event;
@@ -115,6 +117,9 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
     cliBinarySha256: evidence?.cliBinarySha256,
     readEvidence: evidence?.readEvidence,
   };
+  const independent = independentTerminalForRoute(certifiedBundle?.terminalAuthorization, selectedRoute, evidence);
+  if (independent && (allowed.includes(independent) || terminalModelDenialReason({ model: independent,
+    catalog: certifiedBundle.catalog, evidence: pinnedEvidence }))) invalid();
   const required = selectedRoute.selected_strategy ?? selectedRoute.proposed_strategy;
   const validateSequence = models => {
     let prior = 0;
@@ -130,6 +135,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
           prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
       if (inTerminal ? model !== terminal : index < prior) invalid();
       if (!inTerminal) { prior = index; seenStandard.add(index); }
+      if (inTerminal && independent === model) continue;
       if (certifiedBundle && (!Array.isArray(available) || !available.includes(model))) invalid();
       const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
       if ((!entry && certifiedBundle) ||
@@ -144,6 +150,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   const attemptedModels = batchOrders.flatMap(order => order.completed.map(event => event.model));
   if (advisory) {
     for (const modelId of new Set(attemptedModels)) {
+      if (modelId === independent) continue;
       const matches = certifiedBundle?.catalog?.models?.filter(item => item.model_id === modelId) ?? [];
       if (matches.length !== 1 || !validatePinnedModelCertification({ model: matches[0], evidence: pinnedEvidence })) invalid();
     }
@@ -155,5 +162,6 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   };
   // Additive, non-enumerable: legacy deep-equality contracts keep their shape.
   Object.defineProperty(result, 'successModels', { value: successModels, enumerable: false });
+  Object.defineProperty(result, 'independentTerminal', { value: independent, enumerable: false });
   return result;
 }

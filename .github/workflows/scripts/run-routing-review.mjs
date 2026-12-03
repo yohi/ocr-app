@@ -4,6 +4,7 @@ import { readInstalledCliIdentity as defaultReadInstalledCliIdentity } from './l
 import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from './routing-execution-context.mjs';
 import { assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
 import { validateRoutingDecisionRecord } from './ocr-routing-audit.mjs';
+import { terminalModelDenialReason, probeTerminalModelAvailability, writeTerminalAuthorization } from './terminal-model-authorization.mjs';
 
 function denied(code) {
   const error = Object.assign(new Error(code), { code });
@@ -40,6 +41,8 @@ export async function runRoutingReview({
   fetchCurrentAuthorization = fetchCurrentRoutingAuthorization,
   evaluateStartup = evaluateRoutingStartup,
   resolveModels,
+  probeTerminalAvailability = probeTerminalModelAvailability,
+  persistTerminalAuthorization = writeTerminalAuthorization,
   authorityParams,
   trustedInputs,
   repoIdentity,
@@ -92,6 +95,7 @@ export async function runRoutingReview({
     let cliIdentity = null;
     let certification = null;
     let terminalDefault = null;
+    let independentTerminal = null;
     const getCertifiedRouteEvidence = checked => {
       const evidence = checked.certifiedBundle?.evidence;
       const available = new Set(evidence?.cli_available_models ?? evidence?.cliAvailableModels ?? []);
@@ -110,9 +114,10 @@ export async function runRoutingReview({
       if (resolved.primaryModelId !== route.selected_model_id
         || resolved.allowedFallbackModels.join('\0') !== route.fallback_models.join('\0')) denied('ROUTING_ACTIVATION_DENIED');
       if (globalOptIn && attemptedModel === terminalDefault) {
-        // The configured last-resort model need not be the fast preferred model,
-        // but must be present in this CLI inventory and the non-revoked pinned index.
-        if (!isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence)) {
+        if (terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence }) ||
+            (independentTerminal === terminalDefault
+              ? env.OCR_LLM_MODEL !== terminalDefault
+              : !isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence))) {
           denied('ROUTING_ACTIVATION_DENIED');
         }
       }
@@ -186,9 +191,21 @@ export async function runRoutingReview({
       certification = await verifyCertifiedRoute(checked);
       if (globalOptIn) {
         const { resolveEvidence } = getCertifiedRouteEvidence(checked);
-        if (!isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence)) {
+        let reason = terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence });
+        if (!reason && !isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence)) {
+          if (env.OCR_LLM_MODEL !== terminalDefault) reason = 'configuration_mismatch';
+          else if (!await probeTerminalAvailability({ model: terminalDefault, cliIdentity, env })) reason = 'unavailable';
+          else {
+            try {
+              await persistTerminalAuthorization({ runTemp: env.RUNNER_TEMP, binding: expectedBinding,
+                route, model: terminalDefault, cliIdentity, repoIdentity });
+              independentTerminal = terminalDefault;
+            } catch { reason = 'authorization_evidence_unavailable'; }
+          }
+        }
+        if (reason) {
           terminalDefault = null;
-          try { hostOptions.onDiagnostic?.('OCR_TERMINAL_MODEL_SKIPPED reason=not_approved'); } catch {}
+          try { hostOptions.onDiagnostic?.('OCR_TERMINAL_MODEL_SKIPPED reason=' + reason); } catch {}
         }
       }
     } else {
@@ -199,7 +216,7 @@ export async function runRoutingReview({
     if (createRecorder) {
       try {
         recorder = await createRecorder({ context: sealed, writeResult, writeOutput,
-          catalog: certification ?? trustedInputs?.catalog, mode, decisionLlmEnabled });
+          catalog: certification ?? trustedInputs?.catalog, mode, decisionLlmEnabled, independentTerminal });
       } catch (error) {
         if (appliedRoute) throw error;
       }
@@ -218,7 +235,8 @@ export async function runRoutingReview({
         model: route.selected_model_id,
         fallbackModels: [...route.fallback_models],
         modelCatalog: certification,
-         ...(globalOptIn && terminalDefault ? { terminalDefaultModel: terminalDefault } : {}),
+        ...(globalOptIn && terminalDefault ? { terminalDefaultModel: terminalDefault } : {}),
+        ...(globalOptIn && independentTerminal ? { independentTerminalModel: independentTerminal } : {}),
         executablePath: cliIdentity.resolvedPath,
         executableIdentity: cliIdentity,
         targetRoot: env.TARGET_REPO_PATH,

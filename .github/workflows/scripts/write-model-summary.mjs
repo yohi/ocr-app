@@ -72,8 +72,17 @@ export function formatModelSummary({
     decisionSetting = '無効';
   }
   const chosen = model(selectedRoute?.selected_model_id ?? audit?.selected_review_model ?? null, trustedReviewModelIds);
+  const terminal = selectedRoute?.terminal_model_id;
+  const auditedTerminal = mode === 'off' && decisionEnabled && audit?.effective_mode === 'off' &&
+    audit.decision_llm_enabled === true && terminal === configuredReviewModel &&
+    typeof terminal === 'string' && MODEL_ID.test(terminal) && !isCredentialShapedModelId(terminal) &&
+    audit.attempted_review_models?.includes(terminal);
+  if (auditedTerminal) trustedReviewModelIds.add(terminal);
   const actualModelId = audit?.executed_review_model ?? null;
-  const actual = actualModelId === null ? '未確定（有効な監査記録なし）'
+  const actual = actualModelId === null
+    ? (auditedTerminal && audit.host_success_model === terminal
+      ? model(terminal, trustedReviewModelIds) + '（Terminal・品質保証対象外）'
+      : '未確定（有効な監査記録なし）')
     : model(actualModelId, trustedReviewModelIds);
   let attempts = UNKNOWN;
   if (audit !== null) {

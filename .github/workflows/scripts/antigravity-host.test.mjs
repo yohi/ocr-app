@@ -1747,3 +1747,21 @@ test('model-attempt diagnostic never echoes a hostile model id', async () => {
   assert.equal(diagnostics[0], 'OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start');
   assert.doesNotMatch(JSON.stringify(diagnostics), /ghp_SECRET|Bearer/);
 });
+
+test('off+Decision invokes an independently authorized terminal only after the routed chain fails', async () => {
+  const model = 'gemini-4-neon-high';
+  const seen = [];
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off', decisionLlmEnabled: true,
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'], modelCatalog: certifiedCatalog,
+    terminalDefaultModel: model, independentTerminalModel: model, env: { OCR_LLM_MODEL: model },
+    ...attestedExecutable(), maxRetries: 0, onAttemptEvent: () => {},
+    authorizeBeforeSpawn: async candidate => ['cert-primary', 'cert-fallback-a', model].includes(candidate),
+    spawn: (_command, args) => {
+      seen.push(args[args.indexOf('--model') + 1]);
+      return childFor(seen.length < 3 ? JSON.stringify({ error: 'No capacity available' }) : JSON.stringify(validReview));
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a', model]);
+});
