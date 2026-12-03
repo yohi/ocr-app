@@ -357,7 +357,6 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { loadReviewModelCatalogFromEnv } = await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs');
             const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const context = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             let groupFilesIntoBatches = null;
@@ -408,6 +407,10 @@ jobs:
             const decisionLlmEnabled = process.env.DECISION_LLM_ENABLED === 'true';
             const globalOptIn = mode === 'off' && decisionLlmEnabled;
             const routingEnabled = mode !== 'off' || globalOptIn;
+            const { loadReviewModelCatalogForDiagnosticsFromEnv } = await import('./self-repo/.github/workflows/scripts/review-model-catalog-metadata.mjs');
+            const loadReviewModelCatalogFromEnv = routingEnabled
+              ? (await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs')).loadReviewModelCatalogFromEnv
+              : null;
             const commandOptions = { encoding: 'utf8', ...(mode === 'enforce' ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}) };
             const runBinding = routingEnabled ? createRunBindingFromEnv(process.env) : null;
             const routePath = `${process.env.RUNNER_TEMP}/ocr-selected-route.json`;
@@ -416,7 +419,9 @@ jobs:
             let catalog = null;
             let catalogSha256 = null;
             try {
-              const loadedCatalog = loadReviewModelCatalogFromEnv(process.env);
+              const loadedCatalog = routingEnabled
+                ? loadReviewModelCatalogFromEnv(process.env)
+                : loadReviewModelCatalogForDiagnosticsFromEnv(process.env);
               catalog = loadedCatalog.catalog;
               catalogSha256 = loadedCatalog.catalogSha256;
             } catch (error) {

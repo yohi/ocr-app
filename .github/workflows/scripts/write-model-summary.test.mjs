@@ -3,6 +3,7 @@ import test from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { formatModelSummary, renderModelSummary } from './write-model-summary.mjs';
 import { reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
@@ -129,7 +130,10 @@ test('summary never publishes unlisted or credential-shaped configured or audite
 test('summary redacts credential-shaped IDs even when catalog-listed', () => {
   for (const credentialId of [
     'AKIA1234567890123456',
+    'AKIA1234567890123456.',
     'ASIA1234567890123456',
+    'ASIA1234567890123456_suffix',
+    'prefix_AKIA1234567890123456',
     'AIza0123456789abcdefghijklmnopqrstuvwxyzABC',
     'xoxb-1234567890-1234567890',
     'ghp_dummy_secret_token_1234567890',
@@ -146,10 +150,27 @@ test('summary redacts credential-shaped IDs even when catalog-listed', () => {
       selectedRoute: { selected_model_id: credentialId, route_source: 'model_decision' },
       audit: { executed_review_model: credentialId, attempted_review_models: [credentialId] },
     });
-    assert.doesNotMatch(summary, new RegExp(credentialId));
+    assert.ok(!summary.includes(credentialId), credentialId);
     assert.match(summary, /レビュー既定モデル（設定） \| 未確認/);
     assert.match(summary, /レビュー実行モデル（監査記録） \| 未確認/);
     assert.match(summary, /レビュー試行モデル（監査記録） \| 未確認/);
+  }
+});
+
+test('summary preserves catalog-listed model IDs with ordinary sk-hyphen substrings', () => {
+  for (const modelId of [
+    'task-processor-execution-model',
+    'disk-cache-execution-model',
+  ]) {
+    const summary = formatModelSummary({
+      reviewModelCatalog: catalogWithModel(modelId),
+      mode: 'off',
+      enabled: 'false',
+      configuredReviewModel: modelId,
+      selectedRoute: { selected_model_id: modelId, route_source: 'model_decision' },
+      audit: { executed_review_model: modelId, attempted_review_models: [modelId] },
+    });
+    assert.ok(summary.includes(`\`${modelId}\``), modelId);
   }
 });
 
@@ -184,6 +205,46 @@ test('summary uses safe active model IDs from the hash-verified runtime catalog'
   } });
   assert.doesNotMatch(credentialSummary, /ghp_dummy_secret_token/);
   assert.match(credentialSummary, /レビュー既定モデル（設定） \| 未確認/);
+});
+
+test('plain-off summary reads catalog metadata without importing Ajv', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'ocr-model-summary-no-ajv-'));
+  try {
+    const preload = join(directory, 'deny-ajv.cjs');
+    writeFileSync(preload, [
+      "const Module = require('node:module');",
+      'const originalLoad = Module._load;',
+      "Module._load = function(request, ...args) {",
+      "  if (request.includes('ajv/dist/2020.js')) throw new Error('AJV_IMPORTED_BY_OFF_SUMMARY');",
+      '  return originalLoad.call(this, request, ...args);',
+      '};',
+    ].join('\n'));
+    const runtimeModel = 'external-provider/reviewer-v2';
+    const moduleUrl = new URL('./write-model-summary.mjs', import.meta.url).href;
+    const script = `
+      const { renderModelSummary } = await import(${JSON.stringify(moduleUrl)});
+      const summary = await renderModelSummary({ env: JSON.parse(process.env.TEST_SUMMARY_ENV) });
+      if (!summary.includes('external-provider/reviewer-v2')) throw new Error('OFF_SUMMARY_CATALOG_MISSING');
+    `;
+    const env = {
+      ...catalogVariables(catalogWithModel(runtimeModel)),
+      DECISION_ROUTING_MODE: 'off',
+      DECISION_LLM_ENABLED: 'false',
+      OCR_LLM_MODEL: runtimeModel,
+    };
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        NODE_OPTIONS: `--require=${preload}`,
+        TEST_SUMMARY_ENV: JSON.stringify(env),
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('summary never falls back to the checked-in catalog when Variables are missing or mismatched', async () => {

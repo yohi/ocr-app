@@ -191,7 +191,10 @@ test('model attempt diagnostic only publishes IDs from a trusted inventory', () 
 test('model attempt diagnostic redacts credential-shaped IDs even when they are catalog-listed', () => {
   for (const model of [
     'AKIA1234567890123456',
+    'AKIA1234567890123456.',
     'ASIA1234567890123456',
+    'ASIA1234567890123456_suffix',
+    'prefix_AKIA1234567890123456',
     'AIza0123456789abcdefghijklmnopqrstuvwxyzABC',
     'xoxb-1234567890-1234567890',
     'ghp_dummy_secret_token_1234567890',
@@ -204,5 +207,16 @@ test('model attempt diagnostic redacts credential-shaped IDs even when they are 
     assert.equal(formatModelAttemptDiagnostic({
       model, attempt: 2, trustedModelIds: [model],
     }), 'OCR_MODEL_ATTEMPT model=unavailable attempt=2 phase=start', model);
+  }
+});
+
+test('model attempt diagnostics preserve model IDs with ordinary sk-hyphen substrings', () => {
+  for (const model of [
+    'task-processor-execution-model',
+    'disk-cache-execution-model',
+  ]) {
+    assert.equal(formatModelAttemptDiagnostic({
+      model, attempt: 2, trustedModelIds: [model],
+    }), `OCR_MODEL_ATTEMPT model=${model} attempt=2 phase=start`);
   }
 });

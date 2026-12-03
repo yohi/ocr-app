@@ -52,6 +52,28 @@ test('loader accepts matching Variables and returns the validated catalog snapsh
   assert.equal(loaded.catalogSha256, digest(canonicalCatalog));
 });
 
+test('off-mode catalog metadata loading does not import Ajv', () => {
+  const moduleUrl = new URL('./review-model-catalog-metadata.mjs', import.meta.url).href;
+  const script = `
+    import Module from 'node:module';
+    const originalLoad = Module._load;
+    Module._load = function(request, ...args) {
+      if (request.includes('ajv/dist/2020.js')) throw new Error('AJV_LOADED_IN_LEGACY_MODE');
+      return originalLoad.call(this, request, ...args);
+    };
+    const source = await import(${JSON.stringify(moduleUrl)});
+    const loaded = source.loadReviewModelCatalogForDiagnosticsFromEnv(process.env);
+    if (loaded.catalog.models[0].model_id !== 'sample-model') throw new Error('DIAGNOSTIC_CATALOG_MISSING');
+    if ('allowed_fallbacks' in loaded.catalog.models[0]) throw new Error('DIAGNOSTIC_CATALOG_NOT_MINIMAL');
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    env: { ...process.env, ...validEnv() },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+});
+
 test('loader rejects absent or partial catalog Variables with a fixed error', () => {
   for (const env of [{}, { OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalog) },
     { OCR_REVIEW_MODEL_CATALOG_SHA256: digest(canonicalCatalog) }]) {
@@ -115,15 +137,27 @@ test('loader rejects JSON that does not match the catalog schema', () => {
   }), { code: 'REVIEW_MODEL_CATALOG_SCHEMA_INVALID' });
 });
 
-test('hash CLI prints only the canonical digest', () => {
+test('hash CLI prints only the canonical digest without importing Ajv', () => {
   const directory = mkdtempSync(join(tmpdir(), 'review-model-catalog-hash-'));
   try {
     const file = join(directory, 'catalog.json');
+    const preload = join(directory, 'deny-ajv.cjs');
     writeFileSync(file, JSON.stringify(catalog));
+    writeFileSync(preload, [
+      "const Module = require('node:module');",
+      'const originalLoad = Module._load;',
+      "Module._load = function(request, ...args) {",
+      "  if (request.includes('ajv/dist/2020.js')) throw new Error('AJV_IMPORTED_BY_HASH_CLI');",
+      '  return originalLoad.call(this, request, ...args);',
+      '};',
+    ].join('\n'));
     const result = spawnSync(process.execPath, [
       new URL('./hash-review-model-catalog.mjs', import.meta.url).pathname,
       file,
-    ], { encoding: 'utf8' });
+    ], {
+      encoding: 'utf8',
+      env: { ...process.env, NODE_OPTIONS: `--require=${preload}` },
+    });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, digest(canonicalCatalog) + '\n');
     assert.equal(result.stderr, '');

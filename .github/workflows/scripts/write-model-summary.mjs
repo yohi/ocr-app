@@ -124,9 +124,16 @@ export function formatModelSummary({
 
 export async function renderModelSummary({ env = process.env } = {}) {
   let reviewModelCatalog = null;
+  const routingEnabled = (env.DECISION_ROUTING_MODE || 'off') !== 'off'
+    || env.DECISION_LLM_ENABLED === 'true';
   try {
-    const { loadReviewModelCatalogFromEnv } = await import('./review-model-catalog-source.mjs');
-    reviewModelCatalog = loadReviewModelCatalogFromEnv(env).catalog;
+    if (routingEnabled) {
+      const { loadReviewModelCatalogFromEnv } = await import('./review-model-catalog-source.mjs');
+      reviewModelCatalog = loadReviewModelCatalogFromEnv(env).catalog;
+    } else {
+      const { loadReviewModelCatalogForDiagnosticsFromEnv } = await import('./review-model-catalog-metadata.mjs');
+      reviewModelCatalog = loadReviewModelCatalogForDiagnosticsFromEnv(env).catalog;
+    }
   } catch { /* Invalid or absent Variables must not fall back to checked-in configuration. */ }
   let binding = null;
   try { binding = createRunBindingFromEnv(env); } catch { /* No trusted run binding: show configuration only. */ }

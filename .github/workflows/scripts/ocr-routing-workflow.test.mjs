@@ -77,7 +77,10 @@ test('off mode retains legacy Host and skips routing steps', () => {
   assert.match(step('Prepare dynamic routing'), /env\.DECISION_ROUTING_MODE == 'shadow'.*env\.DECISION_ROUTING_MODE == 'enforce'/);
   const host = step('Run Antigravity review host');
   assert.match(host, /routingEnabled \? createRunBindingFromEnv/);
-  assert.match(host, /loadReviewModelCatalogFromEnv\(process\.env\)/);
+  assert.match(host, /loadReviewModelCatalogForDiagnosticsFromEnv/);
+  assert.match(host, /const loadedCatalog = routingEnabled\s*\?\s*loadReviewModelCatalogFromEnv\(process\.env\)\s*:\s*loadReviewModelCatalogForDiagnosticsFromEnv\(process\.env\)/);
+  assert.ok(host.indexOf("await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs')")
+    > host.indexOf('const routingEnabled = mode !=='));
   assert.match(host, /if \(routingEnabled\) throw error/);
   assert.match(host, /trustedInputs = !routingEnabled \? \{\} : \{/);
   assert.match(host, /repoIdentity = !routingEnabled \? null/);
@@ -98,7 +101,8 @@ test('Host step logs the model used by every attempt', () => {
 test('off-mode attempt logging gets trusted IDs from the optional model catalog', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /let catalog = null;/);
-  assert.match(host, /loadReviewModelCatalogFromEnv\(process\.env\)/);
+  assert.match(host, /loadReviewModelCatalogForDiagnosticsFromEnv/);
+  assert.match(host, /const loadedCatalog = routingEnabled\s*\?\s*loadReviewModelCatalogFromEnv\(process\.env\)\s*:\s*loadReviewModelCatalogForDiagnosticsFromEnv\(process\.env\)/);
   assert.match(host, /if \(routingEnabled\) throw error/);
   assert.match(host, /modelCatalog: options\.modelCatalog \?\? catalog/);
 });

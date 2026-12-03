@@ -131,6 +131,12 @@ function fixture(count = 1) {
       canonicalizeReviewModelCatalog,
       reviewModelCatalogSha256,
     },
+    'review-model-catalog-metadata.mjs': {
+      loadReviewModelCatalogForDiagnosticsFromEnv: input => ({
+        catalog: { models: JSON.parse(input.OCR_REVIEW_MODEL_CATALOG_JSON).models.map(({ model_id }) => ({ model_id })) },
+        catalogSha256: input.OCR_REVIEW_MODEL_CATALOG_SHA256,
+      }),
+    },
     'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode },
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
@@ -268,6 +274,70 @@ test('production finalizer supplies the certified route and run path for a nonem
   const finalAudit = JSON.parse(value.files.get('/run/ocr-routing/final.json'));
   assert.equal(finalAudit.executed_review_model, 'primary');
   assert.equal(finalAudit.result_sha256, value.env.VALIDATED_RESULT_SHA256);
+});
+
+test('OCR_ROUTING_SUMMARY redacts credential-shaped selected, executed, and attempted model IDs', async () => {
+  const value = fixture();
+  const credentials = [
+    'AKIA1234567890ABCDEF.',
+    'ASIA1234567890ABCDEF_suffix',
+    'AIza0123456789abcdefghijklmn',
+    'xoxb-123456789012-123456789012-123456789012',
+    'ghp_dummy_secret_token_1234567890',
+  ];
+  const createSafeSummary = value.modules['ocr-routing-audit.mjs'].createRoutingLogSummary;
+  value.modules['ocr-routing-audit.mjs'].createRoutingLogSummary = record => createSafeSummary({
+    ...record,
+    selected_review_model: credentials[0],
+    host_success_model: credentials[1],
+    executed_review_model: credentials[1],
+    attempted_review_models: credentials,
+  });
+
+  const result = await execute('Finalize routing audit', value.imports, {
+    ...value.env,
+    OPENCODEREVIEW_VERSION_EXPECTED: '1.14.4',
+    OPENCODEREVIEW_VERSION_ACTUAL: '1.14.4',
+    OPENCODEREVIEW_VERSION_MATCH: 'true',
+  });
+  assert.equal(result.exitCode, 0);
+  const summaryLine = result.logs.find(line => line.startsWith('OCR_ROUTING_SUMMARY '));
+  assert.ok(summaryLine);
+  for (const credential of credentials) assert.ok(!summaryLine.includes(credential), credential);
+  const summary = JSON.parse(summaryLine.slice('OCR_ROUTING_SUMMARY '.length));
+  assert.equal(summary.selected_review_model, 'unavailable');
+  assert.equal(summary.executed_review_model, 'unavailable');
+  assert.deepEqual(summary.attempted_review_models, credentials.map(() => 'unavailable'));
+});
+
+test('OCR_ROUTING_SUMMARY preserves ordinary model IDs containing sk-hyphen sequences', async () => {
+  const value = fixture();
+  const modelIds = [
+    'task-processor-execution-model',
+    'disk-cache-execution-model',
+  ];
+  const createSafeSummary = value.modules['ocr-routing-audit.mjs'].createRoutingLogSummary;
+  value.modules['ocr-routing-audit.mjs'].createRoutingLogSummary = record => createSafeSummary({
+    ...record,
+    selected_review_model: modelIds[0],
+    host_success_model: modelIds[1],
+    executed_review_model: modelIds[1],
+    attempted_review_models: modelIds,
+  });
+
+  const result = await execute('Finalize routing audit', value.imports, {
+    ...value.env,
+    OPENCODEREVIEW_VERSION_EXPECTED: '1.14.4',
+    OPENCODEREVIEW_VERSION_ACTUAL: '1.14.4',
+    OPENCODEREVIEW_VERSION_MATCH: 'true',
+  });
+  assert.equal(result.exitCode, 0);
+  const summaryLine = result.logs.find(line => line.startsWith('OCR_ROUTING_SUMMARY '));
+  assert.ok(summaryLine);
+  const summary = JSON.parse(summaryLine.slice('OCR_ROUTING_SUMMARY '.length));
+  assert.equal(summary.selected_review_model, modelIds[0]);
+  assert.equal(summary.executed_review_model, modelIds[1]);
+  assert.deepEqual(summary.attempted_review_models, modelIds);
 });
 
 test('production upload reauthorization accepts a normal zero-byte skip stream', async () => {

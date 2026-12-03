@@ -203,6 +203,113 @@ test('runHost redacts OAuth token values from live stderr progress', async () =>
   assert.ok(!output.includes(refreshToken));
 });
 
+test('runHost redacts AWS, Google, and Slack credentials from live stderr progress', async () => {
+  const progress = [];
+  const credentials = [
+    'AKIA1234567890ABCDEF',
+    'ASIA1234567890ABCDEF',
+    'AIza0123456789abcdefghijklmn',
+    'xoxb-123456789012-123456789012-123456789012',
+  ];
+  const unsafeProgress = credentials.map(value => `provider response: ${value}`).join('\n') + '\n';
+  const result = await runHost({
+    prompt: 'Review the trusted diff.',
+    cwd: '/tmp/trusted',
+    spawn: spawnWith(JSON.stringify(validReview), { stderrChunks: [unsafeProgress] }),
+    onProgress: chunk => progress.push(chunk),
+  });
+
+  const output = progress.join('');
+  assert.deepEqual(result, validReview);
+  for (const credential of credentials) assert.ok(!output.includes(credential), credential);
+  assert.equal((output.match(/\[REDACTED\]/g) ?? []).length, credentials.length);
+});
+
+test('runHost redacts AWS and Google credentials before trailing stderr punctuation', async () => {
+  const progress = [];
+  const cases = [
+    { credential: 'AKIA1234567890ABCDEF', punctuation: '..' },
+    { credential: 'ASIA1234567890ABCDEF', punctuation: '+..' },
+    { credential: 'AIza0123456789abcdefghijklmn', punctuation: ':' },
+  ];
+  const unsafeProgress = cases
+    .map(({ credential, punctuation }) => `provider response: ${credential}${punctuation}`)
+    .join('\n') + '\n';
+  const result = await runHost({
+    prompt: 'Review the trusted diff.',
+    cwd: '/tmp/trusted',
+    spawn: spawnWith(JSON.stringify(validReview), { stderrChunks: [unsafeProgress] }),
+    onProgress: chunk => progress.push(chunk),
+  });
+
+  const output = progress.join('');
+  assert.deepEqual(result, validReview);
+  for (const { credential } of cases) assert.ok(!output.includes(credential), credential);
+  assert.ok(output.includes('[REDACTED]..'));
+  assert.ok(output.includes('[REDACTED]+..'));
+  assert.ok(output.includes('[REDACTED]:'));
+});
+
+test('runHost redacts credential cores joined to adjacent stderr text', async () => {
+  const progress = [];
+  const cases = [
+    {
+      credential: 'AKIA1234567890ABCDEF',
+      input: 'prefix_AKIA1234567890ABCDEF_suffix',
+      output: 'prefix_[REDACTED]_suffix',
+    },
+    {
+      credential: 'ASIA1234567890ABCDEF',
+      input: 'ASIA1234567890ABCDEFX',
+      output: '[REDACTED]X',
+    },
+    {
+      credential: 'xoxb-123456789012-123456789012-123456789012',
+      input: 'xoxb-123456789012-123456789012-123456789012_suffix',
+      output: '[REDACTED]_suffix',
+    },
+  ];
+  const unsafeProgress = cases.map(({ input }) => `provider response: ${input}`).join('\n') + '\n';
+  const result = await runHost({
+    prompt: 'Review the trusted diff.',
+    cwd: '/tmp/trusted',
+    spawn: spawnWith(JSON.stringify(validReview), { stderrChunks: [unsafeProgress] }),
+    onProgress: chunk => progress.push(chunk),
+  });
+
+  const output = progress.join('');
+  assert.deepEqual(result, validReview);
+  for (const { credential, output: safe } of cases) {
+    assert.ok(!output.includes(credential), credential);
+    assert.ok(output.includes(`provider response: ${safe}`), safe);
+  }
+});
+
+test('runHost preserves ordinary text containing sk-hyphen sequences while redacting API tokens', async () => {
+  const progress = [];
+  const ordinaryIds = [
+    'task-processor-execution-model',
+    'disk-cache-execution-model',
+  ];
+  const apiToken = 'sk-0123456789abcdef';
+  const unsafeProgress = [
+    ...ordinaryIds.map(model => `selected model: ${model}`),
+    `provider response: ${apiToken}`,
+  ].join('\n') + '\n';
+  const result = await runHost({
+    prompt: 'Review the trusted diff.',
+    cwd: '/tmp/trusted',
+    spawn: spawnWith(JSON.stringify(validReview), { stderrChunks: [unsafeProgress] }),
+    onProgress: chunk => progress.push(chunk),
+  });
+
+  const output = progress.join('');
+  assert.deepEqual(result, validReview);
+  for (const model of ordinaryIds) assert.ok(output.includes(model), model);
+  assert.ok(!output.includes(apiToken));
+  assert.ok(output.includes('provider response: [REDACTED]'));
+});
+
 test('runHost neutralizes GitHub Actions workflow commands in live stderr progress', async () => {
   const progress = [];
   const unsafeProgress = '::add-mask::untrusted-secret\n::stop-commands::marker\n';

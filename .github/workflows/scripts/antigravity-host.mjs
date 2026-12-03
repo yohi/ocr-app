@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
 import { formatModelAttemptDiagnostic } from './ocr-public-failure.mjs';
+import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
 
 const SCHEMA_VERSION = '1.0';
 const REVIEW_MODE = 'review';
@@ -35,13 +36,13 @@ export function resolveModel(env = process.env) {
 }
 
 function sanitize(value) {
-  return String(value ?? '')
-    .replace(/(?:gh[pousr]|github_pat|sk-[a-z0-9_-]+|oauth)[a-z0-9._-]*/gi, '[REDACTED]')
+  return redactCredentialShapedModelIds(String(value ?? '')
+    .replace(/(?:gh[pousr]|github_pat|oauth)[a-z0-9._-]*|(?<![A-Za-z0-9])sk-[a-z0-9_-]{16,}/gi, '[REDACTED]')
     .replace(/bearer\s+[^\s]+/gi, 'Bearer [REDACTED]')
     .replace(/(token|secret|password|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
     .replace(/(["']?(?:access|refresh|id)[_-]?token["']?|oauth[_-]?token)\s*[:=]\s*["']?[^"'\s,;}]+["']?/gi, '$1=[REDACTED]')
     .replace(/\bya29\.[a-z0-9._-]+\b/gi, '[REDACTED]')
-    .replace(/\b1\/\/[a-z0-9._~-]+\b/gi, '[REDACTED]');
+    .replace(/\b1\/\/[a-z0-9._~-]+\b/gi, '[REDACTED]'));
 }
 
 function sanitizeProgress(value) {

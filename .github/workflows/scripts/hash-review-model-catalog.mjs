@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
+import { reviewModelCatalogSha256 } from './review-model-catalog-metadata.mjs';
 
 function main() {
   const [file, ...extraArgs] = process.argv.slice(2);
