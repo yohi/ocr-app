@@ -631,8 +631,13 @@ async function runMode({
       let attemptResult;
       let validatedResult;
       let validationMessage;
-      if (childResult.failureKind === 'authorization_denied' ||
-          (certifiedRoute && childResult.error?.message === 'ROUTING_EXECUTABLE_NOT_ATTESTED')) {
+      const executableNotAttested = certifiedRoute &&
+        childResult.error?.message === 'ROUTING_EXECUTABLE_NOT_ATTESTED';
+      if (childResult.failureKind === 'authorization_denied' || executableNotAttested) {
+        if (executableNotAttested) {
+          emitEvent('attempt_completed', currentIndex, normalizeAntigravityModel(currentModel),
+            'spawn_failed', Date.now() - startedAt, null);
+        }
         return complete(failure(mode, childResult.error.message));
       }
       if (childResult.error) {

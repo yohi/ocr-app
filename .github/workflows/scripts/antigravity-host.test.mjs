@@ -871,15 +871,18 @@ test('enforce awaits asynchronous CLI identity before spawning', async () => {
 
 test('enforce without an attested executable fails without spawning', async () => {
   let spawnCount = 0;
+  const events = [];
   const result = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce', model: 'cert-primary',
-    modelCatalog: certifiedCatalog, fallbackModels: [], onAttemptEvent: () => {},
+    modelCatalog: certifiedCatalog, fallbackModels: [], onAttemptEvent: event => events.push(event),
     spawn: () => { spawnCount++; return childFor(JSON.stringify(validReview)); },
   });
   assert.equal(spawnCount, 0);
   assert.equal(result.status, 'failed');
   assert.equal(result.schema_version, '1.0');
   assert.equal(result.message, 'ROUTING_EXECUTABLE_NOT_ATTESTED');
+  assert.deepEqual(events.map(event => event.event), ['attempt_started', 'attempt_completed', 'host_completed']);
+  assert.equal(events[1].result, 'spawn_failed');
 });
 
 test('enforce requires explicit valid fallbackModels before spawning', async () => {
