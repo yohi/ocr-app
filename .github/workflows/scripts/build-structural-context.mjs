@@ -898,6 +898,7 @@ export async function buildStructuralContext({
   const allSymbols = [];
   const allImpacts = [];
   const relations = [];
+  const evidenceRecords = [];
   const byFile = {};
   let cleanupComplete = true;
   let fatalCleanup = false;
@@ -1168,11 +1169,44 @@ export async function buildStructuralContext({
           }
         }
         const resolved = resolveChangedSymbols({ records: sideRecords, symbols: ranges });
-        const sideSelected = resolved.selected.map(item => Object.freeze({
-          ...item,
-          line: item.startLine,
-          certainty: 'observed',
-        }));
+        const sourceBlob = state.snapshot.blobManifest.find(entry => entry.path === sidePath);
+        const snapshotIdentity = Object.freeze({
+          side,
+          commitSha: state.snapshot.commitSha,
+        });
+        const sourceProvenance = Object.freeze({
+          mode: sourceBlob.mode,
+          blobId: sourceBlob.objectId,
+        });
+        const sideSelected = resolved.selected.map(item => {
+          const selected = Object.freeze({
+            ...item,
+            line: item.startLine,
+            certainty: 'observed',
+            snapshot: snapshotIdentity,
+            source: sourceProvenance,
+          });
+          evidenceRecords.push(Object.freeze({
+            kind: 'symbol',
+            snapshot: snapshotIdentity,
+            location: Object.freeze({
+              path: item.file,
+              startLine: item.startLine,
+              endLine: item.endLine,
+            }),
+            symbol: Object.freeze({
+              name: item.name,
+              qualifiedName: item.qualifiedName,
+              kind: item.kind,
+              id: item.symbolId,
+            }),
+            role: 'changed',
+            relations: Object.freeze([]),
+            certainty: 'observed',
+            source: sourceProvenance,
+          }));
+          return selected;
+        });
         const sideUnresolved = [
           ...resolved.unresolved,
           ...(rangeIssue ? sideRecords.map(record => ({
@@ -1205,7 +1239,23 @@ export async function buildStructuralContext({
             fileImpacts.push(parsed);
             allImpacts.push(parsed);
             for (const relation of parsed.relations) {
-              relations.push(Object.freeze({
+              const from = Object.freeze({
+                id: relation.from.id,
+                path: relation.from.file,
+                name: relation.from.name,
+                kind: relation.from.kind,
+                startLine: relation.from.line,
+                endLine: relation.from.line,
+              });
+              const to = Object.freeze({
+                id: relation.to.id,
+                path: relation.to.file,
+                name: relation.to.name,
+                kind: relation.to.kind,
+                startLine: relation.to.line,
+                endLine: relation.to.line,
+              });
+              const relationValue = Object.freeze({
                 from: relation.from.file,
                 to: relation.to.file,
                 kind: relation.kind,
@@ -1213,6 +1263,39 @@ export async function buildStructuralContext({
                 fromSymbol: relation.from.name,
                 toSymbol: relation.to.name,
                 confidence: relation.confidence,
+                snapshot: snapshotIdentity,
+                fromNode: from,
+                toNode: to,
+                depth: null,
+                certainty: 'observed',
+                source: sourceProvenance,
+              });
+              relations.push(relationValue);
+              evidenceRecords.push(Object.freeze({
+                kind: 'relation',
+                snapshot: snapshotIdentity,
+                location: Object.freeze({
+                  path: selected.file,
+                  startLine: selected.startLine,
+                  endLine: selected.endLine,
+                }),
+                symbol: Object.freeze({
+                  name: selected.name,
+                  qualifiedName: selected.qualifiedName,
+                  kind: selected.kind,
+                  id: selected.symbolId,
+                }),
+                role: 'related',
+                relations: Object.freeze([Object.freeze({
+                  kind: relation.kind,
+                  from,
+                  to,
+                  direction: relation.direction,
+                  depth: null,
+                  confidence: relation.confidence,
+                })]),
+                certainty: 'observed',
+                source: sourceProvenance,
               }));
             }
           } catch {
@@ -1279,7 +1362,7 @@ export async function buildStructuralContext({
   const uniqueRelations = new Map();
   for (const relation of relations) {
     uniqueRelations.set(
-      `${relation.from}\0${relation.to}\0${relation.kind}\0${relation.fromSymbol}\0${relation.toSymbol}`,
+      `${relation.snapshot.side}\0${relation.snapshot.commitSha}\0${relation.from}\0${relation.to}\0${relation.kind}\0${relation.fromSymbol}\0${relation.toSymbol}`,
       relation,
     );
   }
@@ -1291,6 +1374,7 @@ export async function buildStructuralContext({
     evidence: available && !fatalCleanup
       ? buildStructuralEvidence({ symbols: allSymbols, impacts: allImpacts })
       : '',
+    evidenceRecords: Object.freeze(fatalCleanup ? [] : evidenceRecords),
     relations: Object.freeze([...uniqueRelations.values()]),
     byFile: Object.freeze(byFile),
     statusByFile: Object.freeze(statusByFile),

@@ -129,14 +129,14 @@ test('buildStructuralContext resolves a long changed function independently in b
       roots: [ids[side]],
       affected: [
         { id: ids[side], name: 'target', kind: 'function', filePath: 'src/a.js', startLine: 3 },
-        { id: `${side}-caller`, name: `${side}Caller`, kind: 'function', filePath: 'src/b.js', startLine: 2 },
+        { id: `${side}-caller`, name: 'caller', kind: 'function', filePath: 'src/b.js', startLine: 2 },
       ],
       edges: [{
         source: `${side}-caller`, target: ids[side], kind: 'calls',
         metadata: { confidence: 0.9 },
       }],
     }],
-    affected: [{ name: `${side}Caller`, kind: 'function', filePath: 'src/b.js', startLine: 2 }],
+    affected: [{ name: 'caller', kind: 'function', filePath: 'src/b.js', startLine: 2 }],
   });
 
   try {
@@ -183,10 +183,28 @@ test('buildStructuralContext resolves a long changed function independently in b
     assert.equal(result.available, true);
     assert.equal(result.statusByFile['src/a.js'].status, 'complete');
     assert.deepEqual(result.statusByFile['src/a.js'].selected.map(item => ({
-      recordId: item.recordId, side: item.side, startLine: item.startLine, endLine: item.endLine,
+      recordId: item.recordId,
+      side: item.side,
+      startLine: item.startLine,
+      endLine: item.endLine,
+      snapshot: item.snapshot,
+      source: item.source,
     })), [
-      { recordId: 'add-120', side: 'head', startLine: 3, endLine: 135 },
-      { recordId: 'delete-120', side: 'base', startLine: 3, endLine: 135 },
+      {
+        recordId: 'add-120', side: 'head', startLine: 3, endLine: 135,
+        snapshot: { side: 'head', commitSha: commits.head },
+        source: { mode: '100644', blobId: '2'.repeat(40) },
+      },
+      {
+        recordId: 'delete-120', side: 'base', startLine: 3, endLine: 135,
+        snapshot: { side: 'base', commitSha: commits.base },
+        source: { mode: '100644', blobId: '1'.repeat(40) },
+      },
+    ]);
+    assert.deepEqual(result.relations.map(item => item.snapshot).sort((left, right) =>
+      left.side.localeCompare(right.side)), [
+      { side: 'base', commitSha: commits.base },
+      { side: 'head', commitSha: commits.head },
     ]);
     const initCalls = calls.filter(call => call.args[0] === 'init');
     assert.deepEqual(initCalls.map(call => call.options.snapshot.side).sort(), ['base', 'head']);
