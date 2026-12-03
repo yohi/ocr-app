@@ -28,36 +28,315 @@ export function selectChangedSymbols({ symbols, hunks } = {}) {
   return selected;
 }
 
-export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS } = {}) {
-  if (typeof source !== 'string' || Buffer.byteLength(source, 'utf8') > MAX_SOURCE_BYTES) {
+function isGraphId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256
+    && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function graphNode(item, id = item?.id) {
+  if (!isGraphId(id) || !item || typeof item !== 'object') return null;
+  const file = SAFE_PATH(item.filePath) ? item.filePath : null;
+  const line = safeLine(item.startLine);
+  const kind = typeof item.kind === 'string' && item.kind.length <= 64 ? item.kind : null;
+  const name = typeof item.name === 'string' && (
+    SAFE_SYMBOL.test(item.name) ||
+    ((kind === 'file' || item.name === file) && SAFE_PATH(item.name))
+  ) ? item.name : null;
+  return Object.freeze({
+    id,
+    name,
+    kind,
+    file,
+    line,
+  });
+}
+
+function validConfidence(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+    ? value : null;
+}
+
+function parseImpactValue(impactJson) {
+  if (typeof impactJson === 'string') {
+    if (Buffer.byteLength(impactJson, 'utf8') > MAX_SOURCE_BYTES) return null;
+    try {
+      return JSON.parse(impactJson);
+    } catch {
+      return null;
+    }
+  }
+  return impactJson;
+}
+
+export function parseGraphRelations({ impactJson, anchor, maxSymbols = MAX_SYMBOLS } = {}) {
+  const issues = new Set();
+  const relations = [];
+  const value = parseImpactValue(impactJson);
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    !Array.isArray(value.definitions) ||
+    !Number.isSafeInteger(maxSymbols) ||
+    maxSymbols < 1
+  ) {
+    return Object.freeze({
+      relations: Object.freeze([]),
+      issues: Object.freeze(['IMPACT_SCHEMA_INVALID']),
+    });
+  }
+
+  const anchorId = typeof anchor === 'string' ? anchor : anchor?.id;
+  if (!isGraphId(anchorId)) {
+    return Object.freeze({
+      relations: Object.freeze([]),
+      issues: Object.freeze(['ANCHOR_ID_MISSING']),
+    });
+  }
+
+  const seen = new Set();
+  for (const definition of value.definitions) {
+    if (!definition || typeof definition !== 'object' || Array.isArray(definition)) {
+      issues.add('DEFINITION_INVALID');
+      continue;
+    }
+    const roots = Array.isArray(definition.roots) ? definition.roots : [];
+    const definitionId = definition.definition?.id;
+    if (!roots.includes(anchorId) && definitionId !== anchorId) continue;
+
+    const nodes = new Map();
+    if (Array.isArray(definition.affected)) {
+      for (const item of definition.affected) {
+        const node = graphNode(item);
+        if (node) nodes.set(node.id, node);
+      }
+    }
+    const target = graphNode(definition.definition);
+    if (target) nodes.set(target.id, target);
+    if (!nodes.has(anchorId) && anchor && typeof anchor === 'object') {
+      nodes.set(anchorId, graphNode({
+        name: anchor.name,
+        kind: anchor.kind,
+        filePath: anchor.file ?? anchor.filePath,
+        startLine: anchor.line ?? anchor.startLine,
+      }, anchorId));
+    }
+    const edges = Array.isArray(definition.edges) ? definition.edges : [];
+    for (const edge of edges) {
+      if (
+        !edge ||
+        typeof edge !== 'object' ||
+        !isGraphId(edge.source) ||
+        !isGraphId(edge.target) ||
+        typeof edge.kind !== 'string' ||
+        edge.kind.length === 0 ||
+        edge.kind.length > 64
+      ) {
+        issues.add('EDGE_INVALID');
+        continue;
+      }
+      const outgoing = edge.source === anchorId;
+      const incoming = edge.target === anchorId;
+      if (!outgoing && !incoming) continue;
+      const from = nodes.get(edge.source);
+      const to = nodes.get(edge.target);
+      if (!from || !to) {
+        issues.add('EDGE_ENDPOINT_UNRESOLVED');
+        continue;
+      }
+      const direction = outgoing ? 'outgoing' : 'incoming';
+      const role = edge.kind === 'calls' ? (outgoing ? 'callee' : 'caller') : 'related';
+      const key = `${edge.source}\0${edge.target}\0${edge.kind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      relations.push(Object.freeze({
+        from,
+        to,
+        kind: edge.kind,
+        direction,
+        role,
+        confidence: validConfidence(edge.metadata?.confidence),
+      }));
+      if (relations.length >= maxSymbols) {
+        issues.add('RELATION_LIMIT');
+        break;
+      }
+    }
+  }
+
+  return Object.freeze({
+    relations: Object.freeze(relations),
+    issues: Object.freeze([...issues].sort()),
+  });
+}
+
+export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS, anchor } = {}) {
+  const value = parseImpactValue(source);
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    typeof value.symbol !== 'string' ||
+    !SAFE_SYMBOL.test(value.symbol) ||
+    !Array.isArray(value.definitions) ||
+    !Number.isSafeInteger(maxSymbols) ||
+    maxSymbols < 1 ||
+    value.definitions.length > maxSymbols ||
+    (Array.isArray(value.affected) && value.affected.length > maxSymbols) ||
+    value.definitions.some(definition =>
+      Array.isArray(definition?.affected) && definition.affected.length > maxSymbols)
+  ) {
     throw new Error('CODEGRAPH_IMPACT_INVALID');
   }
-  let value;
-  try {
-    value = JSON.parse(source);
-  } catch {
-    throw new Error('CODEGRAPH_IMPACT_INVALID');
+
+  const anchorFile = typeof anchor?.file === 'string' ? anchor.file : anchor?.filePath;
+  const anchorLine = safeLine(anchor?.startLine ?? anchor?.line);
+  const anchorName = typeof anchor?.name === 'string' ? anchor.name : value.symbol;
+  const matchesAnchor = item => item?.name === anchorName &&
+    (anchorFile === undefined || item.filePath === anchorFile) &&
+    (anchorLine === null || item.startLine === anchorLine);
+  const targets = (Array.isArray(value.targets) ? value.targets : [])
+    .filter(item => matchesAnchor(item) && isGraphId(item?.id));
+  const definitionCandidates = value.definitions.filter(definition =>
+    matchesAnchor(definition?.definition) && isGraphId(definition?.definition?.id));
+  const ids = new Set([
+    ...targets.map(item => item.id),
+    ...definitionCandidates.map(item => item.definition.id),
+  ]);
+  const targetId = isGraphId(anchor?.id)
+    ? anchor.id
+    : ids.size === 1
+      ? [...ids][0]
+      : null;
+  const targetDefinition = targets.find(item => item.id === targetId) ??
+    definitionCandidates.find(item => item.definition.id === targetId)?.definition ??
+    null;
+  const ambiguityIssues = ids.size > 1 && !targetId ? ['ANCHOR_AMBIGUOUS'] : [];
+  const graphAnchor = targetDefinition
+    ? { ...targetDefinition, id: targetId }
+    : anchor && typeof anchor === 'object'
+      ? {
+        ...anchor,
+        id: targetId,
+        filePath: anchorFile,
+        startLine: anchorLine,
+      }
+      : targetId;
+  const graph = targetId
+    ? parseGraphRelations({ impactJson: value, anchor: graphAnchor, maxSymbols })
+    : { relations: [], issues: ['ANCHOR_ID_MISSING'] };
+  const relationById = new Map();
+  for (const relation of graph.relations) {
+    const related = relation.role === 'callee' ? relation.to : relation.from;
+    if (related.id !== targetId) relationById.set(related.id, relation);
   }
-  // Pinned CodeGraph 1.6.7: { symbol, targets, definitions:[{roots, edges}], affected:[{id,name,filePath,startLine}] }.
-  if (value === null || typeof value !== 'object' || Array.isArray(value)
-    || typeof value.symbol !== 'string' || !SAFE_SYMBOL.test(value.symbol)
-    || !Array.isArray(value.affected) || value.affected.length > maxSymbols) {
-    throw new Error('CODEGRAPH_IMPACT_INVALID');
-  }
-  const definitions = Array.isArray(value.definitions) ? value.definitions : [];
-  const roots = new Set(definitions.flatMap(item => Array.isArray(item?.roots) ? item.roots : []));
-  const edges = definitions.flatMap(item => Array.isArray(item?.edges) ? item.edges : []);
+
   const related = [];
-  for (const item of value.affected) {
-    if (!item || !SAFE_PATH(item.filePath) || !SAFE_SYMBOL.test(item.name ?? '')
-      || safeLine(item.startLine) === null) continue;
-    let relation = 'affected';
-    if (roots.has(item.id) && edges.some(edge => edge?.source === item.id)) relation = 'callee';
-    else if (edges.some(edge => edge?.target === item.id && roots.has(edge?.source))) relation = 'caller';
-    else if (edges.some(edge => edge?.source === item.id && roots.has(edge?.target))) relation = 'caller';
-    related.push({ file: item.filePath, symbol: item.name, line: item.startLine, relation });
+  const seen = new Set();
+  const definitionsForTarget = targetId
+    ? value.definitions.filter(definition =>
+      definition?.definition?.id === targetId ||
+      (Array.isArray(definition?.roots) && definition.roots.includes(targetId)))
+    : [];
+  for (const definition of definitionsForTarget) {
+    for (const item of Array.isArray(definition?.affected) ? definition.affected : []) {
+      if (!item || !isGraphId(item.id) || item.id === targetId) continue;
+      const node = graphNode(item);
+      if (!node || !node.file || !node.name || node.line === null || seen.has(node.id)) continue;
+      seen.add(node.id);
+      const edge = relationById.get(node.id);
+      related.push(Object.freeze({
+        id: node.id,
+        file: node.file,
+        symbol: node.name,
+        kind: node.kind,
+        line: node.line,
+        relation: edge?.role ?? 'affected',
+        confidence: edge?.confidence ?? null,
+      }));
+      if (related.length >= maxSymbols) break;
+    }
+    if (related.length >= maxSymbols) break;
   }
-  return Object.freeze({ target: value.symbol, related: Object.freeze(related) });
+
+  return Object.freeze({
+    target: value.symbol,
+    targetId,
+    related: Object.freeze(related),
+    relations: graph.relations,
+    issues: Object.freeze([...new Set([...ambiguityIssues, ...graph.issues])].sort()),
+  });
+}
+
+export function resolveChangedSymbols({ records, symbols } = {}) {
+  if (!Array.isArray(records) || !Array.isArray(symbols)) {
+    return Object.freeze({
+      selected: Object.freeze([]),
+      unresolved: Object.freeze([{ recordId: null, reason: 'INPUT_INVALID' }]),
+    });
+  }
+
+  const selected = [];
+  const unresolved = [];
+  for (const record of records) {
+    const recordId = typeof record?.id === 'string' ? record.id : null;
+    if (!record || !recordId || !['base', 'head'].includes(record.side)) {
+      unresolved.push(Object.freeze({ recordId, reason: 'RECORD_INVALID' }));
+      continue;
+    }
+    const file = record.side === 'base'
+      ? (record.oldPath ?? record.path)
+      : (record.newPath ?? record.path);
+    if (!SAFE_PATH(file)) {
+      unresolved.push(Object.freeze({ recordId, reason: 'RECORD_PATH_INVALID' }));
+      continue;
+    }
+    const changedLine = safeLine(record.line);
+    if (changedLine === null) {
+      unresolved.push(Object.freeze({ recordId, reason: 'NON_LINE_RECORD' }));
+      continue;
+    }
+    const candidates = symbols.filter(symbol => {
+      if (!symbol || symbol.side !== record.side || symbol.file !== file) return false;
+      const startLine = safeLine(symbol.startLine);
+      const endLine = safeLine(symbol.endLine);
+      return startLine !== null && endLine !== null &&
+        startLine <= changedLine && endLine >= changedLine;
+    });
+    if (candidates.length === 0) {
+      unresolved.push(Object.freeze({ recordId, reason: 'NO_OVERLAPPING_SYMBOL' }));
+      continue;
+    }
+    const ids = candidates.map(candidate => candidate.id);
+    if (
+      candidates.length > 1 &&
+      (ids.some(id => !isGraphId(id)) || new Set(ids).size !== candidates.length)
+    ) {
+      unresolved.push(Object.freeze({ recordId, reason: 'AMBIGUOUS_SYMBOL_RANGE' }));
+      continue;
+    }
+    for (const symbol of candidates) {
+      selected.push(Object.freeze({
+        recordId,
+        symbolId: isGraphId(symbol.id) ? symbol.id : null,
+        side: symbol.side,
+        file: symbol.file,
+        name: symbol.name,
+        qualifiedName: symbol.qualifiedName ?? null,
+        kind: symbol.kind ?? null,
+        startLine: symbol.startLine,
+        endLine: symbol.endLine,
+      }));
+    }
+  }
+
+  unresolved.sort((left, right) =>
+    String(left.recordId).localeCompare(String(right.recordId)) ||
+    left.reason.localeCompare(right.reason));
+  return Object.freeze({
+    selected: Object.freeze(selected),
+    unresolved: Object.freeze(unresolved),
+  });
 }
 
 const EVIDENCE_OPEN = '<codegraph_evidence>';

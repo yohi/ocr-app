@@ -171,7 +171,7 @@ test('workflow uses the trusted Markdown rule for selection and delegation', () 
 test('workflow previews the checked out target repository and validates its result', () => {
   assert.match(workflow, /- name: Validate deterministic review selection\n[\s\S]*?working-directory: target-repo/);
   assert.match(workflow, /ocr delegate preview --format json/);
-  assert.match(workflow, /--rule \.\.\/self-repo\/\.github\/workflows\/config\/markdown-review-rules\.json/);
+  assert.match(workflow, /--rule "\$OCR_RULE_PATH"/);
   assert.match(workflow, /validate-ocr-result\.mjs/);
   assert.match(workflow, /- name: Validate review result/);
   assert.match(workflow, /OCR_EXPECTED_REVIEWABLE_FILES/);
@@ -211,7 +211,9 @@ test('enforce host call suppresses progress and check failure detail', () => {
 
 test('structural context is built by trusted workflow before the review host', () => {
   assert.match(workflow, /Prepare CodeGraph structural context/);
-  assert.match(workflow, /codegraph init/);
+  assert.match(workflow, /Build trusted CodeGraph sandbox image/);
+  assert.match(workflow, /docker build --pull=false/);
+  assert.doesNotMatch(workflow, /^\s*codegraph init target-repo/m);
   assert.match(workflow, /runBatchedReview/);
   assert.ok(workflow.indexOf('Prepare CodeGraph structural context') < workflow.indexOf('Run Antigravity review host'));
   const settingsMatch = workflow.match(/settings\.json"?\s*<<'EOF'\n([\s\S]*?)\n\s*EOF/);
@@ -221,13 +223,27 @@ test('structural context is built by trusted workflow before the review host', (
   ]);
 });
 
-test('codegraph is installed from the pinned lockfile and degraded context is visible', () => {
+test('codegraph runs only from a trusted pinned sandbox image and degraded context is visible', () => {
+  const build = stepRun('Build trusted CodeGraph sandbox image');
   const step = stepRun('Prepare CodeGraph structural context');
-  assert.match(step, /npm ci --ignore-scripts --prefix self-repo\/\.github\/workflows/);
-  assert.match(step, /node_modules\/\.bin/);
+  const dockerfile = fs.readFileSync(new URL('../scripts/codegraph-sandbox.Dockerfile', import.meta.url), 'utf8');
+  assert.match(build, /docker build --pull=false[\s\\]*--file scripts\/codegraph-sandbox\.Dockerfile/);
+  assert.match(build, /docker image inspect/);
+  assert.match(dockerfile, /npm ci --ignore-scripts/);
+  assert.match(workflow, /OCR_INTERNAL_CONTEXT_PATH: \$\{\{ runner\.temp \}\}\/ocr-internal-context\.json/);
+  assert.match(workflow, /OCR_CODEGRAPH_IMAGE_ID: \$\{\{ env\.OCR_CODEGRAPH_IMAGE_ID \}\}/);
+  assert.doesNotMatch(step, /npm ci|codegraph init target-repo/);
   assert.match(step, /STRUCTURAL_CONTEXT_UNAVAILABLE/);
   const packageJson = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(packageJson.devDependencies['@colbymchenry/codegraph'], '1.6.7');
+});
+
+test('trusted sandbox image failure degrades to structural fallback without stopping review', () => {
+  const build = stepRun('Build trusted CodeGraph sandbox image');
+  assert.match(build, /if ! docker build --pull=false/);
+  assert.match(build, /STRUCTURAL_CONTEXT_UNAVAILABLE=true/);
+  assert.match(build, /available=false/);
+  assert.match(build, /exit 0/);
 });
 
 test('each batch receives its own structural evidence and a one-based batch index', () => {

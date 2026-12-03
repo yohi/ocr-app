@@ -348,16 +348,55 @@ jobs:
         run: |
           mkdir -p target-repo/.opencodereview
 
+      - name: Build trusted CodeGraph sandbox image
+        if: steps.target.outputs.internal == 'true'
+        working-directory: self-repo/.github/workflows
+        run: |
+          set -euo pipefail
+          if ! docker build --pull=false \
+            --file scripts/codegraph-sandbox.Dockerfile \
+            --tag opencodereview-codegraph:1.6.7 .; then
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
+            echo 'CODEGRAPH_SANDBOX_IMAGE_UNAVAILABLE'
+            exit 0
+          fi
+          if ! image_id="$(docker image inspect --format='{{.Id}}' opencodereview-codegraph:1.6.7)"; then
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
+            echo 'CODEGRAPH_SANDBOX_IMAGE_UNAVAILABLE'
+            exit 0
+          fi
+          if [[ ! "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
+            echo 'CODEGRAPH_IMAGE_ID_INVALID'
+            exit 0
+          fi
+          printf 'OCR_CODEGRAPH_IMAGE_ID=%s\n' "$image_id" >> "$GITHUB_ENV"
+          echo 'available=true' >> "$GITHUB_OUTPUT"
+
       - name: Prepare CodeGraph structural context
+        id: structural-context
         if: steps.target.outputs.internal == 'true'
         env:
-          OCR_CONTEXT_PATH: ${{ runner.temp }}/ocr-review-context.json
+          OCR_INTERNAL_CONTEXT_PATH: ${{ runner.temp }}/ocr-internal-context.json
           OCR_STRUCTURAL_PATH: ${{ runner.temp }}/structural-context.json
+          OCR_TARGET_ROOT: target-repo
+          OCR_CODEGRAPH_IMAGE_ID: ${{ env.OCR_CODEGRAPH_IMAGE_ID }}
         run: |
-          npm ci --ignore-scripts --prefix self-repo/.github/workflows
-          export PATH="$PWD/self-repo/.github/workflows/node_modules/.bin:$PATH"
-          codegraph init target-repo || echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
-          node self-repo/.github/workflows/scripts/build-structural-context.mjs || echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
+          if ! node self-repo/.github/workflows/scripts/build-structural-context.mjs; then
+            echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
+          fi
+          if ! grep -q '^cleanup_safe=' "$GITHUB_OUTPUT"; then
+            echo 'cleanup_safe=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Gate model host on CodeGraph cleanup
+        if: steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe != 'true'
+        run: |
+          echo 'CODEGRAPH_CLEANUP_FAILED' >&2
+          exit 1
 
       - name: Configure restrictive Antigravity policy
         if: steps.target.outputs.internal == 'true'
@@ -385,7 +424,7 @@ jobs:
 
       - name: Run Antigravity review host
         id: host-review
-        if: ${{ !cancelled() && steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
+        if: ${{ !cancelled() && steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
         env:
           COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
           BASE_REF: ${{ github.event.client_payload.base_ref }}

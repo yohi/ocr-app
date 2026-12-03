@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import * as structuralContext from './ocr-structural-context.mjs';
 import {
   selectChangedSymbols, parseImpactJson, buildStructuralEvidence, buildBatchEvidence, batchEvidenceWasTruncated,
 } from './ocr-structural-context.mjs';
@@ -49,6 +50,41 @@ test('parseImpactJson accepts the pinned CodeGraph 1.6.7 impact payload', () => 
   assert.ok(parsed.related.every(item => ['caller', 'callee', 'affected'].includes(item.relation)));
 });
 
+test('parseImpactJson anchors duplicate names by observed file and start line', () => {
+  const parsed = parseImpactJson(JSON.stringify({
+    symbol: 'run',
+    targets: [
+      { id: 'target-a', name: 'run', kind: 'function', filePath: 'src/a.js', startLine: 1 },
+      { id: 'target-b', name: 'run', kind: 'function', filePath: 'src/b.js', startLine: 10 },
+    ],
+    definitions: [
+      {
+        definition: { id: 'target-a', name: 'run', kind: 'function', filePath: 'src/a.js', startLine: 1 },
+        roots: ['target-a'],
+        affected: [
+          { id: 'target-a', name: 'run', filePath: 'src/a.js', startLine: 1 },
+          { id: 'caller-a', name: 'callerA', filePath: 'src/a.js', startLine: 20 },
+        ],
+        edges: [{ source: 'caller-a', target: 'target-a', kind: 'calls' }],
+      },
+      {
+        definition: { id: 'target-b', name: 'run', kind: 'function', filePath: 'src/b.js', startLine: 10 },
+        roots: ['target-b'],
+        affected: [
+          { id: 'target-b', name: 'run', filePath: 'src/b.js', startLine: 10 },
+          { id: 'caller-b', name: 'callerB', filePath: 'src/b.js', startLine: 30 },
+        ],
+        edges: [{ source: 'caller-b', target: 'target-b', kind: 'calls' }],
+      },
+    ],
+    affected: [{ name: 'callerB', filePath: 'src/b.js', startLine: 30 }],
+  }), { anchor: { file: 'src/b.js', name: 'run', startLine: 10 } });
+
+  assert.equal(parsed.targetId, 'target-b');
+  assert.deepEqual(parsed.related.map(item => item.symbol), ['callerB']);
+  assert.equal(parsed.related[0].relation, 'caller');
+});
+
 test('parseImpactJson rejects oversized or malformed graph output', () => {
   const source = readFileSync(new URL('./fixtures/codegraph-impact-1.6.7.json', import.meta.url), 'utf8');
   assert.equal(parseImpactJson(source, { maxSymbols: 60 }).target, 'run');
@@ -67,4 +103,125 @@ test('selectChangedSymbols keeps only symbols overlapping changed hunks', () => 
     hunks: [{ file: 'a.mjs', startLine: 12, endLine: 14 }],
   });
   assert.deepEqual(selected, [{ file: 'a.mjs', name: 'run', line: 10 }]);
+});
+
+test('resolveChangedSymbols matches exact base/head change records to full symbol ranges', () => {
+  assert.equal(typeof structuralContext.resolveChangedSymbols, 'function',
+    'record-to-symbol resolution must be available');
+  const result = structuralContext.resolveChangedSymbols({
+    records: [
+      { id: 'add-120', path: 'src/large.js', oldPath: 'src/large.js', newPath: 'src/large.js', side: 'head', line: 120, kind: 'add', content: 'changed' },
+      { id: 'delete-145', path: 'src/large.js', oldPath: 'src/large.js', newPath: 'src/large.js', side: 'base', line: 145, kind: 'delete', content: 'removed' },
+      { id: 'outside', path: 'src/large.js', oldPath: 'src/large.js', newPath: 'src/large.js', side: 'head', line: 151, kind: 'add', content: 'outside' },
+    ],
+    symbols: [
+      { id: 'head-large', side: 'head', file: 'src/large.js', name: 'largeFunction', qualifiedName: 'largeFunction', kind: 'function', startLine: 10, endLine: 150 },
+      { id: 'base-large', side: 'base', file: 'src/large.js', name: 'largeFunction', qualifiedName: 'largeFunction', kind: 'function', startLine: 10, endLine: 150 },
+    ],
+  });
+
+  assert.deepEqual(result, {
+    selected: [
+      {
+        recordId: 'add-120',
+        symbolId: 'head-large',
+        side: 'head',
+        file: 'src/large.js',
+        name: 'largeFunction',
+        qualifiedName: 'largeFunction',
+        kind: 'function',
+        startLine: 10,
+        endLine: 150,
+      },
+      {
+        recordId: 'delete-145',
+        symbolId: 'base-large',
+        side: 'base',
+        file: 'src/large.js',
+        name: 'largeFunction',
+        qualifiedName: 'largeFunction',
+        kind: 'function',
+        startLine: 10,
+        endLine: 150,
+      },
+    ],
+    unresolved: [{ recordId: 'outside', reason: 'NO_OVERLAPPING_SYMBOL' }],
+  });
+});
+
+test('resolveChangedSymbols leaves duplicate name-only range matches ambiguous', () => {
+  assert.equal(typeof structuralContext.resolveChangedSymbols, 'function',
+    'record-to-symbol resolution must be available');
+  const result = structuralContext.resolveChangedSymbols({
+    records: [
+      { id: 'change-1', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 20, kind: 'add', content: 'x' },
+    ],
+    symbols: [
+      { side: 'head', file: 'src/a.js', name: 'run', startLine: 10, endLine: 30 },
+      { side: 'head', file: 'src/a.js', name: 'run', startLine: 15, endLine: 25 },
+    ],
+  });
+  assert.deepEqual(result, {
+    selected: [],
+    unresolved: [{ recordId: 'change-1', reason: 'AMBIGUOUS_SYMBOL_RANGE' }],
+  });
+});
+
+test('parseGraphRelations preserves CodeGraph IDs, call direction, and import edges', () => {
+  assert.equal(typeof structuralContext.parseGraphRelations, 'function',
+    'graph edge parsing must be available');
+  const result = structuralContext.parseGraphRelations({
+    anchor: { id: 'run-id', name: 'run', file: 'src/a.js', line: 1 },
+    impactJson: JSON.stringify({
+      symbol: 'run',
+      definitions: [{
+        roots: ['run-id'],
+        affected: [
+          { id: 'run-id', name: 'run', filePath: 'src/a.js', startLine: 1 },
+          { id: 'caller-id', name: 'caller', filePath: 'src/a.js', startLine: 20 },
+          { id: 'callee-id', name: 'callee', filePath: 'src/a.js', startLine: 40 },
+          { id: 'importer-id', name: 'src/b.js', filePath: 'src/b.js', startLine: 1 },
+        ],
+        edges: [
+          { source: 'caller-id', target: 'run-id', kind: 'calls', metadata: { confidence: 0.9 } },
+          { source: 'run-id', target: 'callee-id', kind: 'calls', metadata: { confidence: 0.8 } },
+          { source: 'importer-id', target: 'run-id', kind: 'imports', metadata: { confidence: 0.7 } },
+        ],
+      }],
+      affected: [
+        { name: 'caller', filePath: 'src/a.js', startLine: 20 },
+        { name: 'callee', filePath: 'src/a.js', startLine: 40 },
+      ],
+    }),
+  });
+
+  assert.deepEqual(result, {
+    relations: [
+      {
+        from: { id: 'caller-id', name: 'caller', kind: null, file: 'src/a.js', line: 20 },
+        to: { id: 'run-id', name: 'run', kind: null, file: 'src/a.js', line: 1 },
+        kind: 'calls',
+        direction: 'incoming',
+        role: 'caller',
+        confidence: 0.9,
+      },
+      {
+        from: { id: 'run-id', name: 'run', kind: null, file: 'src/a.js', line: 1 },
+        to: { id: 'callee-id', name: 'callee', kind: null, file: 'src/a.js', line: 40 },
+        kind: 'calls',
+        direction: 'outgoing',
+        role: 'callee',
+        confidence: 0.8,
+      },
+      {
+        from: { id: 'importer-id', name: 'src/b.js', kind: null, file: 'src/b.js', line: 1 },
+        to: { id: 'run-id', name: 'run', kind: null, file: 'src/a.js', line: 1 },
+        kind: 'imports',
+        direction: 'incoming',
+        role: 'related',
+        confidence: 0.7,
+      },
+    ],
+    issues: [],
+  });
 });
