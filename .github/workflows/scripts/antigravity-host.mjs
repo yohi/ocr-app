@@ -1,11 +1,12 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { resolve as resolvePath } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
 import { formatModelAttemptDiagnostic } from './ocr-public-failure.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
 import { isRateLimitExhausted, markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
+import { authorizePhaseAAttempt as denyPhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
 
 const SCHEMA_VERSION = '1.0';
 const REVIEW_MODE = 'review';
@@ -16,6 +17,9 @@ const DEFAULT_PRINT_TIMEOUT_MS = 300_000;
 const MAX_OUTPUT_CHARS = 1_000_000;
 const KILL_GRACE_PERIOD_MS = 25;
 const MAX_TIMEOUT_MS = 1_800_000;
+const PHASE_A_DESTINATION = 'antigravity';
+const SHA1_PATTERN = /^[0-9a-f]{40}$/i;
+const SHA256_PATTERN = /^(?:sha256:)?[0-9a-f]{64}$/i;
 
 export function resolveTimeoutMs(env = process.env, fallback = DEFAULT_TIMEOUT_MS) {
   return parsePositiveInteger(env?.ANTIGRAVITY_TIMEOUT_MS, fallback, MAX_TIMEOUT_MS);
@@ -30,6 +34,35 @@ export function normalizeAntigravityModel(model) {
   if (!trimmed) return 'gemini-3.8-flash-medium';
   if (/^gemini-\d+\.\d+-flash$/i.test(trimmed)) return `${trimmed.toLowerCase()}-medium`;
   return trimmed;
+}
+
+function matchesPhaseAAttempt(phaseAAttempt, prompt) {
+  if (!phaseAAttempt || typeof phaseAAttempt !== 'object' || Array.isArray(phaseAAttempt)) return false;
+  const snapshots = phaseAAttempt.snapshots;
+  if (
+    typeof prompt !== 'string' ||
+    prompt.length === 0 ||
+    phaseAAttempt.prompt !== prompt ||
+    !Number.isSafeInteger(phaseAAttempt.promptBytes) ||
+    phaseAAttempt.promptBytes !== Buffer.byteLength(prompt, 'utf8') ||
+    phaseAAttempt.promptBytes <= 0 ||
+    phaseAAttempt.promptBytes > 60_000 ||
+    typeof phaseAAttempt.promptSha256 !== 'string' ||
+    phaseAAttempt.promptSha256 !== createHash('sha256').update(prompt, 'utf8').digest('hex') ||
+    phaseAAttempt.destination !== PHASE_A_DESTINATION ||
+    typeof phaseAAttempt.batchId !== 'string' ||
+    !/^batch-\d{3}-[0-9a-f]{16}$/i.test(phaseAAttempt.batchId) ||
+    !SHA256_PATTERN.test(phaseAAttempt.sourceManifestSha256 ?? '') ||
+    !SHA1_PATTERN.test(snapshots?.baseTipSha ?? '') ||
+    !SHA1_PATTERN.test(snapshots?.mergeBaseSha ?? '') ||
+    !SHA1_PATTERN.test(snapshots?.headSha ?? '') ||
+    !phaseAAttempt.repoIdentity ||
+    !Number.isSafeInteger(phaseAAttempt.repoIdentity.repo_id) ||
+    phaseAAttempt.repoIdentity.repo_id <= 0 ||
+    typeof phaseAAttempt.repoIdentity.full_name !== 'string' ||
+    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(phaseAAttempt.repoIdentity.full_name)
+  ) return false;
+  return true;
 }
 
 export function resolveModel(env = process.env) {
@@ -217,8 +250,36 @@ export function extractPayload(raw) {
 
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
-  authorizeBeforeSpawn, onDiagnostic, attemptIndex, modelCatalog }) {
+  authorizeBeforeSpawn, authorizePhaseAAttempt = denyPhaseAAttempt, phaseAAttempt,
+  onDiagnostic, attemptIndex, modelCatalog }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
+  if (phaseAAttempt !== undefined) {
+    if (mode !== REVIEW_MODE || !matchesPhaseAAttempt(phaseAAttempt, prompt)
+      || typeof authorizePhaseAAttempt !== 'function') {
+      return { error: new Error('PHASE_A_ATTEMPT_DENIED'), failureKind: 'authorization_denied' };
+    }
+    try {
+      const promptSha256 = createHash('sha256').update(prompt, 'utf8').digest('hex');
+      if (await authorizePhaseAAttempt({
+        activation: phaseAAttempt.activation,
+        repoIdentity: phaseAAttempt.repoIdentity,
+        snapshots: phaseAAttempt.snapshots,
+        mode: routingMode ?? 'off',
+        modelId: normalizeAntigravityModel(model),
+        destination: phaseAAttempt.destination,
+        sourceManifestSha256: phaseAAttempt.sourceManifestSha256,
+        batchId: phaseAAttempt.batchId,
+        prompt,
+        promptBytes: Buffer.byteLength(prompt, 'utf8'),
+        promptSha256,
+        now: new Date().toISOString(),
+      }) !== true) {
+        return { error: new Error('PHASE_A_ATTEMPT_DENIED'), failureKind: 'authorization_denied' };
+      }
+    } catch {
+      return { error: new Error('PHASE_A_ATTEMPT_DENIED'), failureKind: 'authorization_denied' };
+    }
+  }
   if (typeof authorizeBeforeSpawn === 'function') {
     try {
       if (await authorizeBeforeSpawn(model) !== true) {
@@ -383,7 +444,19 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     child.stdin.once('error', error => {
       if (!settled) finish({ error });
     });
-    child.stdin.write(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
+    const inputLine = `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`;
+    if (phaseAAttempt !== undefined) {
+      let decodedPrompt;
+      try {
+        decodedPrompt = JSON.parse(inputLine)?.message?.content;
+      } catch { /* Decode failure is handled as an authorization denial. */ }
+      if (!matchesPhaseAAttempt(phaseAAttempt, prompt) || decodedPrompt !== prompt) {
+        finish({ error: new Error('PHASE_A_PROMPT_MISMATCH'), failureKind: 'authorization_denied' });
+        killProcessTree('SIGTERM');
+        return;
+      }
+    }
+    child.stdin.write(inputLine);
     child.stdin.end();
   });
 }
@@ -432,6 +505,9 @@ async function runMode({
   targetRoot,
   readCliIdentity = readInstalledCliIdentity,
   authorizeBeforeSpawn,
+  authorizePhaseAAttempt = denyPhaseAAttempt,
+  phaseAAttempt,
+  onPhaseAAttemptReceipt,
   decisionLlmEnabled = false,
 }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
@@ -473,9 +549,26 @@ async function runMode({
     return result;
   };
   const fixedFailure = code => complete(failure(mode, code));
+  const recordPhaseAttempt = ({ attemptIndex: index, modelId, status } = {}) => {
+    if (phaseAAttempt === undefined) return true;
+    try {
+      onPhaseAAttemptReceipt({
+        attemptIndex: index,
+        modelId: normalizeAntigravityModel(modelId),
+        status,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   if (typeof prompt !== 'string' || prompt.length === 0) return fixedFailure(certifiedRoute ? 'INVALID_REVIEW_INPUT' : 'Prompt is required');
   if (typeof cwd !== 'string' || cwd.length === 0) return fixedFailure(certifiedRoute ? 'INVALID_REVIEW_INPUT' : 'Trusted working directory is required');
+  if (phaseAAttempt !== undefined && mode !== REVIEW_MODE) return fixedFailure('PHASE_A_REVIEW_MODE_INVALID');
+  if (phaseAAttempt !== undefined && typeof onPhaseAAttemptReceipt !== 'function') {
+    return fixedFailure('PHASE_A_RECEIPT_UNAVAILABLE');
+  }
   const effectiveTimeoutMs = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
     ? timeoutMs
     : resolveTimeoutMs(env);
@@ -615,6 +708,8 @@ async function runMode({
           routingMode,
           decisionLlmEnabled,
           authorizeBeforeSpawn,
+          authorizePhaseAAttempt,
+          phaseAAttempt,
           onDiagnostic,
           attemptIndex: currentIndex,
           modelCatalog,
@@ -626,6 +721,11 @@ async function runMode({
       let validatedResult;
       let validationMessage;
       if (childResult.failureKind === 'authorization_denied') {
+        if (!recordPhaseAttempt({
+          attemptIndex: currentIndex,
+          modelId: currentModel,
+          status: 'denied',
+        })) return complete(failure(mode, 'PHASE_A_RECEIPT_UNAVAILABLE'));
         return complete(failure(mode, childResult.error.message));
       }
       if (childResult.error) {
@@ -663,6 +763,11 @@ async function runMode({
         emitEvent('attempt_completed', currentIndex, normalizeAntigravityModel(currentModel), attemptResult, Date.now() - startedAt, null);
         if (certifiedRoute && auditIncomplete) return complete(candidateFailure('AUDIT_INCOMPLETE'));
       }
+      if (!recordPhaseAttempt({
+        attemptIndex: currentIndex,
+        modelId: currentModel,
+        status: attemptResult === 'host_validated_success' ? 'success' : 'failed',
+      })) return complete(failure(mode, 'PHASE_A_RECEIPT_UNAVAILABLE'));
       if (!validatedResult || validatedResult.status === 'failed') {
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }

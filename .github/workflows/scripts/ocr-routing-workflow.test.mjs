@@ -83,10 +83,23 @@ test('off mode retains legacy Host and skips routing steps', () => {
     > host.indexOf('const routingEnabled = mode !=='));
   assert.match(host, /if \(routingEnabled\) throw error/);
   assert.match(host, /trustedInputs = !routingEnabled \? \{\} : \{/);
-  assert.match(host, /repoIdentity = !routingEnabled \? null/);
+  assert.match(host, /const repoIdentity = \{ repo_id: targetRepo\.id, full_name: targetRepo\.full_name \};/);
   assert.match(host, /authorityParams: !routingEnabled \? undefined/);
   assert.match(host, /runHost: options => runHost\(\{[\s\S]*?cwd: 'target-repo',[\s\S]*?\.\.\.options,[\s\S]*?modelCatalog: options\.modelCatalog \?\? catalog,/);
   assert.match(host, /onProgress: chunk => process\.stderr\.write\(chunk\)/);
+});
+
+test('Phase A engine consumes a validated compiler plan and has no legacy prompt fallback', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /ocr-internal-context\.json/);
+  assert.match(host, /compileReviewBatches/);
+  assert.match(host, /validateBatchPlan/);
+  assert.match(host, /batches: compiledPlan\.batches/);
+  assert.match(host, /prompt: batch\.prompt/);
+  assert.match(host, /authorizePhaseAAttempt/);
+  assert.match(host, /onPhaseAAttemptReceipt: recordAttempt/);
+  assert.doesNotMatch(host, /Single-batch fallback|fallbackBatches|evidenceByBatch|buildPrompt\(/);
+  assert.match(host, /REVIEW_EXECUTION_FAILED/);
 });
 
 test('Host step logs the model used by every attempt', () => {

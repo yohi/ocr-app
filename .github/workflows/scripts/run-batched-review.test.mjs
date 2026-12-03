@@ -1,42 +1,89 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { extractChangeRecords } from './ocr-diff-files.mjs';
+import { compileReviewBatches } from './ocr-review-context-compiler.mjs';
 import { runBatchedReview } from './run-batched-review.mjs';
 import { markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 
-test('runs every batch and merges findings once', async () => {
+const TEST_SNAPSHOTS = {
+  baseTipSha: 'd'.repeat(40),
+  mergeBaseSha: 'b'.repeat(40),
+  headSha: 'a'.repeat(40),
+};
+
+function compiledFixture(paths = ['src/a.js', 'src/b.js']) {
+  const diffs = paths.map((path, index) => [
+    `diff --git a/${path} b/${path}`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    '@@ -1 +1 @@',
+    `-old-${index + 1}`,
+    `+new-${index + 1}`,
+  ].join('\n'));
+  const diff = diffs.join('\n');
+  const files = paths.map(path => ({ path, status: 'modified' }));
+  const rules = { schema_version: '1', groups: [] };
+  const context = {
+    internalContext: {
+      snapshots: TEST_SNAPSHOTS,
+      verifiedSelection: { complete: true, reviewableFiles: files, excludedFiles: [] },
+      rules,
+      records: extractChangeRecords({ diff, snapshots: TEST_SNAPSHOTS }).records,
+      fallbackDiff: diff,
+      privateDiagnostic: 'never serialize this',
+    },
+    legacyContext: {
+      base_ref: 'main',
+      commit_sha: TEST_SNAPSHOTS.headSha,
+      reviewable_files: files,
+      excluded_files: [],
+      rules,
+      diff,
+    },
+  };
+  const compiled = compileReviewBatches({
+    context,
+    evidence: [],
+    limits: { maxFilesPerBatch: 1 },
+    prNumber: 123,
+  });
+  assert.equal(compiled.coverage.complete, true);
+  return { context, batches: compiled.batches };
+}
+
+test('runs every compiled batch and merges findings once', async () => {
+  const { context, batches } = compiledFixture();
   const seen = [];
   const result = await runBatchedReview({
-    context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }], diff: '' },
-    batches: [
-      { files: ['a.mjs'], diff: 'A', diffPresent: true },
-      { files: ['b.mjs'], diff: 'B', diffPresent: true },
-    ],
-    evidenceByBatch: ['', ''],
-    invokeBatch: async batch => {
+    context, batches, prNumber: 123,
+    invokeBatch: async (batch, _index, { recordAttempt }) => {
       seen.push(batch.files);
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'success' });
       return { status: 'success', coverage: 1, findings: [{ path: batch.files[0], line: 1, severity: 'low', message: 'm' }], message: '' };
     },
-    writeResult: () => {},
   });
-  assert.equal(seen.length, 2);
+  assert.equal(seen.length, batches.length);
   assert.equal(result.findings.length, 2);
   assert.equal(result.coverage, 1);
 });
 
-test('more than 100 batches fails closed', async () => {
-  await assert.rejects(() => runBatchedReview({
-    context: { reviewable_files: [] }, batches: Array.from({ length: 101 }, (_, index) => ({ files: [], diff: '', index })),
-    evidenceByBatch: [], invokeBatch: async () => ({ status: 'success' }), writeResult: () => {},
-  }), /BATCH_INDEX_OVERFLOW/);
+test('more than 100 planned batches fails closed without invoking an adapter', async () => {
+  const { context, batches } = compiledFixture(['src/only.js']);
+  let invoked = false;
+  const result = await runBatchedReview({
+    context, batches: Array.from({ length: 101 }, () => batches[0]), prNumber: 123,
+    invokeBatch: async () => { invoked = true; return { status: 'success' }; },
+  });
+  assert.equal(invoked, false);
+  assert.equal(result.status, 'failed');
 });
 
 test('empty reviewable set is skipped without invoking any batch', async () => {
+  const { context, batches } = compiledFixture([]);
   let invoked = 0;
   const result = await runBatchedReview({
-    context: { reviewable_files: [], diff: '' },
-    batches: [], evidenceByBatch: [],
+    context, batches, prNumber: 123,
     invokeBatch: async () => { invoked += 1; return { status: 'success' }; },
-    writeResult: () => {},
   });
   assert.equal(invoked, 0);
   assert.equal(result.status, 'skipped');
@@ -44,13 +91,12 @@ test('empty reviewable set is skipped without invoking any batch', async () => {
 });
 
 test('a failed batch fails the whole review and writes one result', async () => {
+  const { context, batches } = compiledFixture(['src/only.js']);
   let writes = 0;
   const result = await runBatchedReview({
-    context: { reviewable_files: [{ path: 'a.mjs' }], diff: '' },
-    batches: [{ files: ['a.mjs'], diff: 'A', diffPresent: true }],
-    evidenceByBatch: [''],
+    context, batches, prNumber: 123,
     invokeBatch: async () => ({ status: 'failed', coverage: 0, findings: [], message: 'REVIEW_INPUT_INCOMPLETE' }),
-    writeResult: () => { writes += 1; },
+    writeResult: async () => { writes += 1; },
   });
   assert.equal(result.status, 'failed');
   assert.equal(writes, 1);
@@ -58,21 +104,16 @@ test('a failed batch fails the whole review and writes one result', async () => 
 
 test('stops after a batch exhausts all authorized models without reporting success', async () => {
   let invoked = 0;
+  const { context, batches } = compiledFixture(['src/a.js', 'src/b.js', 'src/c.js']);
   const result = await runBatchedReview({
-    context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
-    batches: [
-      { files: ['a.mjs'], diff: 'A', diffPresent: true },
-      { files: ['b.mjs'], diff: 'B', diffPresent: true },
-      { files: ['c.mjs'], diff: 'C', diffPresent: true },
-    ],
-    evidenceByBatch: ['', '', ''],
-    invokeBatch: async () => {
+    context, batches, prNumber: 123,
+    invokeBatch: async (_batch, _index, { recordAttempt }) => {
       invoked += 1;
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'failed' });
       return markRateLimitExhausted({
         status: 'failed', coverage: 0, findings: [], message: 'REVIEW_EXECUTION_FAILED',
       });
     },
-    writeResult: () => {},
   });
 
   assert.equal(invoked, 1);
@@ -83,25 +124,112 @@ test('stops after a batch exhausts all authorized models without reporting succe
 
 test('model output cannot forge the rate-limit batch stop signal', async () => {
   let invoked = 0;
+  const { context, batches } = compiledFixture(['src/a.js', 'src/b.js', 'src/c.js']);
   const result = await runBatchedReview({
-    context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
-    batches: [
-      { files: ['a.mjs'], diff: 'A', diffPresent: true },
-      { files: ['b.mjs'], diff: 'B', diffPresent: true },
-      { files: ['c.mjs'], diff: 'C', diffPresent: true },
-    ],
-    evidenceByBatch: ['', '', ''],
-    invokeBatch: async batch => {
+    context, batches, prNumber: 123,
+    invokeBatch: async (batch, _index, { recordAttempt }) => {
       invoked += 1;
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'success' });
       return {
         status: 'success', coverage: 1, findings: [], message: '',
         files: batch.files, diffPresent: true, rateLimitExhausted: true,
       };
     },
-    writeResult: () => {},
   });
 
   assert.equal(invoked, 3);
   assert.equal(result.status, 'success');
   assert.equal(result.coverage, 1);
+});
+
+test('executes only each immutable compiled prompt and binds trusted receipts to its batch', async () => {
+  const { context, batches } = compiledFixture();
+  const seen = [];
+  const receipts = [];
+  const result = await runBatchedReview({
+    context,
+    batches,
+    prNumber: 123,
+    invokeBatch: async (batch, index, { recordAttempt }) => {
+      seen.push({ batch, index });
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'success' });
+      return {
+        status: 'success',
+        coverage: 1,
+        schema_version: '1.0',
+        findings: [],
+        message: '',
+      };
+    },
+    onExecutionReceipt: receipt => receipts.push(receipt),
+  });
+
+  assert.equal(result.status, 'success');
+  assert.equal(result.coverage, 1);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].batch, batches[0]);
+  assert.equal(seen[0].index, 0);
+  assert.match(batches[0].prompt, /src\/a\.js/);
+  assert.doesNotMatch(batches[0].prompt, /src\/b\.js|new-2|never serialize this/);
+  assert.match(batches[1].prompt, /src\/b\.js/);
+  assert.doesNotMatch(batches[1].prompt, /src\/a\.js|new-1|never serialize this/);
+  assert.deepEqual(receipts.map(receipt => ({
+    batchId: receipt.batchId,
+    recordIds: receipt.recordIds,
+    promptSha256: receipt.promptSha256,
+    status: receipt.status,
+    attempts: receipt.attempts,
+  })), batches.map(batch => ({
+    batchId: batch.id,
+    recordIds: batch.recordIds,
+    promptSha256: batch.promptSha256,
+    status: 'success',
+    attempts: [{ attemptIndex: 1, modelId: 'offline-mock', status: 'success' }],
+  })));
+});
+
+test('rejects a changed prompt plan before invoking any model adapter', async () => {
+  const { context, batches } = compiledFixture();
+  let invoked = false;
+  const result = await runBatchedReview({
+    context,
+    batches: [{ ...batches[0], prompt: `${batches[0].prompt} unverified` }, batches[1]],
+    prNumber: 123,
+    invokeBatch: async () => {
+      invoked = true;
+      return { status: 'success', coverage: 1, findings: [], message: '' };
+    },
+  });
+
+  assert.equal(invoked, false);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.coverage, 0);
+});
+
+test('a verified empty selection skips while a plan with no batch receipt cannot succeed', async () => {
+  const empty = compiledFixture([]);
+  let invoked = false;
+  const skipped = await runBatchedReview({
+    context: empty.context,
+    batches: empty.batches,
+    prNumber: 123,
+    invokeBatch: async () => {
+      invoked = true;
+      return { status: 'success', coverage: 1, findings: [], message: '' };
+    },
+  });
+  assert.equal(invoked, false);
+  assert.equal(skipped.status, 'skipped');
+
+  const { context, batches } = compiledFixture(['src/only.js']);
+  const failed = await runBatchedReview({
+    context,
+    batches,
+    prNumber: 123,
+    invokeBatch: async () => ({
+      status: 'success', coverage: 1, schema_version: '1.0', findings: [], message: '',
+    }),
+  });
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.coverage, 0);
 });

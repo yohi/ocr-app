@@ -71,7 +71,7 @@ test('pinned OCR package pattern accepts valid SemVer and rejects malformed vers
   assert.doesNotMatch('@alibaba-group/open-code-review@1.2.3-alpha.01', pinnedOcrPackagePattern);
 });
 
-test('workflow prepares trusted review context before the context-only host', () => {
+test('workflow compiles the trusted review context before invoking the context-only host', () => {
   const contextStep = stepRun('Prepare trusted review context');
   const validationStep = stepRun('Validate review result');
   const reviewStep = stepRun('Run Antigravity review host');
@@ -80,9 +80,10 @@ test('workflow prepares trusted review context before the context-only host', ()
   assert.match(validationStep, /RUNNER_TEMP.*ocr-review-context\.json/);
   assert.match(workflow, /OCR_PREVIEW_PATH: \$\{\{ runner\.temp \}\}\/ocr-preview\.json/);
   assert.match(workflow, /OCR_CONTEXT_PATH: \$\{\{ runner\.temp \}\}\/ocr-review-context\.json/);
-  assert.match(reviewStep, /ocr_review_context/);
-  assert.match(reviewStep, /Do not call tools, execute commands, read files, access URLs/);
-  assert.match(reviewStep, /evidence-backed/);
+  assert.match(reviewStep, /compileReviewBatches/);
+  assert.match(reviewStep, /validateBatchPlan/);
+  assert.match(reviewStep, /prompt: batch\.prompt/);
+  assert.doesNotMatch(reviewStep, /buildPrompt\(|ocr_review_context/);
   assert.doesNotMatch(reviewStep, /\/open-code-review-delegate/);
   assert.doesNotMatch(workflow, /Install trusted delegate skill/);
 });
@@ -164,8 +165,8 @@ test('workflow uses the trusted Markdown rule for selection and delegation', () 
   assert.match(workflow, /ocr delegate preview --format json/);
   assert.match(workflow, /OCR_RULE_PATH: \.\.\/self-repo\/\.github\/workflows\/config\/markdown-review-rules\.json/);
   assert.match(workflow, /prepare-ocr-review-context\.mjs/);
-  assert.match(workflow, /untrusted PR data/);
-  assert.match(workflow, /evidence-backed failures/);
+  assert.match(stepRun('Run Antigravity review host'), /compileReviewBatches/);
+  assert.match(stepRun('Run Antigravity review host'), /validateBatchPlan/);
 });
 
 test('workflow previews the checked out target repository and validates its result', () => {
@@ -246,11 +247,11 @@ test('trusted sandbox image failure degrades to structural fallback without stop
   assert.match(build, /exit 0/);
 });
 
-test('each batch receives its own structural evidence and a one-based batch index', () => {
+test('each compiled batch uses its prompt and keeps a one-based audit index', () => {
   const host = stepRun('Run Antigravity review host');
-  assert.match(host, /buildPrompt\(batchContext, batch\.evidence\)/);
-  assert.match(host, /evidenceByBatch: batches\.map/);
-  assert.match(host, /batchIndex: batch\.index \+ 1/);
-  assert.match(host, /validatePromptBudget\(\{ prompt, maxBytes: maxPromptBytes \}\)/);
-  assert.match(host, /CODEGRAPH_EVIDENCE_BUDGET_EXCEEDED/);
+  assert.match(host, /compileReviewBatches/);
+  assert.match(host, /prompt: batch\.prompt/);
+  assert.match(host, /batchIndex: index \+ 1/);
+  assert.match(host, /onPhaseAAttemptReceipt: recordAttempt/);
+  assert.doesNotMatch(host, /evidenceByBatch|buildPrompt\(/);
 });
