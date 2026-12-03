@@ -118,7 +118,7 @@ export async function runRoutingReview({
       if (globalOptIn && attemptedModel != null && attemptedModel === terminalDefault) {
         if (terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence }) ||
             (independentTerminal === terminalDefault
-              ? env.OCR_LLM_MODEL !== terminalDefault
+              ? env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED !== 'true' || env.OCR_LLM_MODEL !== terminalDefault
               : !isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence))) {
           denied('ROUTING_ACTIVATION_DENIED');
         }
@@ -195,12 +195,14 @@ export async function runRoutingReview({
         const { resolveEvidence } = getCertifiedRouteEvidence(checked);
         let reason = terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence });
         if (!reason && !isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence)) {
-          if (env.OCR_LLM_MODEL !== terminalDefault) reason = 'configuration_mismatch';
+          if (env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED !== 'true') reason = 'owner_configuration_missing';
+          else if (env.OCR_LLM_MODEL !== terminalDefault) reason = 'configuration_mismatch';
           else if (!await probeTerminalAvailability({ model: terminalDefault, cliIdentity, env })) reason = 'unavailable';
           else {
             try {
               await persistTerminalAuthorization({ runTemp: env.RUNNER_TEMP, binding: expectedBinding,
-                route, model: terminalDefault, cliIdentity, repoIdentity });
+                route, model: terminalDefault, cliIdentity, repoIdentity,
+                ownerConfigurationExplicitlyConfigured: env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED === 'true' });
               independentTerminal = terminalDefault;
             } catch { reason = 'authorization_evidence_unavailable'; }
           }

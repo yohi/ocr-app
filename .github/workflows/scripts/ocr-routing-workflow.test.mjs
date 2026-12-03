@@ -185,6 +185,22 @@ test('routing evidence upload requires fresh upload authorization', () => {
   assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/review-model-catalog\.json/);
 });
 
+test('independent terminal proof requires an explicitly configured owner model and is shared by audit and upload checks', () => {
+  const jobHeader = workflow.split('    steps:')[0];
+  assert.match(jobHeader, /OCR_LLM_MODEL:\s*\$\{\{\s*vars\.OCR_LLM_MODEL\s*\|\|\s*'gemini-3\.8-flash-medium'\s*\}\}/);
+  assert.match(jobHeader, /OCR_LLM_MODEL_EXPLICITLY_CONFIGURED:\s*\$\{\{\s*vars\.OCR_LLM_MODEL\s*!=\s*''\s*\}\}/);
+  assert.match(routingReview, /ownerConfigurationExplicitlyConfigured:\s*env\.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED\s*===\s*'true'/);
+
+  for (const name of ['Finalize routing audit', 'Reauthorize routing audit upload']) {
+    const body = step(name);
+    assert.match(body, /readAttemptedTerminalAuthorization/);
+    assert.match(body, /ownerConfigurationExplicitlyConfigured:\s*process\.env\.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED\s*===\s*'true'/);
+  }
+  assert.match(step('Finalize routing audit'), /auditBundle\s*=\s*\{\s*\.\.\.auditBundle,\s*terminalAuthorization:\s*proof\s*\}/);
+  assert.match(step('Reauthorize routing audit upload'), /auditBundle\s*=\s*\{\s*\.\.\.auditBundle,\s*terminalAuthorization:\s*proof\s*\}/);
+  assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/terminal-authorization\.json/);
+});
+
 test('enforce routing gate revalidates context and startup authorization before eligibility', () => {
   const gate = step('Evaluate routing publish eligibility');
   assert.match(gate, /revalidateRoutingExecutionContext/);

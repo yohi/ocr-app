@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
 import { parseAgyModelsEnvelope } from './agy-google-ai-pro-model-probe.mjs';
@@ -61,9 +61,9 @@ export function probeTerminalModelAvailability({ model, cliIdentity, env = proce
   } catch { return false; }
 }
 
-function expectedProof({ binding, route, model, cliIdentity, repoIdentity }) {
+function expectedProof({ binding, route, model, cliIdentity, repoIdentity, ownerConfigurationExplicitlyConfigured }) {
   assertSerializedRunBindingMatches(binding, route);
-  if (binding.mode !== 'off' || binding.decisionLlmEnabled !== true ||
+  if (ownerConfigurationExplicitlyConfigured !== true || binding.mode !== 'off' || binding.decisionLlmEnabled !== true ||
       model !== route.terminal_model_id || !isSafeTerminalModelId(model) ||
       !SHA.test(cliIdentity?.binarySha256 ?? '') ||
       !Number.isSafeInteger(repoIdentity?.repo_id) || repoIdentity.repo_id < 1 ||
@@ -72,6 +72,7 @@ function expectedProof({ binding, route, model, cliIdentity, repoIdentity }) {
   }
   return {
     schema_version: '1', source: 'owner_configured_live_cli', model_id: model,
+    owner_configuration_explicitly_configured: true,
     workflow_run_id: binding.workflowRunId, run_attempt: binding.runAttempt,
     head_sha: binding.headSha, effective_mode: 'off', decision_llm_enabled: true,
     cli_binary_sha256: cliIdentity.binarySha256, repo_id: repoIdentity.repo_id,
@@ -104,10 +105,31 @@ export function readTerminalAuthorization({ runTemp, catalog, evidence, ...input
   return expected;
 }
 
+export function readAttemptedTerminalAuthorization({ attempts, runTemp, route, ...input }) {
+  if (!Array.isArray(attempts) || !isSafeTerminalModelId(route?.terminal_model_id)) {
+    throw new Error('ROUTING_ACTIVATION_DENIED');
+  }
+  const attempted = attempts.some(event => event?.model === route.terminal_model_id);
+  if (!attempted) {
+    try { unlinkSync(join(runTemp, 'ocr-routing', filename)); }
+    catch (error) {
+      if (error?.code !== 'ENOENT') throw new Error('ROUTING_ACTIVATION_DENIED');
+    }
+    return null;
+  }
+  try {
+    return readTerminalAuthorization({ ...input, runTemp, route,
+      model: input.model ?? route.terminal_model_id });
+  } catch {
+    throw new Error('ROUTING_ACTIVATION_DENIED');
+  }
+}
+
 // Used by the offline attempt validator only after the workflow has checked
 // the trusted runner-local proof against its run, repository, CLI and current authority.
 export function independentTerminalForRoute(proof, route, evidence) {
   return proof?.schema_version === '1' && proof.source === 'owner_configured_live_cli' &&
+    proof.owner_configuration_explicitly_configured === true &&
     route?.effective_mode === 'off' && route.decision_llm_enabled === true &&
     proof.effective_mode === 'off' && proof.decision_llm_enabled === true &&
     proof.workflow_run_id === route.workflow_run_id && proof.run_attempt === route.run_attempt &&

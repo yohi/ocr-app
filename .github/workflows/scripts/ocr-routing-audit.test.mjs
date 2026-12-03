@@ -934,7 +934,8 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
   chain.push(event({ event: 'host_completed', attempt_index: null, model: null, result: null,
     duration_ms: null, host_status: 'success' }));
   const bundle = { catalog: realCatalog, evidence: pinnedEvidence(),
-    terminalAuthorization: { schema_version: '1', source: 'owner_configured_live_cli', model_id: terminal,
+    terminalAuthorization: { schema_version: '1', source: 'owner_configured_live_cli',
+      owner_configuration_explicitly_configured: true, model_id: terminal,
       workflow_run_id: run.workflowRunId, run_attempt: run.runAttempt, head_sha: run.headSha,
       effective_mode: 'off', decision_llm_enabled: true, cli_binary_sha256: pinnedInventory.cli_binary_sha256,
       repo_id: 42, repo: 'owner/repo' } };

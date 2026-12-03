@@ -879,7 +879,7 @@ test('enforce without an attested executable fails without spawning', async () =
   assert.equal(spawnCount, 0);
   assert.equal(result.status, 'failed');
   assert.equal(result.schema_version, '1.0');
-  assert.equal(result.message, 'REVIEW_EXECUTION_FAILED');
+  assert.equal(result.message, 'ROUTING_EXECUTABLE_NOT_ATTESTED');
 });
 
 test('enforce requires explicit valid fallbackModels before spawning', async () => {

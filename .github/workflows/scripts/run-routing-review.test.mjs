@@ -86,6 +86,45 @@ function input(overrides = {}) {
   };
 }
 
+function offModeTerminalFixture({ terminalModel, configuredModel = terminalModel, ownerFlag,
+  probeAvailable, persist = () => undefined }) {
+  const primary = pendingCatalog.strategies.deep.preferred_model_id;
+  const fallback = pendingCatalog.models.find(item => item.model_id === primary).allowed_fallbacks;
+  const diagnostics = [];
+  const probeCalls = [];
+  const persistCalls = [];
+  let hostOptions;
+  const env = { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true',
+    TARGET_REPO_PATH: '/tmp/repo', OCR_LLM_MODEL: configuredModel };
+  if (ownerFlag !== undefined) env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED = ownerFlag;
+  const fixture = input({
+    env,
+    readRoute: async () => ({ selected_model_id: primary, selected_strategy: 'deep',
+      fallback_models: fallback, terminal_model_id: terminalModel, reviewable_file_count: 1, status: 'prepared' }),
+    readExecutionContext: async () => ({}),
+    fetchCurrentAuthorization: async () => ({ registry: { schema_version: '1', approvals: [], activations: [],
+      revoked_refs: [] }, operationalDossiers: {} }),
+    revalidateExecutionContext: async () => ({ certifiedBundle: { catalog: pendingCatalog,
+      evidence: pinnedEvidence() } }),
+    readInstalledCliIdentity: async () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
+    trustedInputs: { catalog: pendingCatalog, index: pinnedIndex, readEvidence: readPinnedEvidence },
+    resolveModels: undefined,
+    probeTerminalAvailability: async args => {
+      probeCalls.push(args);
+      return typeof probeAvailable === 'function' ? probeAvailable(args) : probeAvailable;
+    },
+    persistTerminalAuthorization: async args => {
+      persistCalls.push(args);
+      return persist(args);
+    },
+    onDiagnostic: line => diagnostics.push(line),
+    runHost: async options => { hostOptions = options; return { status: 'success' }; },
+    now: () => '2028-01-01T00:00:00.000Z',
+  });
+  return { fixture, diagnostics, probeCalls, persistCalls, primary, fallback,
+    get hostOptions() { return hostOptions; } };
+}
+
 function hostChild() {
   const child = new EventEmitter();
   child.stdout = new EventEmitter();
@@ -401,6 +440,7 @@ test('Given off mode with decision opt-in, When invoked, Then the certified sele
   assert.equal(hostOptions.model, primary);
   assert.deepEqual(hostOptions.fallbackModels, fallbacks);
   assert.equal(hostOptions.terminalDefaultModel, primary);
+  assert.equal(Object.hasOwn(hostOptions, 'independentTerminalModel'), false);
   assert.equal(hostOptions.executablePath, '/attested/agy');
 });
 
@@ -611,37 +651,16 @@ test('off-mode Decision LLM route remains usable after owner expiry while enforc
 });
 
 test('off-mode opt-in skips an unapproved terminal before calling Host', async () => {
-  const primary = pendingCatalog.strategies.deep.preferred_model_id;
-  const fallback = pendingCatalog.models.find(item => item.model_id === primary).allowed_fallbacks;
   const terminalModel = 'unknown-terminal-model';
-  const diagnostics = [];
-  let hostOptions;
-  const fixture = input({
-    env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true',
-      TARGET_REPO_PATH: '/tmp/repo', OCR_LLM_MODEL: terminalModel },
-    readRoute: async () => ({ selected_model_id: primary, selected_strategy: 'deep',
-      fallback_models: fallback, terminal_model_id: terminalModel, reviewable_file_count: 1, status: 'prepared' }),
-    readExecutionContext: async () => ({}),
-    fetchCurrentAuthorization: async () => ({ registry: { schema_version: '1', approvals: [], activations: [],
-      revoked_refs: [] }, operationalDossiers: {} }),
-    revalidateExecutionContext: async () => ({ certifiedBundle: { catalog: pendingCatalog,
-      evidence: pinnedEvidence() } }),
-    readInstalledCliIdentity: async () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
-    trustedInputs: { catalog: pendingCatalog, index: pinnedIndex, readEvidence: readPinnedEvidence },
-    resolveModels: undefined,
-    probeTerminalAvailability: async () => false,
-    onDiagnostic: line => diagnostics.push(line),
-    runHost: async options => { hostOptions = options; return { status: 'success' }; },
-    now: () => '2028-01-01T00:00:00.000Z',
-  });
+  const scenario = offModeTerminalFixture({ terminalModel, ownerFlag: 'true', probeAvailable: false });
 
-  const result = await runRoutingReview(fixture.args);
+  const result = await runRoutingReview(scenario.fixture.args);
 
   assert.equal(result.status, 'success');
-  assert.equal(hostOptions.model, primary);
-  assert.deepEqual(hostOptions.fallbackModels, fallback);
-  assert.equal(Object.hasOwn(hostOptions, 'terminalDefaultModel'), false);
-  assert.deepEqual(diagnostics, ['OCR_TERMINAL_MODEL_SKIPPED reason=unavailable']);
+  assert.equal(scenario.hostOptions.model, scenario.primary);
+  assert.deepEqual(scenario.hostOptions.fallbackModels, scenario.fallback);
+  assert.equal(Object.hasOwn(scenario.hostOptions, 'terminalDefaultModel'), false);
+  assert.deepEqual(scenario.diagnostics, ['OCR_TERMINAL_MODEL_SKIPPED reason=unavailable']);
 });
 
 
@@ -682,38 +701,61 @@ test('off-mode execution denies a newly revoked model before CLI spawn', async (
 
 
 test('off-mode opt-in authorizes an owner-selected live terminal without catalog certification', async () => {
-  const primary = pendingCatalog.strategies.deep.preferred_model_id;
-  const fallback = pendingCatalog.models.find(item => item.model_id === primary).allowed_fallbacks;
   const terminalModel = 'gemini-4-neon-high';
-  const diagnostics = [];
-  let hostOptions;
-  const fixture = input({
-    env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true',
-      TARGET_REPO_PATH: '/tmp/repo', OCR_LLM_MODEL: terminalModel },
-    readRoute: async () => ({ selected_model_id: primary, selected_strategy: 'deep',
-      fallback_models: fallback, terminal_model_id: terminalModel, reviewable_file_count: 1, status: 'prepared' }),
-    readExecutionContext: async () => ({}),
-    fetchCurrentAuthorization: async () => ({ registry: { schema_version: '1', approvals: [], activations: [],
-      revoked_refs: [] }, operationalDossiers: {} }),
-    revalidateExecutionContext: async () => ({ certifiedBundle: { catalog: pendingCatalog,
-      evidence: pinnedEvidence() } }),
-    readInstalledCliIdentity: async () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
-    trustedInputs: { catalog: pendingCatalog, index: pinnedIndex, readEvidence: readPinnedEvidence },
-    resolveModels: undefined,
-    probeTerminalAvailability: async () => true,
-    persistTerminalAuthorization: async () => {},
-    onDiagnostic: line => diagnostics.push(line),
-    runHost: async options => { hostOptions = options; return { status: 'success' }; },
-    now: () => '2028-01-01T00:00:00.000Z',
-  });
+  const scenario = offModeTerminalFixture({ terminalModel, ownerFlag: 'true', probeAvailable: true });
+  scenario.fixture.args.persistTerminalAuthorization = async args => {
+    scenario.persistCalls.push(args);
+  };
 
-  const result = await runRoutingReview(fixture.args);
+  const result = await runRoutingReview(scenario.fixture.args);
 
   assert.equal(result.status, 'success');
-  assert.equal(hostOptions.model, primary);
-  assert.deepEqual(hostOptions.fallbackModels, fallback);
-  assert.equal(hostOptions.terminalDefaultModel, terminalModel);
-  assert.equal(hostOptions.independentTerminalModel, terminalModel);
-  assert.equal(await hostOptions.authorizeBeforeSpawn(terminalModel), true);
-  assert.deepEqual(diagnostics, []);
+  assert.equal(scenario.hostOptions.model, scenario.primary);
+  assert.deepEqual(scenario.hostOptions.fallbackModels, scenario.fallback);
+  assert.equal(scenario.hostOptions.terminalDefaultModel, terminalModel);
+  assert.equal(scenario.hostOptions.independentTerminalModel, terminalModel);
+  assert.equal(await scenario.hostOptions.authorizeBeforeSpawn(terminalModel), true);
+  assert.equal(scenario.persistCalls[0]?.ownerConfigurationExplicitlyConfigured, true);
+  assert.deepEqual(scenario.diagnostics, []);
+});
+
+test('off-mode opt-in cannot independently authorize a terminal without a valid explicit-owner signal', async () => {
+  for (const ownerFlag of [undefined, 'false', 'owner-configured']) {
+    const scenario = offModeTerminalFixture({
+      terminalModel: 'gemini-4-neon-high',
+      ownerFlag,
+      probeAvailable: true,
+    });
+    const result = await runRoutingReview(scenario.fixture.args);
+
+    assert.equal(result.status, 'success', String(ownerFlag));
+    assert.equal(scenario.hostOptions.model, scenario.primary);
+    assert.deepEqual(scenario.hostOptions.fallbackModels, scenario.fallback);
+    assert.equal(Object.hasOwn(scenario.hostOptions, 'terminalDefaultModel'), false);
+    assert.equal(scenario.probeCalls.length, 0);
+    assert.equal(scenario.persistCalls.length, 0);
+    assert.deepEqual(scenario.diagnostics, [
+      'OCR_TERMINAL_MODEL_SKIPPED reason=owner_configuration_missing',
+    ]);
+  }
+});
+
+test('off-mode terminal config must match the run-bound route while certified models remain usable', async () => {
+  const scenario = offModeTerminalFixture({
+    terminalModel: 'gemini-4-neon-high',
+    configuredModel: 'another-terminal-model',
+    ownerFlag: 'true',
+    probeAvailable: true,
+  });
+  const result = await runRoutingReview(scenario.fixture.args);
+
+  assert.equal(result.status, 'success');
+  assert.equal(scenario.hostOptions.model, scenario.primary);
+  assert.deepEqual(scenario.hostOptions.fallbackModels, scenario.fallback);
+  assert.equal(Object.hasOwn(scenario.hostOptions, 'terminalDefaultModel'), false);
+  assert.equal(scenario.probeCalls.length, 0);
+  assert.equal(scenario.persistCalls.length, 0);
+  assert.deepEqual(scenario.diagnostics, [
+    'OCR_TERMINAL_MODEL_SKIPPED reason=configuration_mismatch',
+  ]);
 });

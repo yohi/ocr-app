@@ -23,6 +23,7 @@ jobs:
       OCR_REVIEW_MODEL_CATALOG_SHA256: ${{ vars.OCR_REVIEW_MODEL_CATALOG_SHA256 || '' }}
       # One configured terminal model, captured in the run-bound route before execution.
       OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL || 'gemini-3.8-flash-medium' }}
+      OCR_LLM_MODEL_EXPLICITLY_CONFIGURED: ${{ vars.OCR_LLM_MODEL != '' }}
       # Human Owner selected agy 1.5.8. Never silently return to 1.5.1.
       OCR_AGY_158_ENABLE: 'true'
       # Keep the certified CLI binary immutable throughout the review and audit lifecycle.
@@ -712,14 +713,14 @@ jobs:
             const revalidated = revalidateRoutingExecutionContext({ context: readRoutingExecutionContext({ runTemp: process.env.RUNNER_TEMP, expectedBinding: runBinding }),
               expectedBinding: runBinding, trustedInputs, repoIdentity: { repo_id: repositoryId, full_name: process.env.TARGET_REPO }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
             let auditBundle = revalidated.certifiedBundle;
-            if (globalOptIn && attempts.some(event => event.model === route.terminal_model_id) &&
-                fs.existsSync(directory + '/terminal-authorization.json')) {
-              const { readTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
-              const proof = readTerminalAuthorization({ runTemp: process.env.RUNNER_TEMP, binding: runBinding,
+            if (globalOptIn) {
+              const { readAttemptedTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
+              const proof = readAttemptedTerminalAuthorization({ attempts, runTemp: process.env.RUNNER_TEMP, binding: runBinding,
                 route, model: process.env.OCR_LLM_MODEL, cliIdentity: cli,
                 repoIdentity: { repo_id: repositoryId, full_name: process.env.TARGET_REPO },
+                ownerConfigurationExplicitlyConfigured: process.env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED === 'true',
                 catalog, evidence: revalidated.certifiedBundle.evidence });
-              auditBundle = { ...auditBundle, terminalAuthorization: proof };
+              if (proof) auditBundle = { ...auditBundle, terminalAuthorization: proof };
             }
             auditStage = 'FINALIZE_RECORD';
             const record = finalizeRoutingAudit({ decision, attempts, reviewResult: result,
@@ -831,16 +832,15 @@ jobs:
             if (globalOptIn && needsModel) {
               const { readSelectedReviewRoute } = await import('./self-repo/.github/workflows/scripts/prepare-review-routing.mjs');
               const { validateRoutingAttempts } = await import('./self-repo/.github/workflows/scripts/ocr-routing-audit.mjs');
+              const { readAttemptedTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
               const route = readSelectedReviewRoute({ runBinding: binding, runTemp });
               let auditBundle = checked.certifiedBundle;
-              if (attempts.some(event => event.model === route.terminal_model_id) &&
-                  fs.existsSync(runTemp + '/ocr-routing/terminal-authorization.json')) {
-                const { readTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
-                const proof = readTerminalAuthorization({ runTemp, binding, route, model: process.env.OCR_LLM_MODEL,
-                  cliIdentity: cli, repoIdentity: { repo_id: repo.id, full_name: repo.full_name },
-                  catalog, evidence: checked.certifiedBundle.evidence });
-                auditBundle = { ...auditBundle, terminalAuthorization: proof };
-              }
+              const proof = readAttemptedTerminalAuthorization({ attempts, runTemp, binding, route,
+                model: process.env.OCR_LLM_MODEL, cliIdentity: cli,
+                repoIdentity: { repo_id: repo.id, full_name: repo.full_name },
+                ownerConfigurationExplicitlyConfigured: process.env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED === 'true',
+                catalog, evidence: checked.certifiedBundle.evidence });
+              if (proof) auditBundle = { ...auditBundle, terminalAuthorization: proof };
               validateRoutingAttempts({ attempts, selectedRoute: route, certifiedBundle: auditBundle });
             }
             authorized = true;
