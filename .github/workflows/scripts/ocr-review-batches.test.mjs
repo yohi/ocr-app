@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
+import * as batchModule from './ocr-review-batches.mjs';
+import { extractChangeRecords, parseReviewDiff } from './ocr-diff-files.mjs';
+
+const {
   groupFilesIntoBatches, mergeBatchResults, allFilesCovered, splitDiffByHunks,
-} from './ocr-review-batches.mjs';
-import { parseReviewDiff } from './ocr-diff-files.mjs';
+} = batchModule;
 
 test('related files stay in one batch and every changed line is preserved', () => {
   const files = ['a.mjs', 'b.mjs', 'c.mjs'];
@@ -13,6 +15,19 @@ test('related files stay in one batch and every changed line is preserved', () =
   assert.equal(batches.length, 2);
   assert.deepEqual(batches[0].files.sort(), ['a.mjs', 'b.mjs']);
   assert.equal(batches.reduce((n, b) => n + b.diff.length, 0), 901);
+});
+
+test('related-file components do not get split around an unrelated earlier file', () => {
+  const files = ['a.mjs', 'b.mjs', 'c.mjs'];
+  const diffByFile = Object.fromEntries(files.map(file => [file, `diff:${file}`]));
+  const { batches } = groupFilesIntoBatches({
+    files,
+    diffByFile,
+    relations: [{ from: 'b.mjs', to: 'c.mjs' }],
+    limits: { maxDiffChars: 100, maxFilesPerBatch: 2 },
+  });
+
+  assert.deepEqual(batches.map(batch => batch.files), [['a.mjs'], ['b.mjs', 'c.mjs']]);
 });
 
 test('batched file diffs retain boundaries when neither diff has a trailing newline', () => {
@@ -156,4 +171,78 @@ test('allFilesCovered requires every expected file in some batch', () => {
   const batches = [{ files: ['a.mjs'], diff: '' }];
   assert.equal(allFilesCovered({ batches, expectedPaths: ['a.mjs'] }), true);
   assert.equal(allFilesCovered({ batches, expectedPaths: ['a.mjs', 'b.mjs'] }), false);
+});
+
+test('verifyChangeCoverage exports the P0 record coverage contract', () => {
+  assert.equal(typeof batchModule.verifyChangeCoverage, 'function');
+});
+
+test('verifyChangeCoverage detects missing, unexpected, and duplicate diff records', {
+  skip: typeof batchModule.verifyChangeCoverage !== 'function',
+}, () => {
+  const snapshots = {
+    baseTipSha: 'd'.repeat(40),
+    mergeBaseSha: 'b'.repeat(40),
+    headSha: 'a'.repeat(40),
+  };
+  const completeDiff = [
+    'diff --git a/a.js b/a.js',
+    '--- a/a.js',
+    '+++ b/a.js',
+    '@@ -1 +1 @@',
+    '-before',
+    '+after',
+  ].join('\n');
+  const expectedRecords = extractChangeRecords({ diff: completeDiff, snapshots }).records;
+  const complete = batchModule.verifyChangeCoverage({
+    expectedRecords,
+    batches: [{ diff: completeDiff, recordIds: expectedRecords.map(record => record.id) }],
+  });
+  assert.deepEqual(complete, {
+    complete: true,
+    missing: [],
+    unexpected: [],
+    duplicate: [],
+  });
+
+  const wrongFileScope = batchModule.verifyChangeCoverage({
+    expectedRecords,
+    batches: [{
+      files: ['b.js'],
+      diff: completeDiff,
+      recordIds: expectedRecords.map(record => record.id),
+    }],
+  });
+  assert.equal(wrongFileScope.complete, false);
+  assert.equal(wrongFileScope.unexpected.length > 0, true);
+
+  const partial = batchModule.verifyChangeCoverage({
+    expectedRecords,
+    batches: [{
+      diff: completeDiff.split('\n').filter(line => line !== '+after').join('\n'),
+      recordIds: [expectedRecords[0].id],
+    }],
+  });
+  assert.equal(partial.complete, false);
+  assert.equal(partial.missing.length, 1);
+
+  const duplicate = batchModule.verifyChangeCoverage({
+    expectedRecords,
+    batches: [
+      { diff: completeDiff, recordIds: expectedRecords.map(record => record.id) },
+      { diff: completeDiff, recordIds: expectedRecords.map(record => record.id) },
+    ],
+  });
+  assert.equal(duplicate.complete, false);
+  assert.equal(duplicate.duplicate.length, expectedRecords.length);
+
+  const unexpected = batchModule.verifyChangeCoverage({
+    expectedRecords,
+    batches: [{
+      diff: `${completeDiff}\n+unexpected-change`,
+      recordIds: expectedRecords.map(record => record.id),
+    }],
+  });
+  assert.equal(unexpected.complete, false);
+  assert.equal(unexpected.unexpected.length > 0, true);
 });

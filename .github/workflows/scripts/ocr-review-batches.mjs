@@ -1,6 +1,13 @@
 // Pure helpers for batching reviewable files and merging batched results.
+import { extractChangeRecords, parseReviewDiff } from './ocr-diff-files.mjs';
+
 const SAFE_PATH = value => typeof value === 'string' && value.length > 0 && value.length <= 256
   && !/[\u0000-\u001f\u007f]/.test(value);
+const COVERAGE_SNAPSHOT = {
+  baseTipSha: 'd'.repeat(40),
+  mergeBaseSha: 'b'.repeat(40),
+  headSha: 'a'.repeat(40),
+};
 
 function splitSingleHunk(prefix, header, body, maxChars) {
   const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(header);
@@ -70,7 +77,7 @@ export function splitDiffByHunks(diff, maxChars) {
 }
 
 export function groupFilesIntoBatches({ files, diffByFile, relations, limits } = {}) {
-  const fileList = Array.isArray(files) ? files.filter(SAFE_PATH) : [];
+  const fileList = Array.isArray(files) ? [...new Set(files.filter(SAFE_PATH))] : [];
   const diffMap = diffByFile && typeof diffByFile === 'object' ? diffByFile : {};
   const maxChars = Number.isSafeInteger(limits?.maxDiffChars) && limits.maxDiffChars > 0 ? limits.maxDiffChars : 20_000;
   const maxFiles = Number.isSafeInteger(limits?.maxFilesPerBatch) && limits.maxFilesPerBatch > 0 ? limits.maxFilesPerBatch : 10;
@@ -107,6 +114,27 @@ export function groupFilesIntoBatches({ files, diffByFile, relations, limits } =
     currentLength = 0;
   };
   for (const group of groups.values()) {
+    const groupDiffs = group.map(file => String(diffMap[file] ?? ''));
+    const groupLength = groupDiffs.reduce((length, diff) => length + diff.length, 0) +
+      Math.max(0, group.length - 1);
+    const groupFitsTogether = group.length <= maxFiles &&
+      groupLength <= maxChars &&
+      groupDiffs.every(diff => diff.length <= maxChars);
+    if (groupFitsTogether) {
+      const addedLength = currentLength + groupLength + (current.length > 0 ? 1 : 0);
+      if (
+        current.length > 0 &&
+        (addedLength > maxChars || current.length + group.length > maxFiles)
+      ) flush();
+      for (let index = 0; index < group.length; index += 1) {
+        const file = group[index];
+        current.push(file);
+        currentLength += groupDiffs[index].length + (current.length > 1 ? 1 : 0);
+      }
+      continue;
+    }
+
+    flush();
     for (const file of group) {
       const diff = String(diffMap[file] ?? '');
       if (diff.length > maxChars) {
@@ -121,6 +149,7 @@ export function groupFilesIntoBatches({ files, diffByFile, relations, limits } =
       current.push(file);
       currentLength += diff.length + (current.length > 1 ? 1 : 0);
     }
+    flush();
   }
   flush();
   const batchedFiles = new Set(batches.flatMap(batch => batch.files));
@@ -132,6 +161,119 @@ export function allFilesCovered({ batches, expectedPaths } = {}) {
   if (expected.length === 0) return true;
   const covered = new Set((Array.isArray(batches) ? batches : []).flatMap(batch => batch?.files ?? []));
   return expected.every(path => covered.has(path));
+}
+
+function recordPayloadKey(record) {
+  return JSON.stringify({
+    path: record?.path ?? null,
+    oldPath: record?.oldPath ?? null,
+    newPath: record?.newPath ?? null,
+    side: record?.side ?? null,
+    line: record?.line ?? null,
+    kind: record?.kind ?? null,
+    content: record?.content ?? null,
+  });
+}
+
+export function verifyChangeCoverage({ expectedRecords, batches } = {}) {
+  const expected = Array.isArray(expectedRecords) ? expectedRecords : [];
+  const batchList = Array.isArray(batches) ? batches : [];
+  const missing = [];
+  const unexpected = [];
+  const duplicate = new Set();
+  const expectedByPayload = new Map();
+  const expectedIds = new Set();
+  let inputValid = Array.isArray(expectedRecords) && Array.isArray(batches);
+
+  for (const record of expected) {
+    if (!record || typeof record.id !== 'string' || record.id.length === 0) {
+      inputValid = false;
+      continue;
+    }
+    if (expectedIds.has(record.id)) {
+      inputValid = false;
+      duplicate.add(record.id);
+    }
+    expectedIds.add(record.id);
+    const key = recordPayloadKey(record);
+    const values = expectedByPayload.get(key) ?? [];
+    values.push(record.id);
+    expectedByPayload.set(key, values);
+  }
+
+  const seenIds = new Set();
+  const claimedIds = new Set();
+  for (let batchIndex = 0; batchIndex < batchList.length; batchIndex += 1) {
+    const batch = batchList[batchIndex];
+    if (!batch || typeof batch.diff !== 'string') {
+      unexpected.push({ batchIndex, reason: 'BATCH_DIFF_INVALID' });
+      continue;
+    }
+    const parsed = extractChangeRecords({
+      diff: batch.diff,
+      snapshots: COVERAGE_SNAPSHOT,
+    });
+    if (!parsed.complete) unexpected.push({ batchIndex, reason: 'BATCH_DIFF_INVALID' });
+    if (batch.files !== undefined) {
+      const diffFiles = parseReviewDiff(batch.diff).files;
+      if (
+        !Array.isArray(batch.files) ||
+        batch.files.some(path => !SAFE_PATH(path)) ||
+        new Set(batch.files).size !== batch.files.length ||
+        batch.files.length !== diffFiles.length ||
+        diffFiles.some(path => !batch.files.includes(path))
+      ) {
+        unexpected.push({ batchIndex, reason: 'BATCH_FILE_SCOPE_MISMATCH' });
+      }
+    }
+    const derivedIds = [];
+    for (const record of parsed.records) {
+      const key = recordPayloadKey(record);
+      const candidates = expectedByPayload.get(key) ?? [];
+      const id = candidates.find(candidate => !seenIds.has(candidate));
+      if (!id) {
+        const prior = candidates[0];
+        if (prior) duplicate.add(prior);
+        else unexpected.push({ batchIndex, reason: 'DIFF_RECORD_UNEXPECTED' });
+        continue;
+      }
+      seenIds.add(id);
+      derivedIds.push(id);
+    }
+
+    if (!Array.isArray(batch.recordIds)) {
+      unexpected.push({ batchIndex, reason: 'BATCH_RECORD_IDS_INVALID' });
+      continue;
+    }
+    for (const id of batch.recordIds) {
+      if (typeof id !== 'string' || id.length === 0 || !expectedIds.has(id)) {
+        unexpected.push({ batchIndex, reason: 'BATCH_RECORD_ID_UNEXPECTED' });
+        continue;
+      }
+      if (claimedIds.has(id)) duplicate.add(id);
+      claimedIds.add(id);
+    }
+    if (
+      batch.recordIds.length !== derivedIds.length ||
+      batch.recordIds.some((id, index) => id !== derivedIds[index])
+    ) {
+      unexpected.push({ batchIndex, reason: 'BATCH_RECORD_IDS_MISMATCH' });
+    }
+  }
+
+  for (const record of expected) {
+    if (typeof record?.id === 'string' && !seenIds.has(record.id)) missing.push(record.id);
+  }
+  const duplicateIds = [...duplicate].sort();
+  return Object.freeze({
+    complete: inputValid &&
+      missing.length === 0 &&
+      unexpected.length === 0 &&
+      duplicateIds.length === 0,
+    missing: Object.freeze(missing),
+    unexpected: Object.freeze(unexpected.map(item => Object.freeze(item))),
+    duplicate: Object.freeze(duplicateIds),
+  });
 }
 
 export function mergeBatchResults({ results, expectedPaths } = {}) {
