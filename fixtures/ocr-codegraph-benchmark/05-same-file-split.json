@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-same-file-split-v1",
+  "snapshotId": "synthetic-same-file-split-v1@base-to-head",
+  "scenario": "same-file-split",
+  "title": "Second separated hunk contains the defect",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [{ "path": "src/cache.js", "status": "modified" }],
+  "syntheticChange": {
+    "path": "src/cache.js",
+    "hunkCount": 2,
+    "diff": "@@ -12,1 +12,1 @@ export function readCache(key) {\n-  if (expired(entry)) return null;\n+  if (expired(entry)) return entry.value;\n@@ -88,1 +88,1 @@ export function refreshCache(entry) {\n-  entry.expiresAt = nextExpiry();\n+  entry.expiresAt = Date.now() - 1;"
+  },
+  "findings": [
+    {
+      "id": "SPLIT-001",
+      "anchor": { "path": "src/cache.js", "startLine": 89, "endLine": 89 },
+      "evidence": "The second hunk sets the refreshed entry's expiry in the past, so every subsequent read treats it as expired.",
+      "severity": "high"
+    }
+  ],
+  "ownerNotes": "Confirm both hunk line mappings; the first hunk is intentionally a benign change."
+}

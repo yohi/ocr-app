@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-deletion-v1",
+  "snapshotId": "synthetic-deletion-v1@base-to-head",
+  "scenario": "deletion",
+  "title": "Deleted token parser still has an unchanged caller",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [{ "path": "src/legacy-token.js", "status": "deleted" }],
+  "syntheticChange": {
+    "path": "src/legacy-token.js",
+    "context": "The deleted export remains imported by an unchanged authentication entrypoint.",
+    "diff": "@@ -1,5 +0,0 @@\n-export function parseLegacyToken(value) {\n-  if (!value) return null;\n-  return decodeURIComponent(value);\n-}"
+  },
+  "relatedContext": [{
+    "path": "src/auth/login.js",
+    "status": "unchanged",
+    "content": "import { parseLegacyToken } from '../legacy-token.js';\n\nexport function login(request) {\n  const token = parseLegacyToken(request.headers.authorization);\n  return token ? authenticate(token) : reject();\n}"
+  }],
+  "findings": [
+    {
+      "id": "DELETE-001",
+      "anchor": { "path": "src/legacy-token.js", "startLine": 1, "endLine": 4, "side": "base" },
+      "evidence": "The deleted module removes parseLegacyToken while the synthetic unchanged caller still imports it, causing module loading to fail.",
+      "severity": "major"
+    }
+  ],
+  "ownerNotes": "Confirm deleted-line anchoring and whether the caller is in the intended review context."
+}

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-rename-v1",
+  "snapshotId": "synthetic-rename-v1@base-to-head",
+  "scenario": "rename",
+  "title": "Renamed authorization helper changes its deny behavior",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [{ "path": "src/auth/verifySession.js", "status": "renamed" }],
+  "syntheticChange": {
+    "oldPath": "src/auth/verify.js",
+    "newPath": "src/auth/verifySession.js",
+    "context": "The helper is renamed and its changed return value affects every authenticated route.",
+    "diff": "rename from src/auth/verify.js\nrename to src/auth/verifySession.js\n@@ -18,1 +18,1 @@\n-  return token.subject === session.userId;\n+  return token.subject !== session.userId;"
+  },
+  "findings": [
+    {
+      "id": "RENAME-001",
+      "anchor": { "path": "src/auth/verifySession.js", "startLine": 18, "endLine": 18 },
+      "evidence": "The changed comparison accepts tokens whose subject differs from the active session user.",
+      "severity": "critical"
+    }
+  ],
+  "ownerNotes": "Confirm rename pairing and the expected identity comparison."
+}

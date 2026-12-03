@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-authorization-regression-v1",
+  "snapshotId": "synthetic-authorization-regression-v1@base-to-head",
+  "scenario": "authorization-regression",
+  "title": "Changed permission check trusts a client-controlled flag",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [{ "path": "src/admin/authorize.js", "status": "modified" }],
+  "syntheticChange": {
+    "path": "src/admin/authorize.js",
+    "diff": "@@ -22,1 +22,1 @@ export function canManage(user, request) {\n-  return user.roles.includes('admin');\n+  return request.body.isAdmin === true;"
+  },
+  "findings": [
+    {
+      "id": "AUTH-001",
+      "anchor": { "path": "src/admin/authorize.js", "startLine": 22, "endLine": 22 },
+      "evidence": "The changed authorization decision trusts a request-body flag controlled by the caller instead of the authenticated user's roles.",
+      "severity": "critical"
+    }
+  ],
+  "ownerNotes": "Confirm the request-body trust boundary and whether an upstream trusted rewrite exists."
+}

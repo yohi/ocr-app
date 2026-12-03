@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-related-test-contract-v1",
+  "snapshotId": "synthetic-related-test-contract-v1@base-to-head",
+  "scenario": "related-test-contract",
+  "title": "Changed empty-input behavior contradicts the related test contract",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [{ "path": "src/parse-list.js", "status": "modified" }],
+  "syntheticChange": {
+    "path": "src/parse-list.js",
+    "relatedTest": "test/parse-list.test.js asserts an empty input returns an empty list.",
+    "diff": "@@ -4,1 +4,1 @@ export function parseList(value) {\n-  if (value === '') return [];\n+  if (value === '') return [undefined];"
+  },
+  "relatedContext": [{
+    "path": "test/parse-list.test.js",
+    "status": "unchanged",
+    "content": "test('empty input returns no items', () => {\n  assert.deepEqual(parseList(''), []);\n});"
+  }],
+  "findings": [
+    {
+      "id": "TEST-001",
+      "anchor": { "path": "src/parse-list.js", "startLine": 4, "endLine": 4 },
+      "evidence": "The changed empty-input branch returns a one-element array containing undefined, contradicting the unchanged test contract.",
+      "severity": "medium"
+    }
+  ],
+  "ownerNotes": "Confirm that the related test represents the intended contract and is not itself stale."
+}

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-long-function-v1",
+  "snapshotId": "synthetic-long-function-v1@base-to-head",
+  "scenario": "long-function",
+  "title": "Changed guard inside a long invoice calculation",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [{ "path": "src/invoice.js", "status": "modified" }],
+  "syntheticChange": {
+    "path": "src/invoice.js",
+    "context": "A 130-line calculateInvoice function validates rows, computes tax, applies discounts, and emits totals.",
+    "diff": "@@ -71,6 +71,7 @@ function calculateInvoice(rows, options) {\n   for (const row of rows) {\n-    if (row.quantity <= 0) continue;\n+    if (row.quantity > 0) continue;\n     subtotal += row.price * row.quantity;\n   }"
+  },
+  "findings": [
+    {
+      "id": "LONG-001",
+      "anchor": { "path": "src/invoice.js", "startLine": 73, "endLine": 73 },
+      "evidence": "The changed predicate skips every positive-quantity row, so normal invoice items are omitted from subtotal.",
+      "severity": "high"
+    }
+  ],
+  "ownerNotes": "Confirm the expected quantity predicate and whether zero/negative quantities are handled elsewhere."
+}

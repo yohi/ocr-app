@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-normal-control-v1",
+  "snapshotId": "synthetic-normal-control-v1@base-to-head",
+  "scenario": "normal-control",
+  "title": "Benign formatting and naming cleanup",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [{ "path": "src/format.js", "status": "modified" }],
+  "syntheticChange": {
+    "path": "src/format.js",
+    "diff": "@@ -3,2 +3,2 @@\n-export function format_name(value) {\n-  return String(value).trim();\n+export function formatName(value) {\n+  return String(value).trim();"
+  },
+  "findings": [],
+  "ownerNotes": "Confirm this is a behavior-preserving control and that no callers depend on the old export."
+}
