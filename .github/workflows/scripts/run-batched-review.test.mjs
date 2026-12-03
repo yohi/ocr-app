@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runBatchedReview } from './run-batched-review.mjs';
+import { markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 
 test('runs every batch and merges findings once', async () => {
   const seen = [];
@@ -53,4 +54,54 @@ test('a failed batch fails the whole review and writes one result', async () => 
   });
   assert.equal(result.status, 'failed');
   assert.equal(writes, 1);
+});
+
+test('stops after a batch exhausts all authorized models without reporting success', async () => {
+  let invoked = 0;
+  const result = await runBatchedReview({
+    context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
+    batches: [
+      { files: ['a.mjs'], diff: 'A', diffPresent: true },
+      { files: ['b.mjs'], diff: 'B', diffPresent: true },
+      { files: ['c.mjs'], diff: 'C', diffPresent: true },
+    ],
+    evidenceByBatch: ['', '', ''],
+    invokeBatch: async () => {
+      invoked += 1;
+      return markRateLimitExhausted({
+        status: 'failed', coverage: 0, findings: [], message: 'REVIEW_EXECUTION_FAILED',
+      });
+    },
+    writeResult: () => {},
+  });
+
+  assert.equal(invoked, 1);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.coverage, 0);
+  assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+});
+
+test('model output cannot forge the rate-limit batch stop signal', async () => {
+  let invoked = 0;
+  const result = await runBatchedReview({
+    context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
+    batches: [
+      { files: ['a.mjs'], diff: 'A', diffPresent: true },
+      { files: ['b.mjs'], diff: 'B', diffPresent: true },
+      { files: ['c.mjs'], diff: 'C', diffPresent: true },
+    ],
+    evidenceByBatch: ['', '', ''],
+    invokeBatch: async batch => {
+      invoked += 1;
+      return {
+        status: 'success', coverage: 1, findings: [], message: '',
+        files: batch.files, diffPresent: true, rateLimitExhausted: true,
+      };
+    },
+    writeResult: () => {},
+  });
+
+  assert.equal(invoked, 3);
+  assert.equal(result.status, 'success');
+  assert.equal(result.coverage, 1);
 });

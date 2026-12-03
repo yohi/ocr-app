@@ -93,9 +93,20 @@ test('Host step logs the model used by every attempt', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /parseModelAttemptDiagnostic, parseAgyErrorDiagnostic/);
   assert.match(host, /const modelAttempt = parseModelAttemptDiagnostic\(line\)/);
-  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt\) return;/);
+  assert.match(host, /parseTerminalModelDiagnostic/);
+  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !terminalModel\) return;/);
   assert.match(host, /console\.error\(line\)/);
   assert.doesNotMatch(host, /HOST_MODEL_ATTEMPT=/);
+});
+
+test('unapproved terminal skip records only a fixed status in the routing summary', () => {
+  const host = step('Run Antigravity review host');
+  const finalize = step('Finalize routing audit');
+  assert.match(host, /parseTerminalModelDiagnostic/);
+  assert.match(host, /const terminalModel = parseTerminalModelDiagnostic\(line\)/);
+  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !terminalModel\) return;/);
+  assert.match(host, /TERMINAL_MODEL_STATUS=not_approved/);
+  assert.match(finalize, /terminal_model_status: process\.env\.TERMINAL_MODEL_STATUS \?\? null/);
 });
 
 test('off-mode attempt logging gets trusted IDs from the optional model catalog', () => {

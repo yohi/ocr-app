@@ -357,7 +357,7 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const context = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             let groupFilesIntoBatches = null;
             let runBatchedReview = null;
@@ -511,10 +511,13 @@ jobs:
                     const diagnostic = parseHostDiagnostic(line);
                     const agy = parseAgyErrorDiagnostic(line);
                     const modelAttempt = parseModelAttemptDiagnostic(line);
-                    if (!diagnostic && !agy && !modelAttempt) return;
+                    const terminalModel = parseTerminalModelDiagnostic(line);
+                    if (!diagnostic && !agy && !modelAttempt && !terminalModel) return;
                     console.error(line);
                     try {
-                      if (agy) {
+                      if (terminalModel) {
+                        fs.appendFileSync(process.env.GITHUB_ENV, 'TERMINAL_MODEL_STATUS=not_approved\n');
+                      } else if (agy) {
                         fs.appendFileSync(process.env.GITHUB_ENV, `HOST_AGY_DIAGNOSTIC=${line}\n`);
                       } else if (diagnostic) {
                         fs.appendFileSync(process.env.GITHUB_ENV, [
@@ -700,6 +703,7 @@ jobs:
             auditStage = 'LOG_SUMMARY';
             console.log(`OCR_ROUTING_SUMMARY ${JSON.stringify({
               ...createRoutingLogSummary(record),
+              terminal_model_status: process.env.TERMINAL_MODEL_STATUS ?? null,
               opencodereview_version_expected: process.env.OPENCODEREVIEW_VERSION_EXPECTED ?? null,
               opencodereview_version_actual: process.env.OPENCODEREVIEW_VERSION_ACTUAL ?? null,
               opencodereview_version_matches: process.env.OPENCODEREVIEW_VERSION_MATCH === 'true',

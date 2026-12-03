@@ -79,6 +79,12 @@ export function parseModelAttemptDiagnostic(line) {
   return { model: match[1], attempt: match[2], phase: 'start' };
 }
 
+export function parseTerminalModelDiagnostic(line) {
+  return line === 'OCR_TERMINAL_MODEL_SKIPPED reason=not_approved'
+    ? { status: 'skipped', reason: 'not_approved' }
+    : null;
+}
+
 export function safeHostFailureCode(value) {
   if (typeof value === 'string' && value.length <= 2000 && /<truncated\s+\d+\s+bytes>/i.test(value)) {
     return 'REVIEW_INPUT_INCOMPLETE';

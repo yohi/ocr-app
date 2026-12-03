@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   parseAuditDiagnostic, parseHostDiagnostic, parseAgyErrorDiagnostic, publicFailureDiagnosticFromEnv,
   safeHostFailureCode, formatModelAttemptDiagnostic, parseModelAttemptDiagnostic,
+  parseTerminalModelDiagnostic,
 } from './ocr-public-failure.mjs';
 
 test('preparation failure takes precedence over later host and audit consequences', () => {
@@ -91,6 +92,18 @@ test('diagnostic parsers reject secret-bearing or malformed messages', () => {
   });
   assert.equal(detail, null);
   assert.equal(safeHostFailureCode(injection), 'REVIEW_EXECUTION_FAILED');
+});
+
+test('terminal model diagnostic accepts only the fixed skip reason', () => {
+  const line = 'OCR_TERMINAL_MODEL_SKIPPED reason=not_approved';
+  assert.deepEqual(parseTerminalModelDiagnostic(line), { status: 'skipped', reason: 'not_approved' });
+  for (const invalid of [
+    `${line} model=attacker-controlled`,
+    line.replace('not_approved', 'revoked'),
+    'OCR_TERMINAL_MODEL_SKIPPED reason=not_approved\nBearer ghp_SECRET',
+  ]) {
+    assert.equal(parseTerminalModelDiagnostic(invalid), null);
+  }
 });
 
 test('fixed code and stage allowlists cannot publish arbitrary text', () => {

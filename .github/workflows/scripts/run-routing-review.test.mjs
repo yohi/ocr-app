@@ -610,6 +610,39 @@ test('off-mode Decision LLM route remains usable after owner expiry while enforc
   assert.deepEqual(blocked.calls, []);
 });
 
+test('off-mode opt-in skips an unapproved terminal before calling Host', async () => {
+  const primary = pendingCatalog.strategies.deep.preferred_model_id;
+  const fallback = pendingCatalog.models.find(item => item.model_id === primary).allowed_fallbacks;
+  const terminalModel = 'unknown-terminal-model';
+  const diagnostics = [];
+  let hostOptions;
+  const fixture = input({
+    env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true',
+      TARGET_REPO_PATH: '/tmp/repo', OCR_LLM_MODEL: terminalModel },
+    readRoute: async () => ({ selected_model_id: primary, selected_strategy: 'deep',
+      fallback_models: fallback, terminal_model_id: terminalModel, reviewable_file_count: 1, status: 'prepared' }),
+    readExecutionContext: async () => ({}),
+    fetchCurrentAuthorization: async () => ({ registry: { schema_version: '1', approvals: [], activations: [],
+      revoked_refs: [] }, operationalDossiers: {} }),
+    revalidateExecutionContext: async () => ({ certifiedBundle: { catalog: pendingCatalog,
+      evidence: pinnedEvidence() } }),
+    readInstalledCliIdentity: async () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
+    trustedInputs: { catalog: pendingCatalog, index: pinnedIndex, readEvidence: readPinnedEvidence },
+    resolveModels: undefined,
+    onDiagnostic: line => diagnostics.push(line),
+    runHost: async options => { hostOptions = options; return { status: 'success' }; },
+    now: () => '2028-01-01T00:00:00.000Z',
+  });
+
+  const result = await runRoutingReview(fixture.args);
+
+  assert.equal(result.status, 'success');
+  assert.equal(hostOptions.model, primary);
+  assert.deepEqual(hostOptions.fallbackModels, fallback);
+  assert.equal(Object.hasOwn(hostOptions, 'terminalDefaultModel'), false);
+  assert.deepEqual(diagnostics, ['OCR_TERMINAL_MODEL_SKIPPED reason=not_approved']);
+});
+
 
 test('off-mode execution denies a newly revoked model before CLI spawn', async () => {
   const pinnedCatalog = pendingCatalog;
