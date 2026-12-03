@@ -86,13 +86,15 @@ export function parseTerminalModelDiagnostic(line) {
 }
 
 export function formatOcrReviewFailureSummary({
-  status, rateLimitExhausted, terminalModelSkipped, coverageIncomplete,
+  status, rateLimitExhausted, rateLimitBatchStopped, terminalModelSkipped, coverageIncomplete,
 } = {}) {
   if (status !== 'failed') return null;
   return [
     'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。',
     rateLimitExhausted === true
-      ? '許可済み候補がすべてレート制限となり、後続バッチを停止しました。'
+      ? rateLimitBatchStopped === true
+        ? '許可済み候補がすべてレート制限となり、後続バッチを停止しました。'
+        : '許可済み候補がすべてレート制限となりました。'
       : '',
     terminalModelSkipped === true
       ? '未承認の最終フォールバックはスキップされました。'

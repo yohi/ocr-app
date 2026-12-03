@@ -242,13 +242,24 @@ test('formats OCR review failure summary from fixed facts only', () => {
   assert.equal(format({
     status: 'failed',
     rateLimitExhausted: true,
+    rateLimitBatchStopped: true,
     terminalModelSkipped: true,
     coverageIncomplete: true,
   }), 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。許可済み候補がすべてレート制限となり、後続バッチを停止しました。未承認の最終フォールバックはスキップされました。レビュー範囲は未完了です。');
   assert.equal(format({ status: 'failed' }), 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。');
   assert.equal(format({
+    status: 'failed',
+    rateLimitExhausted: true,
+    rateLimitBatchStopped: false,
+  }), 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。許可済み候補がすべてレート制限となりました。');
+  assert.equal(format({
+    status: 'failed',
+    rateLimitBatchStopped: true,
+  }), 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。');
+  assert.equal(format({
     status: 'success',
     rateLimitExhausted: true,
+    rateLimitBatchStopped: true,
     terminalModelSkipped: true,
     coverageIncomplete: true,
   }), null);
@@ -256,6 +267,7 @@ test('formats OCR review failure summary from fixed facts only', () => {
   const hostileFacts = format({
     status: 'failed',
     rateLimitExhausted: 'true\nmodel=private-model',
+    rateLimitBatchStopped: 'true\nprovider response',
     terminalModelSkipped: 'not_approved Bearer ghp_PRIVATE',
     coverageIncomplete: 'true\nprovider response',
   });

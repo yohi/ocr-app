@@ -446,6 +446,7 @@ jobs:
             const repoIdentity = !routingEnabled ? null : { repo_id: Number(execFileSync('gh', ['api', `repos/${process.env.TARGET_REPO}`, '--jq', '.id'], commandOptions).trim()), full_name: process.env.TARGET_REPO };
             let attemptRecorder = null;
             let rateLimitExhausted = false;
+            let rateLimitBatchStopped = false;
             let terminalModelSkipped = false;
             const runBatches = runBatchedReview
               ? options => runBatchedReview(options)
@@ -536,9 +537,12 @@ jobs:
                   },
                 });
               },
-              onRateLimitExhausted: () => {
+              onRateLimitExhausted: ({ remainingBatches }) => {
                 rateLimitExhausted = true;
-                try { fs.appendFileSync(process.env.GITHUB_ENV, 'RATE_LIMIT_BATCH_STOPPED=true\n'); } catch {}
+                if (remainingBatches > 0) {
+                  rateLimitBatchStopped = true;
+                  try { fs.appendFileSync(process.env.GITHUB_ENV, 'RATE_LIMIT_BATCH_STOPPED=true\n'); } catch {}
+                }
               },
               writeResult: async value => fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(value)),
             });
@@ -547,6 +551,7 @@ jobs:
             const failureSummary = formatOcrReviewFailureSummary({
               status: result.status,
               rateLimitExhausted,
+              rateLimitBatchStopped,
               terminalModelSkipped,
               coverageIncomplete: result.message === 'BATCH_REVIEW_INCOMPLETE',
             });

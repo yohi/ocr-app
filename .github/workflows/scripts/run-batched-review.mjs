@@ -22,7 +22,10 @@ export async function runBatchedReview({
         diffPresent: batch?.diffPresent === true,
       });
       if (isRateLimitExhausted(result)) {
-        if (typeof onRateLimitExhausted === 'function') onRateLimitExhausted();
+        const remainingBatches = batches.length - index - 1;
+        if (typeof onRateLimitExhausted === 'function') {
+          try { onRateLimitExhausted({ remainingBatches }); } catch {}
+        }
         break;
       }
     } catch {
