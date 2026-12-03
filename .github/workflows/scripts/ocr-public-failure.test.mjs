@@ -94,12 +94,15 @@ test('diagnostic parsers reject secret-bearing or malformed messages', () => {
   assert.equal(safeHostFailureCode(injection), 'REVIEW_EXECUTION_FAILED');
 });
 
-test('terminal model diagnostic accepts only the fixed skip reason', () => {
+test('terminal model diagnostic accepts only fixed skip reasons', () => {
   const line = 'OCR_TERMINAL_MODEL_SKIPPED reason=not_approved';
   assert.deepEqual(parseTerminalModelDiagnostic(line), { status: 'skipped', reason: 'not_approved' });
+  for (const reason of ['revoked', 'invalid_model', 'unavailable', 'authority_unavailable', 'configuration_mismatch', 'authorization_evidence_unavailable']) {
+    assert.deepEqual(parseTerminalModelDiagnostic('OCR_TERMINAL_MODEL_SKIPPED reason=' + reason), { status: 'skipped', reason });
+  }
   for (const invalid of [
     `${line} model=attacker-controlled`,
-    line.replace('not_approved', 'revoked'),
+    line.replace('not_approved', 'unexpected_reason'),
     'OCR_TERMINAL_MODEL_SKIPPED reason=not_approved\nBearer ghp_SECRET',
   ]) {
     assert.equal(parseTerminalModelDiagnostic(invalid), null);

@@ -80,6 +80,7 @@ export function parseModelAttemptDiagnostic(line) {
 }
 
 export function parseTerminalModelDiagnostic(line) {
+  if (typeof line !== 'string' || line.length > 120) return null;
   const match = /^OCR_TERMINAL_MODEL_SKIPPED reason=(not_approved|invalid_model|authority_unavailable|revoked|configuration_mismatch|unavailable|authorization_evidence_unavailable)$/.exec(line ?? '');
   return match ? { status: 'skipped', reason: match[1] } : null;
 }

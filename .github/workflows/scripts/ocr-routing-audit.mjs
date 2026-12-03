@@ -236,6 +236,8 @@ export function finalizeRoutingAudit(input) {
       if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
     } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
     validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle });
+    if (validatedAttempts.independentTerminal && (certifiedBundle.terminalAuthorization.repo_id !== (policy?.repoId ?? policy?.repo_id) ||
+        certifiedBundle.terminalAuthorization.repo !== (policy?.repo ?? policy?.repoName))) throw new Error('AUDIT_EVENT_INVALID');
   }
   let order = { valid: false, completed: [], success: null };
   if (appliedRoute && decision.reviewable_file_count > 0) {

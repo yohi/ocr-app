@@ -1,3 +1,4 @@
+import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -57,7 +58,10 @@ function validateRoute(value) {
   modelId(value.selected_model_id, true);
   if (!Array.isArray(value.fallback_models) || value.fallback_models.length > 16 || new Set(value.fallback_models).size !== value.fallback_models.length) routeError();
   for (const fallback of value.fallback_models) modelId(fallback);
-  if (value.effective_mode === 'off') modelId(value.terminal_model_id);
+  if (value.effective_mode === 'off') {
+    modelId(value.terminal_model_id);
+    if (isCredentialShapedModelId(value.terminal_model_id)) routeError();
+  }
   else if (value.terminal_model_id !== null) routeError();
   for (const key of ['policy_version', 'model_catalog_version']) {
     if (typeof value[key] !== 'string' || value[key].length < 1 || value[key].length > 128 || /[\r\n]/.test(value[key])) routeError();

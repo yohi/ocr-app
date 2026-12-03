@@ -298,6 +298,7 @@ jobs:
           node self-repo/.github/workflows/scripts/build-structural-context.mjs || echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
 
       - name: Configure restrictive Antigravity policy
+        id: configure-policy
         if: steps.target.outputs.internal == 'true'
         run: |
           install -d "$HOME/.gemini/antigravity-cli"
@@ -328,7 +329,7 @@ jobs:
 
       - name: Run Antigravity review host
         id: host-review
-        if: ${{ !cancelled() && steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
+        if: ${{ !cancelled() && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
         env:
           COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
           BASE_REF: ${{ github.event.client_payload.base_ref }}
@@ -586,7 +587,7 @@ jobs:
           node self-repo/.github/workflows/scripts/check-pr-head.mjs
 
       - name: Resolve fixed review threads
-        if: always() && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
+        if: always() && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}
@@ -709,18 +710,20 @@ jobs:
               resultSha256: resultEvidence.resultSha256 });
             auditStage = 'WRITE_AUDIT';
             writeRoutingAudit({ runTemp: process.env.RUNNER_TEMP, record, expectedBinding: runBinding });
-            if (record.review_validation_status === 'passed' && record.host_success_model !== null &&
-                record.executed_review_model === null && (record.selected_strategy === 'deep' || auditBundle?.terminalAuthorization) &&
-                record.host_success_model === route.terminal_model_id &&
-                process.env.GITHUB_ENV) {
+            const independentSuccess = Boolean(auditBundle?.terminalAuthorization &&
+              attempts.some(event => event.model === route.terminal_model_id &&
+                event.event === 'attempt_completed' && event.result === 'host_validated_success'));
+            if (record.review_validation_status === 'passed' && record.executed_review_model === null &&
+                (independentSuccess || (record.host_success_model !== null && record.selected_strategy === 'deep' &&
+                  record.host_success_model === route.terminal_model_id)) && process.env.GITHUB_ENV) {
               fs.appendFileSync(process.env.GITHUB_ENV, 'TERMINAL_FALLBACK_DEGRADED=true\n');
             }
             auditStage = 'LOG_SUMMARY';
             console.log(`OCR_ROUTING_SUMMARY ${JSON.stringify({
               ...createRoutingLogSummary(record),
-              host_success_model: record.host_success_model,
+              independent_terminal_success_model: independentSuccess ? route.terminal_model_id : null,
               terminal_model_status: auditBundle?.terminalAuthorization && record.attempted_review_models.includes(route.terminal_model_id)
-                ? (record.host_success_model === route.terminal_model_id ? 'succeeded_unqualified' : 'attempted')
+                ? (independentSuccess ? 'succeeded_unqualified' : 'attempted')
                 : process.env.TERMINAL_MODEL_STATUS ?? null,
               opencodereview_version_expected: process.env.OPENCODEREVIEW_VERSION_EXPECTED ?? null,
               opencodereview_version_actual: process.env.OPENCODEREVIEW_VERSION_ACTUAL ?? null,
@@ -806,15 +809,20 @@ jobs:
             const cli = needsModel ? await readInstalledCliIdentity({ env: process.env, targetRoot }) : null;
             const checked = revalidateRoutingExecutionContext({ context: sealed, expectedBinding: binding, trustedInputs,
               repoIdentity: { repo_id: repo.id, full_name: repo.full_name }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
-            if (globalOptIn && fs.existsSync(runTemp + '/ocr-routing/terminal-authorization.json')) {
+            if (globalOptIn && needsModel) {
               const { readSelectedReviewRoute } = await import('./self-repo/.github/workflows/scripts/prepare-review-routing.mjs');
+              const { validateRoutingAttempts } = await import('./self-repo/.github/workflows/scripts/ocr-routing-audit.mjs');
               const route = readSelectedReviewRoute({ runBinding: binding, runTemp });
-              if (attempts.some(event => event.model === route.terminal_model_id)) {
+              let auditBundle = checked.certifiedBundle;
+              if (attempts.some(event => event.model === route.terminal_model_id) &&
+                  fs.existsSync(runTemp + '/ocr-routing/terminal-authorization.json')) {
                 const { readTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
-                readTerminalAuthorization({ runTemp, binding, route, model: process.env.OCR_LLM_MODEL,
+                const proof = readTerminalAuthorization({ runTemp, binding, route, model: process.env.OCR_LLM_MODEL,
                   cliIdentity: cli, repoIdentity: { repo_id: repo.id, full_name: repo.full_name },
                   catalog, evidence: checked.certifiedBundle.evidence });
+                auditBundle = { ...auditBundle, terminalAuthorization: proof };
               }
+              validateRoutingAttempts({ attempts, selectedRoute: route, certifiedBundle: auditBundle });
             }
             authorized = true;
           } catch (error) {

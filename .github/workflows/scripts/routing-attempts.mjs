@@ -128,7 +128,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
     for (const model of models) {
       const index = allowed.indexOf(model);
       // The final default is permitted only after the normal fallback chain,
-      // only in off+Decision mode, and never as a model not pinned in the catalog.
+      // only in off+Decision mode. Independent terminals require the run-bound proof.
       if (!inTerminal && index < prior && advisory && model === terminal &&
           prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
       if (!inTerminal && index === -1 && advisory && model === terminal &&

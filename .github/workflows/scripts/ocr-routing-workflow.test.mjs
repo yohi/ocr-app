@@ -105,8 +105,8 @@ test('unapproved terminal skip records only a fixed status in the routing summar
   assert.match(host, /parseTerminalModelDiagnostic/);
   assert.match(host, /const terminalModel = parseTerminalModelDiagnostic\(line\)/);
   assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !terminalModel\) return;/);
-  assert.match(host, /TERMINAL_MODEL_STATUS=not_approved/);
-  assert.match(finalize, /terminal_model_status: process\.env\.TERMINAL_MODEL_STATUS \?\? null/);
+  assert.match(host, /TERMINAL_MODEL_STATUS=' \+ terminalModel\.reason/);
+  assert.match(finalize, /process\.env\.TERMINAL_MODEL_STATUS \?\? null/);
 });
 
 test('off-mode attempt logging gets trusted IDs from the optional model catalog', () => {

@@ -1759,9 +1759,30 @@ test('off+Decision invokes an independently authorized terminal only after the r
     authorizeBeforeSpawn: async candidate => ['cert-primary', 'cert-fallback-a', model].includes(candidate),
     spawn: (_command, args) => {
       seen.push(args[args.indexOf('--model') + 1]);
-      return childFor(seen.length < 3 ? JSON.stringify({ error: 'No capacity available' }) : JSON.stringify(validReview));
+      return seen.length < 3 ? childFor('', { stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n', exitCode: 3 }) : childFor(JSON.stringify(validReview));
     },
   });
   assert.equal(result.status, 'success');
   assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a', model]);
+});
+
+test('independent terminal is not invoked after primary success or after authorization denial', async () => {
+  const model = 'gemini-4-neon-high';
+  for (const primarySuccess of [true, false]) {
+    const seen = [];
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off', decisionLlmEnabled: true,
+      model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog,
+      terminalDefaultModel: model, independentTerminalModel: model, env: { OCR_LLM_MODEL: model },
+      ...attestedExecutable(), maxRetries: 0, onAttemptEvent: () => {},
+      authorizeBeforeSpawn: async candidate => candidate === 'cert-primary',
+      spawn: (_command, args) => {
+        seen.push(args[args.indexOf('--model') + 1]);
+        return primarySuccess ? childFor(JSON.stringify(validReview)) :
+          childFor('', { stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n', exitCode: 3 });
+      },
+    });
+    assert.equal(result.status, primarySuccess ? 'success' : 'failed');
+    assert.deepEqual(seen, ['cert-primary']);
+  }
 });

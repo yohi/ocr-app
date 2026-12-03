@@ -113,6 +113,8 @@ export async function runRoutingReview({
       const resolved = resolver(globalOptIn ? freshInputs.catalog : { ...freshInputs.catalog, models }, route.selected_strategy, resolveEvidence);
       if (resolved.primaryModelId !== route.selected_model_id
         || resolved.allowedFallbackModels.join('\0') !== route.fallback_models.join('\0')) denied('ROUTING_ACTIVATION_DENIED');
+      if (globalOptIn && attemptedModel !== undefined && attemptedModel !== route.selected_model_id &&
+          !route.fallback_models.includes(attemptedModel) && attemptedModel !== terminalDefault) denied('ROUTING_ACTIVATION_DENIED');
       if (globalOptIn && attemptedModel === terminalDefault) {
         if (terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence }) ||
             (independentTerminal === terminalDefault

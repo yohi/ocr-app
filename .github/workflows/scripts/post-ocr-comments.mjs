@@ -615,7 +615,7 @@ export async function run({
   }
 
   if (env.TERMINAL_FALLBACK_DEGRADED === 'true') {
-    modelSummary += '\n⚠️ 規定モデルの最終試行が成功しましたが、要求されたDeep品質を満たしたとは判定していません。';
+    modelSummary += '\n⚠️ Terminal Modelの最終試行が成功しましたが、要求された認定品質を満たしたとは判定していません。';
   }
 
   return postSummaryComment({
