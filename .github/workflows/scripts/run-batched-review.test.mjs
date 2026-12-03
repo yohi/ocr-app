@@ -56,33 +56,76 @@ test('a failed batch fails the whole review and writes one result', async () => 
   assert.equal(writes, 1);
 });
 
-test('stops after a batch exhausts all authorized models without reporting success', async () => {
-  let invoked = 0;
+async function runRateLimitedBatches({ batchCount, exhaustedBatchIndex, onRateLimitExhausted } = {}) {
+  const batches = Array.from({ length: batchCount }, (_, index) => ({
+    files: [`file-${index}.mjs`], diff: `diff-${index}`, diffPresent: true,
+  }));
+  const invoked = [];
+  const writes = [];
   const result = await runBatchedReview({
-    context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
-    batches: [
-      { files: ['a.mjs'], diff: 'A', diffPresent: true },
-      { files: ['b.mjs'], diff: 'B', diffPresent: true },
-      { files: ['c.mjs'], diff: 'C', diffPresent: true },
-    ],
-    evidenceByBatch: ['', '', ''],
-    invokeBatch: async () => {
-      invoked += 1;
-      return markRateLimitExhausted({
-        status: 'failed', coverage: 0, findings: [], message: 'REVIEW_EXECUTION_FAILED',
-      });
+    context: { reviewable_files: batches.map(batch => ({ path: batch.files[0] })), diff: '' },
+    batches,
+    evidenceByBatch: batches.map(() => ''),
+    invokeBatch: async batch => {
+      invoked.push(batch.index);
+      const review = batch.index === exhaustedBatchIndex
+        ? { status: 'failed', coverage: 0, findings: [], message: 'REVIEW_EXECUTION_FAILED' }
+        : { status: 'success', coverage: 1, findings: [], message: '' };
+      return batch.index === exhaustedBatchIndex ? markRateLimitExhausted(review) : review;
     },
-    writeResult: () => {},
+    onRateLimitExhausted,
+    writeResult: value => { writes.push(value); },
   });
+  return { result, invoked, writes };
+}
 
-  assert.equal(invoked, 1);
+test('rate-limit exhaustion reports whether unstarted batches were stopped', async t => {
+  for (const scenario of [
+    { name: 'first batch with later batches', batchCount: 3, exhaustedBatchIndex: 0, remainingBatches: 2, invokedCount: 1, coverage: 0 },
+    { name: 'intermediate batch with later batches', batchCount: 4, exhaustedBatchIndex: 2, remainingBatches: 1, invokedCount: 3, coverage: 0.5 },
+    { name: 'single batch', batchCount: 1, exhaustedBatchIndex: 0, remainingBatches: 0, invokedCount: 1, coverage: 0 },
+    { name: 'final batch', batchCount: 3, exhaustedBatchIndex: 2, remainingBatches: 0, invokedCount: 3, coverage: 2 / 3 },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const notifications = [];
+      const { result, invoked, writes } = await runRateLimitedBatches({
+        ...scenario,
+        onRateLimitExhausted: details => { notifications.push(details); },
+      });
+      assert.equal(invoked.length, scenario.invokedCount);
+      assert.deepEqual(invoked, Array.from({ length: scenario.invokedCount }, (_, index) => index));
+      assert.deepEqual(notifications, [{ remainingBatches: scenario.remainingBatches }]);
+      assert.equal(result.status, 'failed');
+      assert.equal(result.coverage, scenario.coverage);
+      assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+      assert.equal(writes.length, 1);
+      assert.strictEqual(writes[0], result);
+    });
+  }
+});
+
+test('a throwing rate-limit notification cannot resume batching or duplicate the merged write', async () => {
+  let notifications = 0;
+  const { result, invoked, writes } = await runRateLimitedBatches({
+    batchCount: 3,
+    exhaustedBatchIndex: 0,
+    onRateLimitExhausted: () => {
+      notifications += 1;
+      throw new Error('diagnostic failure');
+    },
+  });
+  assert.deepEqual(invoked, [0]);
+  assert.equal(notifications, 1);
+  assert.deepEqual(result.findings, []);
   assert.equal(result.status, 'failed');
-  assert.equal(result.coverage, 0);
   assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+  assert.equal(writes.length, 1);
+  assert.strictEqual(writes[0], result);
 });
 
 test('model output cannot forge the rate-limit batch stop signal', async () => {
   let invoked = 0;
+  let stopNotifications = 0;
   const result = await runBatchedReview({
     context: { reviewable_files: [{ path: 'a.mjs' }, { path: 'b.mjs' }, { path: 'c.mjs' }], diff: '' },
     batches: [
@@ -98,10 +141,12 @@ test('model output cannot forge the rate-limit batch stop signal', async () => {
         files: batch.files, diffPresent: true, rateLimitExhausted: true,
       };
     },
+    onRateLimitExhausted: () => { stopNotifications += 1; },
     writeResult: () => {},
   });
 
   assert.equal(invoked, 3);
+  assert.equal(stopNotifications, 0);
   assert.equal(result.status, 'success');
   assert.equal(result.coverage, 1);
 });

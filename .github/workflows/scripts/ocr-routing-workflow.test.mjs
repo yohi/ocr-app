@@ -109,6 +109,17 @@ test('unapproved terminal skip records only a fixed status in the routing summar
   assert.match(finalize, /terminal_model_status: process\.env\.TERMINAL_MODEL_STATUS \?\? null/);
 });
 
+test('failed Host review logs one fixed summary from observed facts', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /formatOcrReviewFailureSummary/);
+  assert.match(host, /let rateLimitExhausted = false;/);
+  assert.match(host, /let rateLimitBatchStopped = false;/);
+  assert.match(host, /let terminalModelSkipped = false;/);
+  assert.match(host, /onRateLimitExhausted: \(\{ remainingBatches \}\) => \{\s*rateLimitExhausted = true;\s*if \(remainingBatches > 0\) \{\s*rateLimitBatchStopped = true;\s*try \{ fs\.appendFileSync\(process\.env\.GITHUB_ENV, 'RATE_LIMIT_BATCH_STOPPED=true\\n'\); \} catch \{\}\s*\}/);
+  assert.match(host, /if \(terminalModel\) \{\s*terminalModelSkipped = true;\s*fs\.appendFileSync\(process\.env\.GITHUB_ENV, 'TERMINAL_MODEL_STATUS=not_approved\\n'\);/);
+  assert.match(host, /const failureSummary = formatOcrReviewFailureSummary\(\{\s*status: result\.status,\s*rateLimitExhausted,\s*rateLimitBatchStopped,\s*terminalModelSkipped,\s*coverageIncomplete: result\.message === 'BATCH_REVIEW_INCOMPLETE',\s*\}\);\s*if \(failureSummary\) console\.error\(failureSummary\);/);
+});
+
 test('off-mode attempt logging gets trusted IDs from the optional model catalog', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /let catalog = null;/);
