@@ -734,6 +734,7 @@ test('off-mode opt-in normalizes the configured terminal alias before owner comp
   assert.equal(scenario.hostOptions.independentTerminalModel, terminalModel);
   assert.equal(scenario.probeCalls[0]?.model, terminalModel);
   assert.equal(scenario.persistCalls[0]?.model, terminalModel);
+  assert.equal(await scenario.hostOptions.authorizeBeforeSpawn(terminalModel), true);
   assert.deepEqual(scenario.diagnostics, []);
 });
 

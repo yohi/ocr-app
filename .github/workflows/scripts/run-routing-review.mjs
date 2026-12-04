@@ -119,7 +119,8 @@ export async function runRoutingReview({
       if (globalOptIn && attemptedModel != null && attemptedModel === terminalDefault) {
         if (terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence }) ||
             (independentTerminal === terminalDefault
-              ? env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED !== 'true' || env.OCR_LLM_MODEL !== terminalDefault
+              ? env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED !== 'true' || typeof env.OCR_LLM_MODEL !== 'string' ||
+                !env.OCR_LLM_MODEL.trim() || normalizeAntigravityModel(env.OCR_LLM_MODEL) !== terminalDefault
               : !isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence))) {
           denied('ROUTING_ACTIVATION_DENIED');
         }
