@@ -138,6 +138,101 @@ test('validates preview identity and exact changed-file coverage against immutab
   ]);
 });
 
+test('bound preview accepts only binary files explicitly excluded by preview', () => {
+  const snapshots = {
+    baseTipSha: 'b'.repeat(40),
+    mergeBaseSha: 'c'.repeat(40),
+    headSha: 'd'.repeat(40),
+  };
+  const changedFiles = [
+    {
+      path: 'README.md',
+      oldPath: 'README.md',
+      newPath: 'README.md',
+      status: 'modified',
+      insertions: 2,
+      deletions: 1,
+    },
+    {
+      path: 'asset.bin',
+      oldPath: 'asset.bin',
+      newPath: 'asset.bin',
+      status: 'modified',
+      insertions: 0,
+      deletions: 0,
+      binary: true,
+    },
+  ];
+  const binaryExcluded = {
+    schema_version: '1',
+    mode: 'range',
+    repository: 'fixture-repo',
+    from: snapshots.baseTipSha,
+    to: snapshots.headSha,
+    merge_base: snapshots.mergeBaseSha,
+    total_files: 2,
+    reviewable_count: 1,
+    excluded_count: 1,
+    total_insertions: 2,
+    total_deletions: 1,
+    reviewable_files: [
+      { path: 'README.md', status: 'modified', insertions: 2, deletions: 1 },
+    ],
+    excluded_files: [
+      { path: 'asset.bin', status: 'binary', insertions: 0, deletions: 0, exclude_reason: 'binary' },
+    ],
+  };
+  const validate = (preview = binaryExcluded, files = changedFiles) =>
+    contract.validateBoundPreview({
+      preview,
+      snapshots,
+      changedFiles: files,
+      ruleDigest: 'e'.repeat(64),
+    });
+
+  const accepted = validate();
+  assert.equal(accepted.complete, true);
+  assert.deepEqual(accepted.excludedFiles, [
+    { path: 'asset.bin', status: 'binary', exclude_reason: 'binary' },
+  ]);
+
+  const binaryMarkedReviewable = {
+    ...binaryExcluded,
+    reviewable_count: 2,
+    excluded_count: 0,
+    reviewable_files: [
+      ...binaryExcluded.reviewable_files,
+      { ...binaryExcluded.excluded_files[0] },
+    ],
+    excluded_files: [],
+  };
+  const rejectedReviewableBinary = validate(binaryMarkedReviewable);
+  assert.equal(rejectedReviewableBinary.complete, false, 'binary input cannot be reviewable');
+  assert.deepEqual(
+    rejectedReviewableBinary.reviewableFiles.map(file => file.path),
+    ['README.md'],
+    'rejected binary inputs are not returned as reviewable',
+  );
+  assert.equal(validate({
+    ...binaryExcluded,
+    excluded_files: [{ ...binaryExcluded.excluded_files[0], status: 'modified' }],
+  }).complete, false, 'binary status must match the preview contract');
+  assert.equal(validate({
+    ...binaryExcluded,
+    excluded_files: [{ ...binaryExcluded.excluded_files[0], exclude_reason: 'unsupported_ext' }],
+  }).complete, false, 'binary exclusion reason must match the preview contract');
+
+  const nonzeroBinaryLedger = changedFiles.map(file => file.path === 'asset.bin'
+    ? { ...file, insertions: 1 }
+    : file);
+  assert.equal(validate(binaryExcluded, nonzeroBinaryLedger).complete, false,
+    'binary records cannot claim text line counts');
+
+  const missingBinaryMarker = changedFiles.map(({ binary: _binary, ...file }) => file);
+  assert.equal(validate(binaryExcluded, missingBinaryMarker).complete, false,
+    'a binary preview record must bind to a binary ledger record');
+});
+
 test('bound preview fails closed for moved identity, count anomalies, duplicates, and uncovered ledger entries', () => {
   assert.equal(typeof contract.validateBoundPreview, 'function',
     'the bound preview validator must be available');

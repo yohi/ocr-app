@@ -258,8 +258,8 @@ function parseGitNumstat(output) {
   const records = [];
   const issues = [];
   let index = 0;
-  const parseCount = value => value === '-' ? null
-    : /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+  const parseCount = value =>
+    /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
 
   while (index < tokens.length) {
     const entry = tokens[index++];
@@ -269,8 +269,11 @@ function parseGitNumstat(output) {
       issues.push('CHANGE_NUMSTAT_INVALID');
       break;
     }
-    const insertions = parseCount(entry.slice(0, firstTab));
-    const deletions = parseCount(entry.slice(firstTab + 1, secondTab));
+    const insertionCount = entry.slice(0, firstTab);
+    const deletionCount = entry.slice(firstTab + 1, secondTab);
+    const binary = insertionCount === '-' && deletionCount === '-';
+    const insertions = binary ? 0 : parseCount(insertionCount);
+    const deletions = binary ? 0 : parseCount(deletionCount);
     let path = entry.slice(secondTab + 1);
     let oldPath = path || null;
     let newPath = path || null;
@@ -286,7 +289,13 @@ function parseGitNumstat(output) {
       issues.push('CHANGE_NUMSTAT_INVALID');
       continue;
     }
-    records.push({ oldPath, newPath, insertions, deletions });
+    records.push({
+      oldPath,
+      newPath,
+      insertions,
+      deletions,
+      ...(binary ? { binary: true } : {}),
+    });
   }
 
   return { records, complete: issues.length === 0, issues };
@@ -346,13 +355,18 @@ export async function readChangedFiles({ snapshots, cwd, runCommand = executeGit
         : statsByPair.get(`${file.path}\0${file.path}`));
     if (
       !stats ||
-      stats.insertions === null ||
-      stats.deletions === null
+      !Number.isSafeInteger(stats.insertions) ||
+      !Number.isSafeInteger(stats.deletions)
     ) {
       throw new Error('OCR_CHANGE_LEDGER_STATS_UNAVAILABLE');
     }
     statsByPair.delete(`${stats.oldPath ?? ''}\0${stats.newPath ?? ''}`);
-    changedFiles.push({ ...file, insertions: stats.insertions, deletions: stats.deletions });
+    changedFiles.push({
+      ...file,
+      insertions: stats.insertions,
+      deletions: stats.deletions,
+      ...(stats.binary === true ? { binary: true } : {}),
+    });
   }
   if (statsByPair.size > 0) throw new Error('OCR_CHANGE_LEDGER_INVALID');
   return Object.freeze(changedFiles.map(file => Object.freeze(file)));

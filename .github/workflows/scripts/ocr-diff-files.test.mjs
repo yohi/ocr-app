@@ -155,6 +155,58 @@ test('parses a NUL-framed change ledger with rename, add, delete, and modified p
   assert.equal(invalid.complete, false, 'an incomplete rename record cannot become a complete ledger');
 });
 
+test('readChangedFiles preserves mixed text and excluded-binary numstat records', async () => {
+  const snapshots = {
+    mergeBaseSha: 'c'.repeat(40),
+    headSha: 'd'.repeat(40),
+  };
+  const runCommand = async (_command, args) => args.includes('--name-status')
+    ? ['M', 'README.md', 'M', 'asset.bin', ''].join('\0')
+    : ['1\t1\tREADME.md', '-\t-\tasset.bin', ''].join('\0');
+
+  const changedFiles = await diffFiles.readChangedFiles({
+    snapshots,
+    cwd: '/fixture',
+    runCommand,
+  });
+
+  assert.deepEqual(changedFiles, [
+    {
+      path: 'README.md',
+      oldPath: 'README.md',
+      newPath: 'README.md',
+      status: 'modified',
+      insertions: 1,
+      deletions: 1,
+    },
+    {
+      path: 'asset.bin',
+      oldPath: 'asset.bin',
+      newPath: 'asset.bin',
+      status: 'modified',
+      insertions: 0,
+      deletions: 0,
+      binary: true,
+    },
+  ]);
+});
+
+test('readChangedFiles rejects partial-dash numstat counts instead of treating them as binary', async () => {
+  const snapshots = {
+    mergeBaseSha: 'c'.repeat(40),
+    headSha: 'd'.repeat(40),
+  };
+  for (const numstat of ['-\t0\tasset.bin\0', '0\t-\tasset.bin\0']) {
+    const runCommand = async (_command, args) => args.includes('--name-status')
+      ? 'M\0asset.bin\0'
+      : numstat;
+    await assert.rejects(
+      diffFiles.readChangedFiles({ snapshots, cwd: '/fixture', runCommand }),
+      { message: 'OCR_CHANGE_LEDGER_INVALID' },
+    );
+  }
+});
+
 test('extracts stable records only from changed lines and distinct metadata', () => {
   const snapshots = {
     baseTipSha: 'b'.repeat(40),

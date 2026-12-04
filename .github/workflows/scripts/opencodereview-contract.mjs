@@ -116,6 +116,8 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
         !CHANGE_STATUSES.has(file.status) ||
         !isCount(file.insertions) ||
         !isCount(file.deletions) ||
+        (file.binary !== undefined && typeof file.binary !== 'boolean') ||
+        (file.binary === true && (file.insertions !== 0 || file.deletions !== 0)) ||
         (file.oldPath !== null && !isSafeRelativePath(file.oldPath)) ||
         (file.newPath !== null && !isSafeRelativePath(file.newPath))
       ) {
@@ -159,9 +161,17 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
         }
         seenPaths.add(file.path);
         const changed = changedByPath.get(file.path);
+        const statusMatches = changed?.binary === true
+          ? file.excluded &&
+            file.status === 'binary' &&
+            file.exclude_reason === 'binary'
+          : changed?.status === file.status;
+        if (changed?.binary === true && !file.excluded) {
+          issues.add('BINARY_FILE_REVIEWABLE');
+        }
         if (
           !changed ||
-          changed.status !== file.status ||
+          !statusMatches ||
           changed.insertions !== file.insertions ||
           changed.deletions !== file.deletions
         ) {
@@ -173,7 +183,7 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
             status: file.status,
             exclude_reason: file.exclude_reason,
           });
-        } else {
+        } else if (changed?.binary !== true) {
           reviewableFiles.push({ path: file.path, status: file.status });
         }
       }
