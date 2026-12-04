@@ -158,3 +158,7 @@ Workflowの変更はTask 1でselection/identity、Task 2で隔離準備、Task 5
 checkpoint: HUMAN_OWNER_DECISION
 
 stop_here: true
+
+### Subsequent Owner approval record (2026-12-04)
+
+The checkpoint above preserves the earlier stop state. The Owner-authored [PR #159 description](https://github.com/yohi/ocr-app/pull/159) records approval for R0.1.1 document acceptance and limited implementation of Tasks 1–5 plus Task 6's offline portion, citing design-approval HEAD `c214ecde5459b048f2da9fd0d6dd6087867d4912`. This supersedes the execution hold only for that stated scope. It does not approve formal gate release, merge, Release, production activation, real-model execution, additional source sends, or Phase B; those holds remain.

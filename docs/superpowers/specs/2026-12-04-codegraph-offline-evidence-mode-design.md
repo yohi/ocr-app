@@ -19,14 +19,14 @@ Prevent the fixed offline synthetic Evidence fixture from entering the productio
 - `compileReviewBatches()` always normalizes raw evidence against the current snapshots and explicit legacy authorization scope.
 - A separately named `compileOfflineReviewBatches()` may normalize only the module-fixed synthetic fixture for offline DTO/prompt tests; it is not wired into the workflow.
 - `buildModelReviewDTO()` and `validateBatchPlan()` do not accept an offline mode. Batch-plan validation reprojects supplied raw Evidence through the real snapshot-and-scope path.
-- `runBatchedReview()` continues to use that real-only validation and must reject an offline-compiled plan before invoking any adapter.
+- `runBatchedReview()` continues to use that real-only validation and must reject a plan carrying the module-fixed synthetic offline Evidence before invoking any adapter. This is content-based revalidation, not rejection based solely on which compiler entrypoint produced the plan.
 - The workflow calls only `compileReviewBatches()`. Existing source authorization, attempt denial, diff coverage, and send boundaries remain unchanged.
 
 ## Verification
 
 - The production compiler drops the offline fixture without explicit offline entrypoint use.
 - The explicit offline compiler retains only the approved projected symbol for fixture-based DTO/prompt tests.
-- Real plan validation rejects that offline-compiled plan; `runBatchedReview()` rejects it before adapter invocation.
+- Real plan validation rejects a plan containing the fixed offline synthetic Evidence; `runBatchedReview()` rejects that plan before adapter invocation. A plan compiled through the offline entrypoint without that fixture is not rejected solely by its compilation provenance.
 - Existing snapshot-bound authorized Evidence remains projectable, and all workflow-script tests pass.
 
 ## Non-goals
