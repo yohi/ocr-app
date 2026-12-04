@@ -652,6 +652,34 @@ test('pair identity requires matching fixture, snapshot, repeat, requested and v
   }
 });
 
+test('same-slot model failures take precedence over unrelated repeat mismatches', async () => {
+  const baseline = successfulRun({ findings: [] });
+  const candidateModelMismatch = successfulRun({
+    runId: 'candidate-model-mismatch',
+    method: 'candidate',
+    actualAttemptedModelIds: ['other-review-v1'],
+    fallbackModelIds: ['other-review-v1'],
+    findings: [],
+  });
+  const candidateOtherRepeat = successfulRun({
+    runId: 'candidate-repeat-2',
+    method: 'candidate',
+    repeat: 2,
+    findings: [],
+  });
+  const result = await summarizeBenchmark({
+    truth: confirmedTruth,
+    plannedComparisonSlots: [
+      { fixtureId: baseline.fixtureId, snapshotId: baseline.snapshotId, repeat: 1 },
+      { fixtureId: baseline.fixtureId, snapshotId: baseline.snapshotId, repeat: 2 },
+    ],
+    runs: [baseline, candidateModelMismatch, candidateOtherRepeat],
+  });
+
+  assert.equal(result.comparison.baselineOnlyScoredRunCount, 1);
+  assert.equal(result.comparison.unpairedReasons.baseline[0].reason, 'ACTUAL_MODEL_MISMATCH');
+});
+
 test('duplicate run IDs are excluded rather than double-counted across methods', async () => {
   const truth = [{
     fixtureId: 'synthetic-pr-001',
@@ -675,6 +703,36 @@ test('duplicate run IDs are excluded rather than double-counted across methods',
   assert.equal(result.comparison.pairedRunCount, 0);
   assert.ok(result.comparison.unpairedReasons.excludedRuns.benchmark.some(item =>
     item.runId === 'duplicate-run-id' && item.code === 'RUN_ID_DUPLICATE'));
+});
+
+test('duplicate run IDs do not make another valid run slot look duplicated', async () => {
+  const secondTruth = {
+    fixtureId: 'synthetic-pr-002',
+    snapshotId: 'synthetic-pr-002@v1',
+    reviewStatus: 'owner-confirmed',
+    findings: [],
+  };
+  const result = await summarizeBenchmark({
+    truth: [...confirmedTruth, secondTruth],
+    runs: [
+      successfulRun({ runId: 'shared-run-id', findings: [] }),
+      successfulRun({
+        runId: 'shared-run-id',
+        fixtureId: secondTruth.fixtureId,
+        snapshotId: secondTruth.snapshotId,
+        method: 'candidate',
+        findings: [],
+      }),
+      successfulRun({ runId: 'baseline-valid', findings: [] }),
+    ],
+  });
+
+  assert.equal(result.methods.baseline.scoredRuns, 1);
+  assert.deepEqual(result.methods.baseline.scoredRunSlots.map(slot => slot.repeat), [1]);
+  assert.ok(result.failures.some(item =>
+    item.runId === 'shared-run-id' && item.code === 'RUN_ID_DUPLICATE'));
+  assert.ok(!result.failures.some(item =>
+    item.runId === 'baseline-valid' && item.code === 'RUN_SLOT_DUPLICATE'));
 });
 
 test('run IDs are deduplicated only after each run identity is validated', async () => {

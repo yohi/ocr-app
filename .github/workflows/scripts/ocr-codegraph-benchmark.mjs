@@ -429,12 +429,6 @@ function unpairedReason(slot, otherMethod, otherScoredSlots) {
   if (sameIdentity?.status === 'failed' || sameIdentity?.status === 'unexecuted') {
     return 'COUNTERPART_NOT_SCORED';
   }
-  if (sameFixture.some(run => run.snapshotId === slot.snapshotId && run.repeat !== slot.repeat)) {
-    return 'REPEAT_MISMATCH';
-  }
-  if (sameFixture.some(run => run.repeat === slot.repeat && run.snapshotId !== slot.snapshotId)) {
-    return 'SNAPSHOT_ID_MISMATCH';
-  }
   const codes = sameIdentity ? failureCodesForRun(otherMethod, sameIdentity.runId) : [];
   if (codes.includes('ACTUAL_MODEL_MISMATCH')) return 'ACTUAL_MODEL_MISMATCH';
   if (codes.includes('MODEL_RECEIPT_INCONSISTENT') || codes.includes('ACTUAL_MODEL_UNKNOWN')) {
@@ -443,7 +437,14 @@ function unpairedReason(slot, otherMethod, otherScoredSlots) {
   if (sameIdentity && sameIdentity.requestedModelId !== slot.requestedModelId) {
     return 'REQUESTED_MODEL_MISMATCH';
   }
-  return sameIdentity ? 'COUNTERPART_NOT_SCORED' : 'COUNTERPART_NOT_REPORTED';
+  if (sameIdentity) return 'COUNTERPART_NOT_SCORED';
+  if (sameFixture.some(run => run.snapshotId === slot.snapshotId && run.repeat !== slot.repeat)) {
+    return 'REPEAT_MISMATCH';
+  }
+  if (sameFixture.some(run => run.repeat === slot.repeat && run.snapshotId !== slot.snapshotId)) {
+    return 'SNAPSHOT_ID_MISMATCH';
+  }
+  return 'COUNTERPART_NOT_REPORTED';
 }
 
 function unpairedEntries(method, otherMethod, methodSlots, otherSlots) {
@@ -627,6 +628,9 @@ export function summarizeBenchmark({ truth, runs, plannedComparisonSlots } = {})
   for (const run of runs) {
     if (!validRunIdentity(run)) continue;
     runIdCounts.set(run.runId, (runIdCounts.get(run.runId) ?? 0) + 1);
+  }
+  for (const run of runs) {
+    if (!validRunIdentity(run) || runIdCounts.get(run.runId) > 1) continue;
     const slotKey = JSON.stringify([run.fixtureId, run.method, run.repeat]);
     slotCounts.set(slotKey, (slotCounts.get(slotKey) ?? 0) + 1);
   }
