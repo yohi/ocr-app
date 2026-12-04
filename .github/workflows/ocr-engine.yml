@@ -816,7 +816,7 @@ jobs:
             const revalidated = revalidateRoutingExecutionContext({ context: readRoutingExecutionContext({ runTemp: process.env.RUNNER_TEMP, expectedBinding: runBinding }),
               expectedBinding: runBinding, trustedInputs, repoIdentity: { repo_id: repositoryId, full_name: process.env.TARGET_REPO }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
             let auditBundle = revalidated.certifiedBundle;
-            if (globalOptIn) {
+            if (globalOptIn && trustedInputs.needsModel) {
               const { readAttemptedTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
               const proof = readAttemptedTerminalAuthorization({ attempts, runTemp: process.env.RUNNER_TEMP, binding: runBinding,
                 route, model: process.env.OCR_LLM_MODEL, cliIdentity: cli,

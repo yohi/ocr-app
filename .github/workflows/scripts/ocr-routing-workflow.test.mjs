@@ -214,6 +214,12 @@ test('independent terminal proof requires an explicitly configured owner model a
   assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/terminal-authorization\.json/);
 });
 
+test('global-opt-in finalization skips terminal proof loading when no model was needed', () => {
+  const finalizer = step('Finalize routing audit');
+  assert.match(finalizer, /needsModel:\s*\(runBinding\.mode === 'enforce' \|\| globalOptIn\) && decision\.reviewable_file_count > 0/);
+  assert.match(finalizer, /if\s*\(globalOptIn && trustedInputs\.needsModel\)\s*\{/);
+});
+
 test('enforce routing gate revalidates context and startup authorization before eligibility', () => {
   const gate = step('Evaluate routing publish eligibility');
   assert.match(gate, /revalidateRoutingExecutionContext/);
