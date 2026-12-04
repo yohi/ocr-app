@@ -330,11 +330,26 @@ export async function buildInternalReviewContext(options = {}) {
     records = extracted.records;
   }
 
+  const excludedFiles = normalizedSelection.excludedFiles.map(file => {
+    if (file.status !== 'renamed') return file;
+    const changed = changedFiles.find(candidate => candidate?.path === file.path);
+    if (
+      changed?.status !== 'renamed' ||
+      changed.newPath !== file.path ||
+      changed.oldPath === file.path ||
+      !isSafeReviewPath(changed.oldPath)
+    ) {
+      throw new Error('OCR_CHANGE_RECORDS_INCOMPLETE');
+    }
+    return { ...file, oldPath: changed.oldPath };
+  });
+
   return Object.freeze({
     internalContext: Object.freeze({
       snapshots,
       verifiedSelection: Object.freeze({
         ...normalizedSelection,
+        excludedFiles,
         complete: true,
         ruleDigest,
       }),

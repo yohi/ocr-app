@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile as nodeExecFile } from 'node:child_process';
+import fs from 'node:fs';
 import { lstat, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -125,6 +126,132 @@ test('materializeSnapshot copies only safe regular Git blobs into a non-executab
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('materializeSnapshot removes a file when its final permission check fails', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-snapshot-chmod-test-'));
+  const destination = join(root, 'head');
+  const filePath = join(destination, 'src/changed.js');
+  const originalChmod = fs.promises.chmod;
+  fs.promises.chmod = async (path, mode) => {
+    if (path === filePath) throw new Error('simulated chmod failure');
+    return originalChmod(path, mode);
+  };
+  let result;
+  try {
+    result = await structural.materializeSnapshot({
+      commitSha: 'a'.repeat(40),
+      side: 'head',
+      destination,
+      readTree: async () => [{
+        mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/changed.js',
+      }],
+      readBlob: async () => Buffer.from('snapshot content'),
+    });
+  } finally {
+    fs.promises.chmod = originalChmod;
+  }
+
+  try {
+    assert.ok(result.issues.includes('SNAPSHOT_WRITE_FAILED'));
+    assert.deepEqual(result.blobManifest, []);
+    await assert.rejects(() => lstat(filePath), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('buildStructuralContext does not use a snapshot when failed-file cleanup cannot be confirmed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-snapshot-cleanup-failure-test-'));
+  const originalChmod = fs.promises.chmod;
+  const originalRm = fs.promises.rm;
+  let probeCalls = 0;
+  let codeGraphCalls = 0;
+  fs.promises.chmod = async (path, mode) => {
+    if (String(path).endsWith('/src/a.js')) throw new Error('simulated chmod failure');
+    return originalChmod(path, mode);
+  };
+  fs.promises.rm = async (path, options) => {
+    if (String(path).endsWith('/src/a.js')) throw new Error('simulated residue cleanup failure');
+    return originalRm(path, options);
+  };
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { headSha: 'c'.repeat(40) },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [],
+        },
+        records: [
+          { id: 'add-a', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [{
+        mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/a.js',
+      }],
+      readBlob: async () => Buffer.from('source'),
+      isolationProbe: async () => {
+        probeCalls += 1;
+        return { status: 'complete', cleanupComplete: true };
+      },
+      runCommand: async () => {
+        codeGraphCalls += 1;
+        return { status: 'complete', stdout: '', cleanupComplete: true };
+      },
+    });
+
+    assert.equal(result.status, 'unavailable');
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'snapshot_unavailable');
+    assert.equal(probeCalls, 0);
+    assert.equal(codeGraphCalls, 0);
+  } finally {
+    fs.promises.chmod = originalChmod;
+    fs.promises.rm = originalRm;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('tree collision checks scale with path depth and still reject parent paths', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-snapshot-collision-test-'));
+  const destination = join(root, 'head');
+  const entries = [
+    ...Array.from({ length: 1_000 }, (_, index) => ({
+      mode: '100644',
+      type: 'blob',
+      objectId: index.toString(16).padStart(40, '0'),
+      path: `src/file-${String(index).padStart(4, '0')}.js`,
+    })),
+    { mode: '100644', type: 'blob', objectId: 'a'.repeat(40), path: 'src/parent' },
+    { mode: '100644', type: 'blob', objectId: 'b'.repeat(40), path: 'src/parent/child.js' },
+  ];
+  const originalStartsWith = String.prototype.startsWith;
+  let startsWithCalls = 0;
+  String.prototype.startsWith = function countedStartsWith(...args) {
+    startsWithCalls += 1;
+    return originalStartsWith.apply(this, args);
+  };
+  let result;
+  try {
+    result = await structural.materializeSnapshot({
+      commitSha: 'a'.repeat(40),
+      side: 'head',
+      destination,
+      readTree: async () => entries,
+      readBlob: async () => Buffer.from('x'),
+    });
+  } finally {
+    String.prototype.startsWith = originalStartsWith;
+    await rm(root, { recursive: true, force: true });
+  }
+
+  assert.ok(startsWithCalls < entries.length * 20,
+    `path-prefix comparisons must be bounded, got ${startsWithCalls}`);
+  assert.ok(result.issues.includes('SNAPSHOT_PATH_COLLISION'));
+  assert.equal(result.blobManifest.length, 1_000);
 });
 
 test('buildStructuralContext resolves a long changed function independently in base and head snapshots', async () => {
@@ -288,6 +415,82 @@ test('buildStructuralContext keeps head evidence when base CodeGraph analysis fa
   }
 });
 
+test('a partial-only CodeGraph side remains available as partial', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-partial-only-test-'));
+  const nodeSource = readFileSync(new URL('./fixtures/codegraph-node-1.6.7.txt', import.meta.url), 'utf8');
+  const commitSha = 'c'.repeat(40);
+  const targetId = 'function:head-target';
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { headSha: commitSha },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [],
+        },
+        records: [
+          { id: 'add-120', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 120, kind: 'add' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [
+        { mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/a.js' },
+        { mode: '120000', type: 'blob', objectId: '2'.repeat(40), path: 'unsupported-link' },
+      ],
+      readBlob: async () => Buffer.from('synthetic source\n'),
+      isolationProbe: async () => ({
+        status: 'complete', stdout: '', reason: null, cleanupComplete: true,
+      }),
+      runCommand: async (_cliPath, args) => {
+        if (args[0] === 'init') return { status: 'complete', stdout: '', cleanupComplete: true };
+        if (args[0] === 'node' && args.includes('--symbols-only')) {
+          return {
+            status: 'complete',
+            stdout: '- `target` (function) (value) — :3\n',
+            cleanupComplete: true,
+          };
+        }
+        if (args[0] === 'node') {
+          return { status: 'complete', stdout: nodeSource, cleanupComplete: true };
+        }
+        return {
+          status: 'complete',
+          stdout: JSON.stringify({
+            symbol: 'target',
+            targets: [{
+              name: 'target', kind: 'function', filePath: 'src/a.js',
+              startLine: 3, id: targetId,
+            }],
+            definitions: [{
+              definition: {
+                name: 'target', kind: 'function', filePath: 'src/a.js',
+                startLine: 3, id: targetId,
+              },
+              roots: [targetId],
+              affected: [{
+                id: targetId, name: 'target', kind: 'function',
+                filePath: 'src/a.js', startLine: 3,
+              }],
+              edges: [],
+            }],
+            affected: [],
+          }),
+          cleanupComplete: true,
+        };
+      },
+    });
+
+    assert.equal(result.available, true);
+    assert.equal(result.statusByFile['src/a.js'].status, 'partial');
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.status, 'partial');
+    assert.deepEqual(result.statusByFile['src/a.js'].selected.map(item => item.recordId), ['add-120']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('buildStructuralContext caps structural analysis at 60 target files without dropping records', async () => {
   const root = await mkdtemp(join(tmpdir(), 'codegraph-file-limit-test-'));
   const records = Array.from({ length: 61 }, (_, index) => ({
@@ -373,6 +576,7 @@ test('buildStructuralContext bounds the isolation probe by the remaining total b
   const root = await mkdtemp(join(tmpdir(), 'codegraph-probe-budget-test-'));
   let clock = 0;
   let probeTimeout;
+  let runCommands = 0;
   try {
     await buildStructuralContext({
       context: {
@@ -399,11 +603,110 @@ test('buildStructuralContext bounds the isolation probe by the remaining total b
         return { status: 'unavailable', reason: 'probe_failed', cleanupComplete: true };
       },
       runCommand: async () => {
+        runCommands += 1;
         throw new Error('CodeGraph must not start when the isolation probe fails');
       },
     });
 
     assert.equal(probeTimeout, 100);
+    assert.equal(runCommands, 0, 'a failed probe must prevent init and all CodeGraph commands');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('buildStructuralContext does not start init after the deadline expires during the probe', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-probe-expired-test-'));
+  let clock = 0;
+  let runCommands = 0;
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { headSha: 'c'.repeat(40) },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [],
+        },
+        records: [
+          { id: 'add-1', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      limits: { maxTotalMs: 100 },
+      readTree: async () => [{
+        mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/a.js',
+      }],
+      readBlob: async () => Buffer.from('source'),
+      now: () => clock,
+      isolationProbe: async () => {
+        clock = 101;
+        return { status: 'complete', cleanupComplete: true };
+      },
+      runCommand: async () => {
+        runCommands += 1;
+        return { status: 'complete', stdout: '', cleanupComplete: true };
+      },
+    });
+
+    assert.equal(runCommands, 0);
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.status, 'unavailable');
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'total_timeout');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('buildStructuralContext excludes the old path of an excluded rename from snapshots', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-excluded-rename-test-'));
+  const baseSha = 'b'.repeat(40);
+  const headSha = 'c'.repeat(40);
+  const blobReads = [];
+  try {
+    await buildStructuralContext({
+      context: {
+        snapshots: { mergeBaseSha: baseSha, headSha },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [{
+            path: 'docs/new-private.md', oldPath: 'docs/old-private.md',
+            status: 'renamed', exclude_reason: 'policy',
+          }],
+        },
+        records: [
+          { id: 'add-a', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add' },
+          { id: 'delete-a', path: 'src/a.js', oldPath: 'src/a.js', side: 'base', line: 1, kind: 'delete' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async commitSha => commitSha === baseSha
+        ? [
+          { mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/a.js' },
+          { mode: '100644', type: 'blob', objectId: '2'.repeat(40), path: 'docs/old-private.md' },
+        ]
+        : [
+          { mode: '100644', type: 'blob', objectId: '3'.repeat(40), path: 'src/a.js' },
+          { mode: '100644', type: 'blob', objectId: '4'.repeat(40), path: 'docs/new-private.md' },
+        ],
+      readBlob: async objectId => {
+        blobReads.push(objectId);
+        return Buffer.from('source');
+      },
+      isolationProbe: async () => ({
+        status: 'unavailable', reason: 'probe_failed', cleanupComplete: true,
+      }),
+      runCommand: async () => {
+        throw new Error('CodeGraph must not start after a failed probe');
+      },
+    });
+
+    assert.ok(!blobReads.includes('2'.repeat(40)),
+      'the excluded rename source must not be read from the base snapshot');
+    assert.ok(!blobReads.includes('4'.repeat(40)),
+      'the excluded rename destination must not be read from the head snapshot');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -566,6 +869,27 @@ test('isolation probe runs in a fresh process without parent-module bindings', a
   };
 
   try {
+    const originalUnlink = fs.promises.unlink;
+    let cleanupFailureResult;
+    try {
+      fs.promises.unlink = async () => {
+        throw new Error('simulated canary cleanup failure');
+      };
+      cleanupFailureResult = await structural.probeIsolatedCodeGraph({
+        snapshot,
+        indexRoot,
+        imageIdentity,
+        supplementalGroupIds,
+        runner,
+      });
+    } finally {
+      fs.promises.unlink = originalUnlink;
+    }
+
+    assert.equal(cleanupFailureResult.status, 'unavailable');
+    assert.equal(cleanupFailureResult.reason, 'cleanup_failed');
+    assert.equal(cleanupFailureResult.cleanupComplete, false);
+
     const result = await structural.probeIsolatedCodeGraph({
       snapshot,
       indexRoot,
@@ -614,8 +938,6 @@ test('runIsolatedCodeGraph verifies Docker confinement and removes its container
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
       Memory: 536870912,
-      CpuQuota: 100000,
-      CpuPeriod: 100000,
       PidsLimit: 128,
       GroupAdd: ['1001'],
       Devices: [],
@@ -715,8 +1037,6 @@ test('runIsolatedCodeGraph blocks a mismatched Docker inspect and cleans up on t
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
       Memory: 536870912,
-      CpuQuota: 100000,
-      CpuPeriod: 100000,
       PidsLimit: 128,
       GroupAdd: ['1001'],
       Devices: [],
@@ -735,6 +1055,12 @@ test('runIsolatedCodeGraph blocks a mismatched Docker inspect and cleans up on t
     { label: 'network mismatch', networkMode: 'bridge', startError: null, wantReason: 'isolation_mismatch' },
     { label: 'create timeout', networkMode: 'none', createError: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }), startError: null, wantReason: 'timeout' },
     { label: 'timeout', networkMode: 'none', startError: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }), wantReason: 'timeout' },
+    {
+      label: 'execFile SIGTERM timeout',
+      networkMode: 'none',
+      startError: Object.assign(new Error('timed out'), { signal: 'SIGTERM', killed: true }),
+      wantReason: 'timeout',
+    },
   ]) {
     const calls = [];
     const cliArgs = ['impact', 'changed', '--json', '-d', '2', '-p', '/workspace'];

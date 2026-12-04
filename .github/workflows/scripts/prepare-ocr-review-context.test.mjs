@@ -7,7 +7,7 @@ import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import * as reviewContext from './prepare-ocr-review-context.mjs';
-const { buildReviewContext } = reviewContext;
+const { buildInternalReviewContext, buildReviewContext } = reviewContext;
 
 const commitSha = 'a'.repeat(40);
 const execFile = promisify(nodeExecFile);
@@ -21,6 +21,54 @@ const boundContext = (reviewableFiles = [], excludedFiles = []) => ({
   snapshots,
   ruleDigest,
   selection: { complete: true, reviewableFiles, excludedFiles, issues: [] },
+});
+
+test('buildInternalReviewContext binds an excluded rename source to the verified selection', async () => {
+  const diff = [
+    'diff --git a/src/a.js b/src/a.js',
+    '--- a/src/a.js',
+    '+++ b/src/a.js',
+    '@@ -0,0 +1 @@',
+    '+changed',
+  ].join('\n');
+  const result = await buildInternalReviewContext({
+    ...boundContext(
+      [{ path: 'src/a.js', status: 'modified' }],
+      [{
+        path: 'docs/new-private.md',
+        status: 'renamed',
+        exclude_reason: 'policy',
+      }],
+    ),
+    changedFiles: [
+      {
+        path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js',
+        status: 'modified', insertions: 1, deletions: 0,
+      },
+      {
+        path: 'docs/new-private.md',
+        oldPath: 'docs/old-private.md',
+        newPath: 'docs/new-private.md',
+        status: 'renamed',
+        insertions: 0,
+        deletions: 0,
+      },
+    ],
+    baseRef: 'main',
+    commitSha,
+    rulePath: '.github/workflows/config/markdown-review-rules.json',
+    cwd: 'target-repo',
+    runCommand: async command => command === 'ocr'
+      ? JSON.stringify({ schema_version: '1', groups: [] })
+      : diff,
+  });
+
+  assert.deepEqual(result.internalContext.verifiedSelection.excludedFiles, [{
+    path: 'docs/new-private.md',
+    oldPath: 'docs/old-private.md',
+    status: 'renamed',
+    exclude_reason: 'policy',
+  }]);
 });
 
 test('buildReviewContext prepares rules and diff for the selected files', async () => {

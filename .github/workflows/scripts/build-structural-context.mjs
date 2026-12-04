@@ -89,6 +89,7 @@ function isWithin(root, filePath) {
 
 function entryCollisions(entries) {
   const keys = new Map();
+  const byPath = new Map();
   const collisions = new Set();
   for (const entry of entries) {
     const key = entry.path.toLocaleLowerCase('en-US');
@@ -99,13 +100,17 @@ function entryCollisions(entries) {
     } else {
       keys.set(key, entry);
     }
+    byPath.set(entry.path, entry);
   }
   for (const entry of entries) {
-    for (const other of entries) {
-      if (entry === other) continue;
-      if (other.path.startsWith(`${entry.path}/`)) {
+    let parent = '';
+    const segments = entry.path.split('/');
+    for (const segment of segments.slice(0, -1)) {
+      parent = parent ? `${parent}/${segment}` : segment;
+      const ancestor = byPath.get(parent);
+      if (ancestor) {
         collisions.add(entry.path);
-        collisions.add(other.path);
+        collisions.add(ancestor.path);
       }
     }
   }
@@ -236,6 +241,7 @@ export async function materializeSnapshot({
       issues.push('SNAPSHOT_BLOB_TOO_LARGE');
       continue;
     }
+    let writeAttempted = false;
     try {
       const directory = dirname(entry.filePath);
       await fs.promises.mkdir(directory, { recursive: true, mode: 0o750 });
@@ -245,9 +251,17 @@ export async function materializeSnapshot({
         if (current === root) break;
         current = dirname(current);
       }
+      writeAttempted = true;
       await fs.promises.writeFile(entry.filePath, bytes, { flag: 'wx', mode: 0o440 });
       await fs.promises.chmod(entry.filePath, 0o440);
-    } catch {
+    } catch (error) {
+      if (writeAttempted && error?.code !== 'EEXIST') {
+        try {
+          await fs.promises.rm(entry.filePath, { force: true });
+        } catch {
+          throw new Error('CODEGRAPH_SNAPSHOT_CLEANUP_FAILED');
+        }
+      }
       issues.push('SNAPSHOT_WRITE_FAILED');
       continue;
     }
@@ -408,6 +422,7 @@ function validCodeGraphArgs(args) {
 
 function errorReason(error) {
   if (error?.code === 'ETIMEDOUT' || error?.code === 'ERR_CHILD_PROCESS_TIMEOUT') return 'timeout';
+  if (error?.signal === 'SIGTERM' && error?.killed === true) return 'timeout';
   if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'output_limit';
   if (error?.code === 'ENOENT') return 'docker_unavailable';
   return 'runner_error';
@@ -676,7 +691,8 @@ export async function probeIsolatedCodeGraph({
     try {
       checks = JSON.parse(result.stdout.trim());
     } catch {
-      return { ...result, status: 'unavailable', stdout: '', reason: 'probe_output_invalid' };
+      result = { ...result, status: 'unavailable', stdout: '', reason: 'probe_output_invalid' };
+      return result;
     }
     const expectedEnv = ['CODEGRAPH_TELEMETRY', 'HOME', 'LANG', 'PATH', 'TMPDIR'];
     const verified = checks?.uid === 65532 &&
@@ -686,9 +702,10 @@ export async function probeIsolatedCodeGraph({
       checks.hostCanaryVisible === false &&
       checks.networkBlocked === true &&
       checks.codegraphVersion === '1.6.7';
-    return verified
+    result = verified
       ? { ...result, stdout: '', reason: null }
       : { ...result, status: 'unavailable', stdout: '', reason: 'probe_failed' };
+    return result;
   } catch (error) {
     result = {
       status: 'unavailable', stdout: '', reason: errorReason(error), cleanupComplete: true,
@@ -832,7 +849,7 @@ function resultStatus(bySide) {
   const statuses = Object.values(bySide).filter(side => side.status !== 'not_required');
   const complete = statuses.filter(side => side.status === 'complete').length;
   if (complete === statuses.length && statuses.length > 0) return 'complete';
-  if (complete > 0) return 'partial';
+  if (complete > 0 || statuses.some(side => side.status === 'partial')) return 'partial';
   return 'unavailable';
 }
 
@@ -898,8 +915,20 @@ export async function buildStructuralContext({
       !SHA_PATTERN.test(internal.snapshots.mergeBaseSha ?? ''))
   ) return emptyResult('snapshot_identity_invalid');
 
+  if (selection.excludedFiles.some(file =>
+    file?.status === 'renamed' && !safePath(file.oldPath))) {
+    return emptyResult('internal_context_unavailable');
+  }
   const reviewable = new Set(selection.reviewableFiles.map(file => file?.path).filter(safePath));
-  const excluded = selection.excludedFiles.map(file => file?.path).filter(safePath);
+  const excluded = new Set(
+    selection.excludedFiles.flatMap(file => [file?.path, file?.oldPath]).filter(safePath),
+  );
+  for (const record of internal.records) {
+    if (!record || !excluded.has(record.path)) continue;
+    for (const path of [record.oldPath, record.newPath]) {
+      if (safePath(path)) excluded.add(path);
+    }
+  }
   const statusByFile = {};
   const recordsByFile = new Map();
   for (const record of internal.records) {
@@ -993,7 +1022,7 @@ export async function buildStructuralContext({
           readTree: sha => treeReader(sha, remainingMs()),
           readBlob: (objectId, sha) => blobReader(objectId, sha, remainingMs()),
           destination: snapshotRoot,
-          excludedPaths: excluded,
+          excludedPaths: [...excluded],
           budgetAvailable: () => remainingMs() > 0,
         });
       } catch {
@@ -1053,6 +1082,12 @@ export async function buildStructuralContext({
       if (probeResult.status !== 'complete') {
         state.status = 'unavailable';
         state.reason = probeResult.reason ?? 'isolation_unverified';
+        continue;
+      }
+      if (remainingMs() <= 0) {
+        state.status = 'unavailable';
+        state.reason = 'total_timeout';
+        if (!state.issues.includes('TOTAL_TIMEOUT')) state.issues.push('TOTAL_TIMEOUT');
         continue;
       }
 
