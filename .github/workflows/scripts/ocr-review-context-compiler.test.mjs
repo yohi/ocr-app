@@ -788,6 +788,36 @@ test('a lower-context fallback from the same snapshots preserves every P0 record
     records.map(record => record.id).sort());
 });
 
+test('a high-context candidate is selected when diff and prompt limits allow it', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context, records } = makeContext();
+  const highContextDiff = context.internalContext.fallbackDiff
+    .replaceAll('@@ -1 +1 @@', '@@ -1,81 +1,81 @@')
+    .replaceAll(/^(\+new-[^\n]+)$/gm, line =>
+      `${line}\n${Array.from({ length: 80 }, (_, index) =>
+        ` context-padding-${index}-${'x'.repeat(80)}`).join('\n')}`);
+  context.internalContext.fallbackDiffs = [
+    { contextLines: 80, snapshots, diff: highContextDiff },
+    { contextLines: 0, snapshots, diff: context.internalContext.fallbackDiff },
+  ];
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [],
+    limits: {
+      maxDiffChars: highContextDiff.length + 1,
+      maxFilesPerBatch: 10,
+      maxPromptBytes: 100_000,
+    },
+    prNumber: 42,
+  });
+
+  assert.equal(result.coverage.complete, true);
+  assert.ok(result.batches.some(batch => batch.diff.includes('context-padding')));
+  assert.deepEqual(result.batches.flatMap(batch => batch.recordIds).sort(),
+    records.map(record => record.id).sort());
+});
+
 test('prompt overflow only re-splits the oversized batch', {
   skip: !hasCompilerApi,
 }, () => {

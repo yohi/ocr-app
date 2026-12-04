@@ -16,8 +16,11 @@ function splitSingleHunk(prefix, header, body, maxChars) {
   let nextOld = Number(match[1]);
   let nextNew = Number(match[3]);
   const suffix = match[5] ?? '';
-  const render = (oldStart, oldCount, newStart, newCount) =>
-    `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${suffix}`;
+  const render = (oldStart, oldCount, newStart, newCount, compact = false) => {
+    const range = (start, count) =>
+      compact && count === 1 ? String(start) : `${start},${count}`;
+    return `@@ -${range(oldStart, oldCount)} +${range(newStart, newCount)} @@${suffix}`;
+  };
   const chunks = [];
   let chunkPrefix = prefix;
   let currentBody = [];
@@ -25,7 +28,18 @@ function splitSingleHunk(prefix, header, body, maxChars) {
   let currentNew = nextNew;
   let oldCount = 0;
   let newCount = 0;
-  const renderChunk = () => [...chunkPrefix, render(currentOld, oldCount, currentNew, newCount), ...currentBody].join('\n');
+  const renderChunk = (
+    body = currentBody,
+    oldStart = currentOld,
+    oldLength = oldCount,
+    newStart = currentNew,
+    newLength = newCount,
+  ) => {
+    const renderWith = compact =>
+      [...chunkPrefix, render(oldStart, oldLength, newStart, newLength, compact), ...body].join('\n');
+    const full = renderWith(false);
+    return full.length <= maxChars ? full : renderWith(true);
+  };
   const flush = () => {
     if (currentBody.length === 0) return;
     if (renderChunk().length > maxChars) throw new Error('DIFF_HUNK_UNSPLITTABLE');
@@ -39,8 +53,13 @@ function splitSingleHunk(prefix, header, body, maxChars) {
     else if (line.startsWith('-')) deltaOld = 1;
     else if (!line.startsWith('\\')) { deltaOld = 1; deltaNew = 1; }
     const candidate = [...currentBody, line];
-    const candidateLength = [...chunkPrefix,
-      render(currentOld, oldCount + deltaOld, currentNew, newCount + deltaNew), ...candidate].join('\n').length;
+    const candidateLength = renderChunk(
+      candidate,
+      currentOld,
+      oldCount + deltaOld,
+      currentNew,
+      newCount + deltaNew,
+    ).length;
     if (currentBody.length > 0 && candidateLength > maxChars) {
       flush();
       currentBody = [];

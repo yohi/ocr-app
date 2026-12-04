@@ -376,6 +376,27 @@ test('real Git diffs preserve canonical change records across metadata-bearing b
   }
 });
 
+test('real Git deletion diff fits the exact bound after its final LF is removed', () => {
+  const repo = createGitFixture({ 'src/deleted.js': 'removed\n' });
+  try {
+    repo.remove('src/deleted.js');
+    repo.commit();
+    const diff = repo.diff();
+    assert.ok(diff.endsWith('\n'));
+    const maxDiffChars = diff.length - 1;
+    assert.equal(diff.slice(0, -1).length, maxDiffChars);
+
+    const { batches, canonical } =
+      assertCanonicalCoverage(diff, maxDiffChars, 'deletion final-LF boundary');
+
+    assert.equal(canonical.records[0].kind, 'delete');
+    assert.equal(batches.length, 1);
+    assert.equal(batches[0].diff.length, maxDiffChars);
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('merge fails coverage when a reviewable file is missing from all batches', () => {
   const result = mergeBatchResults({
     results: [{ status: 'success', coverage: 1, findings: [], message: '' }],
