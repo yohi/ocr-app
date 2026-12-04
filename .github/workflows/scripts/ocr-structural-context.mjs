@@ -6,6 +6,7 @@ const DEFAULT_BUDGET = 6000;
 const SAFE_PATH = value => typeof value === 'string' && value.length > 0 && value.length <= 256
   && !/[\u0000-\u001f\u007f]/.test(value);
 const SAFE_SYMBOL = /^[A-Za-z0-9_$#.\-]{1,128}$/;
+const SAFE_GRAPH_KIND = /^[A-Za-z0-9_$#.-]{1,64}$/;
 const RELATIONS = new Set(['caller', 'callee', 'affected']);
 
 function safeLine(value) {
@@ -49,6 +50,38 @@ function graphNode(item, id = item?.id) {
     file,
     line,
   });
+}
+
+function safeSummaryPath(value) {
+  return SAFE_PATH(value) &&
+    !value.startsWith('/') &&
+    !value.startsWith('\\') &&
+    !/^[a-z]:/i.test(value) &&
+    !value.includes('\\') &&
+    value.split('/').every(segment =>
+      segment.length > 0 && segment !== '.' && segment !== '..');
+}
+
+function graphSummaryNode(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const file = safeSummaryPath(item.filePath) ? item.filePath : null;
+  const line = safeLine(item.startLine);
+  if (
+    item.kind !== undefined &&
+    item.kind !== null &&
+    (typeof item.kind !== 'string' || !SAFE_GRAPH_KIND.test(item.kind))
+  ) return null;
+  const kind = item.kind ?? null;
+  const name = typeof item.name === 'string' && (
+    SAFE_SYMBOL.test(item.name) ||
+    (kind === 'file' && (item.name === file || safeSummaryPath(item.name)))
+  ) ? item.name : null;
+  if (!file || line === null || !name) return null;
+  return Object.freeze({ id: null, name, kind, file, line });
+}
+
+function summaryIdentity(node) {
+  return `${node.file}\0${node.name}\0${node.line}`;
 }
 
 function validConfidence(value) {
@@ -233,6 +266,24 @@ export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS, anchor } = {
 
   const related = [];
   const seen = new Set();
+  const summaryIssues = new Set();
+  const appendRelated = (node, id = node?.id ?? null) => {
+    if (!node || !node.file || !node.name || node.line === null || id === targetId) return;
+    const identity = summaryIdentity(node);
+    const key = id === null ? `summary:${identity}` : `id:${id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const edge = id === null ? null : relationById.get(id);
+    related.push(Object.freeze({
+      id,
+      file: node.file,
+      symbol: node.name,
+      kind: node.kind,
+      line: node.line,
+      relation: edge?.role ?? 'affected',
+      confidence: edge?.confidence ?? null,
+    }));
+  };
   const definitionsForTarget = targetId
     ? value.definitions.filter(definition =>
       definition?.definition?.id === targetId ||
@@ -242,21 +293,67 @@ export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS, anchor } = {
     for (const item of Array.isArray(definition?.affected) ? definition.affected : []) {
       if (!item || !isGraphId(item.id) || item.id === targetId) continue;
       const node = graphNode(item);
-      if (!node || !node.file || !node.name || node.line === null || seen.has(node.id)) continue;
-      seen.add(node.id);
-      const edge = relationById.get(node.id);
-      related.push(Object.freeze({
-        id: node.id,
-        file: node.file,
-        symbol: node.name,
-        kind: node.kind,
-        line: node.line,
-        relation: edge?.role ?? 'affected',
-        confidence: edge?.confidence ?? null,
-      }));
+      appendRelated(node);
       if (related.length >= maxSymbols) break;
     }
     if (related.length >= maxSymbols) break;
+  }
+
+  if (targetId && Array.isArray(value.affected)) {
+    const summaryGroups = new Map();
+    for (const item of value.affected) {
+      if (item?.id !== undefined && item.id !== null) continue;
+      const node = graphSummaryNode(item);
+      if (!node) continue;
+      const identity = summaryIdentity(node);
+      let group = summaryGroups.get(identity);
+      if (!group) {
+        group = new Map();
+        summaryGroups.set(identity, group);
+      }
+      group.set(node.kind ?? '', node);
+    }
+
+    const targetIdentity = targetDefinition
+      ? summaryIdentity({
+        file: targetDefinition.filePath,
+        name: targetDefinition.name,
+        line: targetDefinition.startLine,
+      })
+      : anchorFile && anchorLine !== null
+        ? summaryIdentity({ file: anchorFile, name: anchorName, line: anchorLine })
+        : null;
+    for (const [identity, variants] of summaryGroups) {
+      if (related.length >= maxSymbols) break;
+      if (variants.size > 1) {
+        summaryIssues.add('AFFECTED_SUMMARY_AMBIGUOUS');
+        continue;
+      }
+      if (identity === targetIdentity) continue;
+      const summary = variants.values().next().value;
+      const matchingNodes = new Map();
+      for (const definition of definitionsForTarget) {
+        for (const item of Array.isArray(definition?.affected) ? definition.affected : []) {
+          const node = graphNode(item);
+          if (
+            node &&
+            summaryIdentity(node) === identity &&
+            (summary.kind === null || node.kind === summary.kind)
+          ) matchingNodes.set(node.id, node);
+        }
+      }
+      if (matchingNodes.size > 1) {
+        summaryIssues.add('AFFECTED_SUMMARY_AMBIGUOUS');
+        continue;
+      }
+      if (matchingNodes.size === 1) {
+        const [id, node] = matchingNodes.entries().next().value;
+        appendRelated(node, id);
+      } else {
+        appendRelated(summary, null);
+      }
+      if (related.length >= maxSymbols) break;
+    }
   }
 
   return Object.freeze({
@@ -264,7 +361,11 @@ export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS, anchor } = {
     targetId,
     related: Object.freeze(related),
     relations: graph.relations,
-    issues: Object.freeze([...new Set([...ambiguityIssues, ...graph.issues])].sort()),
+    issues: Object.freeze([...new Set([
+      ...ambiguityIssues,
+      ...graph.issues,
+      ...summaryIssues,
+    ])].sort()),
   });
 }
 
