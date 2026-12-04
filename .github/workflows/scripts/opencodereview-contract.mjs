@@ -22,6 +22,7 @@ function validFileRecord(file, { excluded = false } = {}) {
 const SNAPSHOT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const RULE_DIGEST_PATTERN = /^[0-9a-f]{64}$/i;
 const CHANGE_STATUSES = new Set(['added', 'deleted', 'modified', 'renamed', 'copied', 'type_changed']);
+const compareText = (left, right) => left < right ? -1 : left > right ? 1 : 0;
 
 function isSafeRelativePath(value) {
   return isNonEmptyString(value) &&
@@ -195,7 +196,7 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
     reviewableFiles: Object.freeze(reviewableFiles.map(file => Object.freeze(file))),
     excludedFiles: Object.freeze(excludedFiles.map(file => Object.freeze(file))),
     complete: issues.size === 0,
-    issues: Object.freeze([...issues].sort()),
+    issues: Object.freeze([...issues].sort(compareText)),
   });
 }
 

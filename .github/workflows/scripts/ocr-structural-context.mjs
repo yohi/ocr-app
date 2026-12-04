@@ -9,6 +9,10 @@ const SAFE_SYMBOL = /^[A-Za-z0-9_$#.\-]{1,128}$/;
 const SAFE_GRAPH_KIND = /^[A-Za-z0-9_$#.-]{1,64}$/;
 const RELATIONS = new Set(['caller', 'callee', 'affected']);
 
+function compareText(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function safeLine(value) {
   return Number.isSafeInteger(value) && value > 0 && value <= 10_000_000 ? value : null;
 }
@@ -199,7 +203,7 @@ export function parseGraphRelations({ impactJson, anchor, maxSymbols = MAX_SYMBO
 
   return Object.freeze({
     relations: Object.freeze(relations),
-    issues: Object.freeze([...issues].sort()),
+    issues: Object.freeze([...issues].sort(compareText)),
   });
 }
 
@@ -365,7 +369,7 @@ export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS, anchor } = {
       ...ambiguityIssues,
       ...graph.issues,
       ...summaryIssues,
-    ])].sort()),
+    ])].sort(compareText)),
   });
 }
 

@@ -18,6 +18,8 @@ const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_SNAPSHOT_BLOB_BYTES = 5 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES = 100 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 20_000;
+const SANDBOX_UID = 65532;
+const SANDBOX_GID = 65532;
 const SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const IMAGE_ID_PATTERN = /^sha256:[0-9a-f]{64}$/i;
 const SAFE_SYMBOL = /^[A-Za-z0-9_$#.\-]{1,128}$/;
@@ -35,6 +37,10 @@ const GENERATED_SEGMENTS = new Set([
   'generated', '__generated__', 'dist', 'build', 'coverage',
   '.next', '.nuxt', '.output', 'target', 'node_modules', '.cache',
 ]);
+
+function compareText(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 
 function safePath(value) {
   return typeof value === 'string' &&
@@ -122,8 +128,8 @@ export async function materializeSnapshot({
     throw new Error('CODEGRAPH_SNAPSHOT_INPUT_INVALID');
   }
   const root = resolve(destination);
-  await fs.promises.mkdir(root, { recursive: false, mode: 0o755 });
-  await fs.promises.chmod(root, 0o755);
+  await fs.promises.mkdir(root, { recursive: false, mode: 0o750 });
+  await fs.promises.chmod(root, 0o750);
   const issues = [];
   const excluded = new Set(Array.isArray(excludedPaths) ? excludedPaths : []);
   let timeoutRecorded = false;
@@ -135,20 +141,27 @@ export async function materializeSnapshot({
     }
     return true;
   };
-  const snapshotResult = blobManifest => Object.freeze({
-    root,
-    side,
-    commitSha: commitSha.toLowerCase(),
-    blobManifest: Object.freeze(blobManifest),
-    issues: Object.freeze(issues.sort()),
-  });
+  const snapshotResult = blobManifest => {
+    const sortedIssues = [...issues].sort(compareText);
+    return Object.freeze({
+      root,
+      side,
+      commitSha: commitSha.toLowerCase(),
+      blobManifest: Object.freeze(blobManifest),
+      issues: Object.freeze(sortedIssues),
+    });
+  };
   if (budgetExpired()) {
-    await fs.promises.mkdir(join(root, '.codegraph'), { recursive: false, mode: 0o555 });
+    const indexMount = join(root, '.codegraph');
+    await fs.promises.mkdir(indexMount, { recursive: false, mode: 0o550 });
+    await fs.promises.chmod(indexMount, 0o550);
     return snapshotResult([]);
   }
   const tree = await readTree(commitSha);
   if (budgetExpired()) {
-    await fs.promises.mkdir(join(root, '.codegraph'), { recursive: false, mode: 0o555 });
+    const indexMount = join(root, '.codegraph');
+    await fs.promises.mkdir(indexMount, { recursive: false, mode: 0o550 });
+    await fs.promises.chmod(indexMount, 0o550);
     return snapshotResult([]);
   }
   if (!Array.isArray(tree) || tree.length > MAX_TREE_ENTRIES) {
@@ -224,8 +237,16 @@ export async function materializeSnapshot({
       continue;
     }
     try {
-      await fs.promises.mkdir(dirname(entry.filePath), { recursive: true, mode: 0o755 });
-      await fs.promises.writeFile(entry.filePath, bytes, { flag: 'wx', mode: 0o444 });
+      const directory = dirname(entry.filePath);
+      await fs.promises.mkdir(directory, { recursive: true, mode: 0o750 });
+      let current = directory;
+      while (isWithin(root, current)) {
+        await fs.promises.chmod(current, 0o750);
+        if (current === root) break;
+        current = dirname(current);
+      }
+      await fs.promises.writeFile(entry.filePath, bytes, { flag: 'wx', mode: 0o440 });
+      await fs.promises.chmod(entry.filePath, 0o440);
     } catch {
       issues.push('SNAPSHOT_WRITE_FAILED');
       continue;
@@ -240,7 +261,9 @@ export async function materializeSnapshot({
     }));
   }
   // This trusted empty mount point is never populated from the Git tree.
-  await fs.promises.mkdir(join(root, '.codegraph'), { recursive: false, mode: 0o555 });
+  const indexMount = join(root, '.codegraph');
+  await fs.promises.mkdir(indexMount, { recursive: false, mode: 0o550 });
+  await fs.promises.chmod(indexMount, 0o550);
   return snapshotResult(blobManifest);
 }
 
@@ -314,7 +337,9 @@ function containerCommand(runtimeArgs) {
   return [...fixedEnvArgs(), 'node', ...runtimeArgs];
 }
 
-function validRuntimeInputs({ snapshot, indexRoot, imageIdentity, runner, runtimeArgs }) {
+function validRuntimeInputs({
+  snapshot, indexRoot, imageIdentity, runner, runtimeArgs, supplementalGroupIds,
+}) {
   return snapshot &&
     ['base', 'head'].includes(snapshot.side) &&
     typeof snapshot.root === 'string' &&
@@ -325,6 +350,12 @@ function validRuntimeInputs({ snapshot, indexRoot, imageIdentity, runner, runtim
     isWithin(resolve(dirname(snapshot.root)), resolve(snapshot.root)) &&
     IMAGE_ID_PATTERN.test(imageIdentity ?? '') &&
     typeof runner === 'function' &&
+    Array.isArray(supplementalGroupIds) &&
+    supplementalGroupIds.length <= 2 &&
+    supplementalGroupIds.every(groupId =>
+      Number.isSafeInteger(groupId) && groupId >= 0 && groupId <= 0xffff_ffff &&
+      groupId !== SANDBOX_GID) &&
+    new Set(supplementalGroupIds).size === supplementalGroupIds.length &&
     Array.isArray(runtimeArgs) &&
     runtimeArgs.every(value => typeof value === 'string' && !/[\u0000-\u001f\u007f]/.test(value));
 }
@@ -382,7 +413,9 @@ function errorReason(error) {
   return 'runner_error';
 }
 
-function inspectMatches(inspect, { snapshot, indexRoot, imageIdentity, runtimeArgs }) {
+function inspectMatches(inspect, {
+  snapshot, indexRoot, imageIdentity, runtimeArgs, supplementalGroupIds,
+}) {
   if (!Array.isArray(inspect) || inspect.length !== 1) return false;
   const container = inspect[0];
   const host = container?.HostConfig;
@@ -392,7 +425,8 @@ function inspectMatches(inspect, { snapshot, indexRoot, imageIdentity, runtimeAr
     (host?.CpuQuota === 100_000 && host?.CpuPeriod === 100_000);
   if (
     container?.Image !== imageIdentity ||
-    config?.User !== '65532:65532' ||
+    config?.User !== `${SANDBOX_UID}:${SANDBOX_GID}` ||
+    JSON.stringify(host?.GroupAdd ?? []) !== JSON.stringify(supplementalGroupIds.map(String)) ||
     JSON.stringify(config?.Entrypoint) !== JSON.stringify(['/usr/bin/env']) ||
     config?.WorkingDir !== '/workspace' ||
     JSON.stringify(config?.Cmd) !== JSON.stringify(containerCommand(runtimeArgs)) ||
@@ -424,10 +458,12 @@ function inspectMatches(inspect, { snapshot, indexRoot, imageIdentity, runtimeAr
 }
 
 async function runContainer({
-  snapshot, indexRoot, imageIdentity, runtimeArgs, runner = dockerRunner,
+  snapshot, indexRoot, imageIdentity, runtimeArgs, supplementalGroupIds = [], runner = dockerRunner,
   limits = {},
 } = {}) {
-  if (!validRuntimeInputs({ snapshot, indexRoot, imageIdentity, runner, runtimeArgs })) {
+  if (!validRuntimeInputs({
+    snapshot, indexRoot, imageIdentity, runner, runtimeArgs, supplementalGroupIds,
+  })) {
     return { status: 'unavailable', stdout: '', reason: 'input_invalid', cleanupComplete: true };
   }
   const timeoutMs = Math.max(1, Math.min(MAX_COMMAND_MS, limits.timeoutMs ?? MAX_COMMAND_MS));
@@ -463,7 +499,8 @@ async function runContainer({
       const createArgs = [
         'create',
         '--name', name,
-        '--user', '65532:65532',
+        '--user', `${SANDBOX_UID}:${SANDBOX_GID}`,
+        ...supplementalGroupIds.flatMap(groupId => ['--group-add', String(groupId)]),
         '--workdir', '/workspace',
         '--network', 'none',
         '--ipc', 'private',
@@ -497,7 +534,9 @@ async function runContainer({
         }
         if (
           result.reason === 'runner_error' &&
-          !inspectMatches(inspect, { snapshot, indexRoot, imageIdentity, runtimeArgs })
+          !inspectMatches(inspect, {
+            snapshot, indexRoot, imageIdentity, runtimeArgs, supplementalGroupIds,
+          })
         ) {
           result = { ...result, reason: 'isolation_mismatch' };
         } else if (result.reason === 'runner_error') {
@@ -544,7 +583,8 @@ async function runContainer({
 }
 
 export async function runIsolatedCodeGraph({
-  snapshot, cliArgs, indexRoot, imageIdentity, limits, runner = dockerRunner,
+  snapshot, cliArgs, indexRoot, imageIdentity, supplementalGroupIds = [],
+  limits, runner = dockerRunner,
   isolationVerified = false,
 } = {}) {
   if (isolationVerified !== true) {
@@ -558,6 +598,7 @@ export async function runIsolatedCodeGraph({
     indexRoot,
     imageIdentity,
     runtimeArgs: [CODEGRAPH_SHIM, ...cliArgs],
+    supplementalGroupIds,
     limits,
     runner,
   });
@@ -583,7 +624,8 @@ await new Promise(resolve => {
 });
 console.log(JSON.stringify({
   uid: process.getuid(),
-  envKeys: Object.keys(process.env).sort(),
+  envKeys: Object.keys(process.env).sort((left, right) =>
+    left < right ? -1 : left > right ? 1 : 0),
   sourceWritable,
   indexWritable,
   hostCanaryVisible: fs.existsSync(process.argv[1]),
@@ -595,7 +637,7 @@ console.log(JSON.stringify({
 const PROBE_EVAL = `eval(Buffer.from('${Buffer.from(PROBE_SCRIPT, 'utf8').toString('base64')}', 'base64').toString('utf8'))`;
 
 export async function probeIsolatedCodeGraph({
-  snapshot, indexRoot, imageIdentity, limits, runner = dockerRunner,
+  snapshot, indexRoot, imageIdentity, supplementalGroupIds = [], limits, runner = dockerRunner,
 } = {}) {
   if (
     !snapshot ||
@@ -604,6 +646,7 @@ export async function probeIsolatedCodeGraph({
     !isAbsolute(snapshot.root) ||
     typeof indexRoot !== 'string' ||
     !isAbsolute(indexRoot) ||
+    !Array.isArray(supplementalGroupIds) ||
     !IMAGE_ID_PATTERN.test(imageIdentity ?? '') ||
     typeof runner !== 'function'
   ) {
@@ -620,6 +663,7 @@ export async function probeIsolatedCodeGraph({
         snapshot,
         indexRoot,
         imageIdentity,
+        supplementalGroupIds,
         runtimeArgs: ['-e', PROBE_EVAL, hostCanaryPath],
         runner,
         limits: {
@@ -718,12 +762,21 @@ function parseSymbolInventory(source, file, side) {
 export function parseNodeOutput(source) {
   if (typeof source !== 'string' || Buffer.byteLength(source, 'utf8') > MAX_OUTPUT_BYTES) return [];
   const parsed = [];
-  const fencePattern = /```[^\r\n]*\r?\n([\s\S]*?)\r?\n```/g;
   let priorEnd = 0;
-  let match;
-  while ((match = fencePattern.exec(source)) !== null) {
-    const heading = source.slice(priorEnd, match.index);
-    priorEnd = fencePattern.lastIndex;
+  let searchFrom = 0;
+  while (true) {
+    const opening = source.indexOf('```', searchFrom);
+    if (opening < 0) break;
+    const openingLineEnd = source.indexOf('\n', opening + 3);
+    if (openingLineEnd < 0) break;
+    const contentStart = openingLineEnd + 1;
+    const closing = source.indexOf('\n```', contentStart);
+    if (closing < 0) break;
+    const contentEnd = source[closing - 1] === '\r' ? closing - 1 : closing;
+    const heading = source.slice(priorEnd, opening);
+    const content = source.slice(contentStart, contentEnd);
+    priorEnd = closing + 4;
+    searchFrom = priorEnd;
     const nameMatch = [...heading.matchAll(/^\*\*([^*\r\n]+)\*\* \(([^)\r\n]+)\)\s*$/gm)].at(-1);
     const locationMatch = [...heading.matchAll(/^\*\*Location:\*\* (.+):(\d+)\s*$/gm)].at(-1);
     if (!nameMatch || !locationMatch || !SAFE_SYMBOL.test(nameMatch[1])) continue;
@@ -731,7 +784,7 @@ export function parseNodeOutput(source) {
     const startLine = Number(locationMatch[2]);
     if (!safePath(file) || !Number.isSafeInteger(startLine) || startLine < 1) continue;
 
-    const sourceLines = match[1].split(/\r?\n/);
+    const sourceLines = content.split(/\r?\n/);
     const lineNumbers = [];
     let complete = sourceLines.length > 0;
     for (const sourceLine of sourceLines) {
@@ -912,6 +965,7 @@ export async function buildStructuralContext({
       cliArgs,
       indexRoot: options.indexRoot,
       imageIdentity: options.imageIdentity,
+      supplementalGroupIds: options.supplementalGroupIds,
       limits: { timeoutMs: options.timeoutMs, maxBuffer: options.maxBuffer },
       isolationVerified: options.isolationVerified,
     }));
@@ -931,8 +985,8 @@ export async function buildStructuralContext({
       const indexRoot = join(workRoot, `index-${side}`);
       let snapshot;
       try {
-        await fs.promises.mkdir(indexRoot, { recursive: false, mode: 0o777 });
-        await fs.promises.chmod(indexRoot, 0o777);
+        await fs.promises.mkdir(indexRoot, { recursive: false, mode: 0o770 });
+        await fs.promises.chmod(indexRoot, 0o770);
         snapshot = await materializeSnapshot({
           commitSha,
           side,
@@ -967,6 +1021,10 @@ export async function buildStructuralContext({
         issues: [...snapshot.issues],
         snapshot,
         indexRoot,
+        supplementalGroupIds: [...new Set([
+          (await fs.promises.stat(snapshot.root)).gid,
+          (await fs.promises.stat(indexRoot)).gid,
+        ])].filter(groupId => groupId !== SANDBOX_GID).sort((left, right) => left - right),
       };
       sideState.set(side, state);
 
@@ -975,6 +1033,7 @@ export async function buildStructuralContext({
         probeResult = safeRunResult(await isolationProbe({
           snapshot,
           indexRoot,
+          supplementalGroupIds: state.supplementalGroupIds,
           imageIdentity,
           limits: {
             ...effectiveLimits,
@@ -1004,6 +1063,7 @@ export async function buildStructuralContext({
         ], {
           snapshot,
           indexRoot,
+          supplementalGroupIds: state.supplementalGroupIds,
           imageIdentity,
           timeoutMs: Math.min(effectiveLimits.timeoutMs, MAX_COMMAND_MS, remainingMs()),
           maxBuffer: effectiveLimits.maxBuffer,
@@ -1081,6 +1141,7 @@ export async function buildStructuralContext({
             return safeRunResult(await isolatedRun(cliPath, args, {
               snapshot: state.snapshot,
               indexRoot: state.indexRoot,
+              supplementalGroupIds: state.supplementalGroupIds,
               imageIdentity,
               timeoutMs: Math.min(effectiveLimits.timeoutMs, MAX_COMMAND_MS, remainingMs()),
               maxBuffer: effectiveLimits.maxBuffer,

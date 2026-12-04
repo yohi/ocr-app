@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile as nodeExecFile } from 'node:child_process';
-import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,41 +59,57 @@ test('parseNodeOutput extracts the complete source range observed from CodeGraph
     'a non-contiguous or incomplete source block must not become a confirmed range');
 });
 
+test('parseNodeOutput handles repeated unterminated fence markers within the bounded output size', () => {
+  const unterminated = '```'.repeat(10_000);
+  assert.equal(Buffer.byteLength(unterminated, 'utf8') < 1024 * 1024, true);
+  assert.deepEqual(structural.parseNodeOutput(unterminated), []);
+});
+
 test('materializeSnapshot copies only safe regular Git blobs into a non-executable passive tree', async () => {
   assert.equal(typeof structural.materializeSnapshot, 'function',
     'the passive Git snapshot builder must be available');
   const root = await mkdtemp(join(tmpdir(), 'codegraph-snapshot-test-'));
   const destination = join(root, 'head');
   const blobReads = [];
-  const result = await structural.materializeSnapshot({
-    commitSha: 'a'.repeat(40),
-    side: 'head',
-    destination,
-    readTree: async commitSha => {
-      assert.equal(commitSha, 'a'.repeat(40));
-      return [
-        { mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/changed.js' },
-        { mode: '100755', type: 'blob', objectId: '2'.repeat(40), path: 'bin/tool.js' },
-        { mode: '120000', type: 'blob', objectId: '3'.repeat(40), path: 'external-link' },
-        { mode: '160000', type: 'commit', objectId: '4'.repeat(40), path: 'vendor/module' },
-        { mode: '100644', type: 'blob', objectId: '5'.repeat(40), path: '../escape.js' },
-        { mode: '100644', type: 'blob', objectId: '6'.repeat(40), path: '.git/config' },
-        { mode: '100644', type: 'blob', objectId: '7'.repeat(40), path: '.codegraph/config.json' },
-        { mode: '100644', type: 'blob', objectId: '8'.repeat(40), path: '.opencodereview/rules.json' },
-        { mode: '100644', type: 'blob', objectId: '9'.repeat(40), path: '.env.production' },
-        { mode: '100644', type: 'blob', objectId: 'a'.repeat(40), path: 'docs/excluded.md' },
-        { mode: '100644', type: 'blob', objectId: 'b'.repeat(40), path: 'src/generated/client.ts' },
-      ];
-    },
-    readBlob: async objectId => {
-      blobReads.push(objectId);
-      return Buffer.from(`blob ${objectId}\n`);
-    },
-    excludedPaths: ['docs/excluded.md'],
-  });
+  const previousUmask = process.umask(0o077);
+  let result;
+  try {
+    result = await structural.materializeSnapshot({
+      commitSha: 'a'.repeat(40),
+      side: 'head',
+      destination,
+      readTree: async commitSha => {
+        assert.equal(commitSha, 'a'.repeat(40));
+        return [
+          { mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/changed.js' },
+          { mode: '100755', type: 'blob', objectId: '2'.repeat(40), path: 'bin/tool.js' },
+          { mode: '120000', type: 'blob', objectId: '3'.repeat(40), path: 'external-link' },
+          { mode: '160000', type: 'commit', objectId: '4'.repeat(40), path: 'vendor/module' },
+          { mode: '100644', type: 'blob', objectId: '5'.repeat(40), path: '../escape.js' },
+          { mode: '100644', type: 'blob', objectId: '6'.repeat(40), path: '.git/config' },
+          { mode: '100644', type: 'blob', objectId: '7'.repeat(40), path: '.codegraph/config.json' },
+          { mode: '100644', type: 'blob', objectId: '8'.repeat(40), path: '.opencodereview/rules.json' },
+          { mode: '100644', type: 'blob', objectId: '9'.repeat(40), path: '.env.production' },
+          { mode: '100644', type: 'blob', objectId: 'a'.repeat(40), path: 'docs/excluded.md' },
+          { mode: '100644', type: 'blob', objectId: 'b'.repeat(40), path: 'src/generated/client.ts' },
+        ];
+      },
+      readBlob: async objectId => {
+        blobReads.push(objectId);
+        return Buffer.from(`blob ${objectId}\n`);
+      },
+      excludedPaths: ['docs/excluded.md'],
+    });
+  } finally {
+    process.umask(previousUmask);
+  }
 
   try {
     assert.equal(result.root, destination);
+    assert.equal((await lstat(destination)).mode & 0o777, 0o750);
+    assert.equal((await lstat(join(destination, 'src'))).mode & 0o777, 0o750);
+    assert.equal((await lstat(join(destination, 'src/changed.js'))).mode & 0o777, 0o440);
+    assert.equal((await lstat(join(destination, '.codegraph'))).mode & 0o777, 0o550);
     assert.deepEqual(result.blobManifest.map(({ path, mode, side }) => ({ path, mode, side })), [
       { path: 'src/changed.js', mode: '100644', side: 'head' },
       { path: 'bin/tool.js', mode: '100755', side: 'head' },
@@ -159,10 +175,19 @@ test('buildStructuralContext resolves a long changed function independently in b
         path: 'src/a.js',
       }],
       readBlob: async objectId => Buffer.from(`synthetic ${objectId}\n`),
-      isolationProbe: async ({ snapshot, indexRoot }) => ({
-        status: 'complete', stdout: '', reason: null, cleanupComplete: true,
-        side: snapshot.side, indexRoot,
-      }),
+      isolationProbe: async ({ snapshot, indexRoot, supplementalGroupIds }) => {
+        assert.equal((await lstat(snapshot.root)).mode & 0o777, 0o750);
+        assert.equal((await lstat(indexRoot)).mode & 0o777, 0o770);
+        const hostGroupIds = [...new Set([
+          (await stat(snapshot.root)).gid,
+          (await stat(indexRoot)).gid,
+        ])].filter(gid => gid !== 65532).sort((left, right) => left - right);
+        assert.deepEqual(supplementalGroupIds, hostGroupIds);
+        return {
+          status: 'complete', stdout: '', reason: null, cleanupComplete: true,
+          side: snapshot.side, indexRoot,
+        };
+      },
       runCommand: async (_cliPath, args, options) => {
         calls.push({ args, options });
         const side = options.snapshot.side;
@@ -427,6 +452,145 @@ test('runIsolatedCodeGraph refuses execution until a Docker isolation probe is v
   assert.equal(invocations, 0, 'an unverified sandbox must never start CodeGraph');
 });
 
+test('isolation probe runs in a fresh process without parent-module bindings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-probe-script-test-'));
+  const snapshot = { root: join(root, 'snapshot'), side: 'head' };
+  const indexRoot = join(root, 'index');
+  const imageIdentity = `sha256:${'a'.repeat(64)}`;
+  const supplementalGroupIds = [1001];
+  let createArgs;
+  let probeOutput = '';
+  let probeProcessError = null;
+  const runner = async args => {
+    if (args[0] === 'image') return { stdout: `${imageIdentity}\n` };
+    if (args[0] === 'create') {
+      createArgs = args;
+      return { stdout: 'container-id\n' };
+    }
+    if (args[0] === 'inspect') {
+      const command = createArgs.slice(createArgs.indexOf(imageIdentity) + 1);
+      return {
+        stdout: JSON.stringify([{
+          Image: imageIdentity,
+          Config: {
+            User: '65532:65532',
+            Entrypoint: ['/usr/bin/env'],
+            WorkingDir: '/workspace',
+            Cmd: command,
+          },
+          HostConfig: {
+            NetworkMode: 'none',
+            IpcMode: 'private',
+            PidMode: 'private',
+            ReadonlyRootfs: true,
+            Privileged: false,
+            CapDrop: ['ALL'],
+            SecurityOpt: ['no-new-privileges:true'],
+            Memory: 536870912,
+            CpuQuota: 100000,
+            CpuPeriod: 100000,
+            PidsLimit: 128,
+            GroupAdd: supplementalGroupIds.map(String),
+            Devices: [],
+            Tmpfs: { '/tmp': 'rw,noexec,nosuid,nodev,size=67108864' },
+          },
+          Mounts: [
+            { Type: 'bind', Source: snapshot.root, Destination: '/workspace', RW: false },
+            { Type: 'bind', Source: indexRoot, Destination: '/workspace/.codegraph', RW: true },
+          ],
+        }]),
+      };
+    }
+    if (args[0] === 'start') {
+      const command = createArgs.slice(createArgs.indexOf(imageIdentity) + 1);
+      const nodeIndex = command.indexOf('node');
+      const env = Object.fromEntries(command.slice(1, nodeIndex).map(value => {
+        const separator = value.indexOf('=');
+        return [value.slice(0, separator), value.slice(separator + 1)];
+      }));
+      const bootstrap = `
+        const Module = require('node:module');
+        const { EventEmitter } = require('node:events');
+        const originalLoad = Module._load;
+        Module._load = function(request, parent, isMain) {
+          if (request === 'node:fs') return {
+            readFileSync(path) {
+              if (path === '/opt/codegraph/node_modules/@colbymchenry/codegraph/package.json') {
+                return '{"version":"1.6.7"}';
+              }
+              throw new Error('unexpected probe file read');
+            },
+            writeFileSync(path) {
+              if (path === '/workspace/.ocr-isolation-source-probe') {
+                throw new Error('source mount is read-only');
+              }
+              if (path !== '/workspace/.codegraph/.ocr-isolation-index-probe') {
+                throw new Error('unexpected probe file write');
+              }
+            },
+            unlinkSync() {},
+            existsSync() { return false; },
+          };
+          if (request === 'node:net') return {
+            createConnection() {
+              const socket = new EventEmitter();
+              socket.setTimeout = () => socket;
+              socket.destroy = () => {};
+              const once = socket.once.bind(socket);
+              socket.once = (event, callback) => {
+                once(event, callback);
+                if (event === 'error') process.nextTick(() => socket.emit('error', new Error('blocked')));
+                return socket;
+              };
+              return socket;
+            },
+          };
+          return originalLoad.call(this, request, parent, isMain);
+        };
+        process.getuid = () => 65532;
+      `;
+      try {
+        const child = await execFile(process.execPath, [
+          '-e',
+          `${bootstrap}\n${command[nodeIndex + 2]}`,
+          command[nodeIndex + 3],
+        ], { encoding: 'utf8', env });
+        probeOutput = child.stdout;
+      } catch (error) {
+        probeProcessError = error;
+      }
+      return { stdout: probeOutput };
+    }
+    if (args[0] === 'rm') return { stdout: '' };
+    throw new Error(`unexpected Docker operation ${args[0]}`);
+  };
+
+  try {
+    const result = await structural.probeIsolatedCodeGraph({
+      snapshot,
+      indexRoot,
+      imageIdentity,
+      supplementalGroupIds,
+      runner,
+    });
+
+    assert.equal(probeProcessError, null,
+      `the embedded isolation probe must run independently: ${probeProcessError?.stderr ?? ''}`);
+    assert.equal(result.status, 'complete');
+    assert.deepEqual(JSON.parse(probeOutput), {
+      uid: 65532,
+      envKeys: ['CODEGRAPH_TELEMETRY', 'HOME', 'LANG', 'PATH', 'TMPDIR'],
+      sourceWritable: false,
+      indexWritable: true,
+      hostCanaryVisible: false,
+      networkBlocked: true,
+      codegraphVersion: '1.6.7',
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('runIsolatedCodeGraph verifies Docker confinement and removes its container', async () => {
   assert.equal(typeof structural.runIsolatedCodeGraph, 'function',
     'the isolated CodeGraph runner must be available');
@@ -453,6 +617,7 @@ test('runIsolatedCodeGraph verifies Docker confinement and removes its container
       CpuQuota: 100000,
       CpuPeriod: 100000,
       PidsLimit: 128,
+      GroupAdd: ['1001'],
       Devices: [],
       Tmpfs: { '/tmp': 'rw,noexec,nosuid,nodev,size=67108864' },
       NanoCpus: 1000000000,
@@ -478,6 +643,7 @@ test('runIsolatedCodeGraph verifies Docker confinement and removes its container
     snapshot: { root: '/tmp/snapshot-head', side: 'head' },
     cliArgs,
     indexRoot: '/tmp/index-head',
+    supplementalGroupIds: [1001],
     imageIdentity,
     isolationVerified: true,
     limits: { timeoutMs: 75, maxBuffer: 2 * 1024 * 1024 },
@@ -509,6 +675,10 @@ test('runIsolatedCodeGraph verifies Docker confinement and removes its container
   assert.ok(create.includes('--pull=never'));
   assert.ok(create.includes('--user'));
   assert.ok(create.includes('65532:65532'));
+  assert.deepEqual(
+    create.flatMap((value, index) => value === '--group-add' ? [create[index + 1]] : []),
+    ['1001'],
+  );
   assert.ok(create.some(value => value.includes('src=/tmp/snapshot-head') &&
     value.includes('dst=/workspace') && value.endsWith('readonly')));
   assert.ok(create.some(value => value.includes('src=/tmp/index-head') &&
@@ -548,6 +718,7 @@ test('runIsolatedCodeGraph blocks a mismatched Docker inspect and cleans up on t
       CpuQuota: 100000,
       CpuPeriod: 100000,
       PidsLimit: 128,
+      GroupAdd: ['1001'],
       Devices: [],
       Tmpfs: { '/tmp': 'rw,noexec,nosuid,nodev,size=67108864' },
       NanoCpus: 1000000000,
@@ -571,6 +742,7 @@ test('runIsolatedCodeGraph blocks a mismatched Docker inspect and cleans up on t
       snapshot: { root: '/tmp/snapshot-head', side: 'head' },
       cliArgs,
       indexRoot: '/tmp/index-head',
+      supplementalGroupIds: [1001],
       imageIdentity,
       isolationVerified: true,
       runner: async args => {
@@ -620,6 +792,7 @@ test('runIsolatedCodeGraph reports cleanup failure after an inspect mismatch', a
       CpuQuota: 0,
       CpuPeriod: 0,
       PidsLimit: 128,
+      GroupAdd: ['1001'],
       Devices: [],
       Tmpfs: { '/tmp': 'rw,noexec,nosuid,nodev,size=67108864' },
     },
@@ -633,6 +806,7 @@ test('runIsolatedCodeGraph reports cleanup failure after an inspect mismatch', a
     snapshot: { root: '/tmp/snapshot-head', side: 'head' },
     cliArgs,
     indexRoot: '/tmp/index-head',
+    supplementalGroupIds: [1001],
     imageIdentity,
     isolationVerified: true,
     runner: async args => {

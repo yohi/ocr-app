@@ -23,6 +23,10 @@ const INSTRUCTION_FILES = new Set([
   'agents.md', 'claude.md', 'gemini.md', 'copilot-instructions.md', '.cursorrules',
 ]);
 
+function compareText(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function deepFreeze(value) {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
   for (const child of Object.values(value)) deepFreeze(child);
@@ -263,7 +267,7 @@ export function normalizeEvidence({ records, snapshots: rawSnapshots } = {}) {
       issues.add(error.code ?? 'EVIDENCE_RECORD_INVALID');
     }
   }
-  return deepFreeze({ evidence, issues: [...issues].sort() });
+  return deepFreeze({ evidence, issues: [...issues].sort(compareText) });
 }
 
 export function authorizeSource() {
@@ -446,7 +450,7 @@ export const OFFLINE_SYNTHETIC_EVIDENCE = deepFreeze([{
 function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
   if (value && typeof value === 'object') {
-    const entries = Object.keys(value).sort().map(key =>
+    const entries = Object.keys(value).sort(compareText).map(key =>
       `${JSON.stringify(key)}:${stableJson(value[key])}`);
     return `{${entries.join(',')}}`;
   }
