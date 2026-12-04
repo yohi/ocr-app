@@ -287,3 +287,14 @@ test('missing configured decision model is not reported as a fixed provider mode
   const summary = formatModelSummary({ mode: 'off', enabled: 'true' });
   assert.ok(summary.includes('判断特化LLMモデル（設定） | 未確認'));
 });
+
+test('summary displays a run-audited independent terminal without claiming certified quality', () => {
+  const terminal = 'gemini-4-neon-high';
+  const summary = formatModelSummary({
+    mode: 'off', enabled: 'true', configuredReviewModel: terminal, reviewModelCatalog: catalogFixture,
+    selectedRoute: { selected_model_id: 'claude-opus-5-5-high', terminal_model_id: terminal },
+    audit: { effective_mode: 'off', decision_llm_enabled: true, executed_review_model: null,
+      host_success_model: terminal, attempted_review_models: ['claude-opus-5-5-high', terminal] },
+  });
+  assert.match(summary, /gemini-4-neon-high.*Terminal・品質保証対象外/);
+});

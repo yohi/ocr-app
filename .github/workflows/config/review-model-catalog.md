@@ -41,3 +41,83 @@ The checked-in `review-model-catalog.json` is retained as a fixture/bootstrap
 source, not a production fallback. Authorized routing audit artifacts include
 the exact normalized catalog snapshot used by that run and retain it for 30
 days.
+
+
+## Terminal Model（off + Decision）
+
+`OCR_LLM_MODEL` は管理者が選択する最終救済モデルであり、動的ルーティングの
+認定カタログとは別の設定である。認定済みの従来モデルは既存の認定経路を維持する。
+カタログ未登録または未認定のモデルでも、設定とRun-bound routeが一致し、信頼済み
+CLIの現在の `models` 一覧に存在し、明示的な禁止・失効がない場合は最終候補となる。
+利用可能性を確認できない場合は候補から除外し、通常のルーティングは維持する。
+実際にレビューを実行できることや利用枠が残っていることを保証するものではない。
+
+独立承認の証跡はRunner内の `ocr-routing/terminal-authorization.json` に保存され、
+監査とアップロード前にRun、対象Repository、CLI SHAおよび最新の失効状態を照合する。
+このモデルの成功は認定済みモデルの品質を証明しない。
+`host_success_model` と `attempted_review_models` に実績を記録する一方、
+独立Terminalが成功したレビューは `review_quality_measured=false` とする。
+
+禁止・失効はカタログ内の suspended/revoked、既存認定の失効参照、または
+保護された `routing-authorization.json` の revoked_refs に登録された独立参照
+`OWNER-TERMINAL-MODEL-<モデルIDのSHA-256を大文字16進で表記>` で判定する。
+Variablesの変更者は既存の信頼済みモデル構成管理者に限定する。
+Shadow、Enforce、通常のLegacy経路にはこの例外を適用しない。
+
+## LLM用カタログ生成プロンプト
+
+以下のプロンプトをChatGPT、Claude、Geminiまたはリポジトリにアクセスできる
+AIエージェントに渡し、末尾に今回のモデル構成変更要望を追記する。
+実際の適用はHuman Ownerが承認した後に行う。
+
+### コピー用プロンプト
+
+~~~text
+あなたは yohi/ocr-app のReview Model Catalog生成支援エージェントです。
+Human Ownerの指定を基に、OCR_REVIEW_MODEL_CATALOG_JSON と
+OCR_REVIEW_MODEL_CATALOG_SHA256 の候補を生成してください。
+
+1. 最新masterの .github/workflows/config/review-model-catalog.schema.json、
+   review-model-catalog.md、review-certification-index.json、routing-evidence/、
+   scripts/validate-review-model-catalog.mjs、scripts/hash-review-model-catalog.mjs
+   を確認してください（scriptsは .github/workflows/scripts/ 配下）。
+   実際のRepository Variableを読み取れる場合はそれを基準とします。
+   チェックイン済みJSONを本番現在値と仮定しないでください。
+   不足する場合は現行JSON、CLIモデル一覧、優先順位をOwnerに確認してください。
+2. モデルID、CLIでの利用可否、推論・コードレビュー適性、速度、利用枠、
+   Preview/廃止状態、共有制限を確認し、fast/deepに適した優先順位を提案してください。
+   最新のモデル情報は公式情報を優先し、実測・推測・Certificationを区別してください。
+   fastは低～中リスク・効率重視、deepは認証、セキュリティ、設計、インフラなど
+   複雑なレビューを想定します。ただしTierは既存認定と一致させてください。
+3. schema_versionは"1"、unknown_risk_strategyは"deep"。
+   catalog_versionは現行値を維持し、全モデルと一致させてください。
+   modelsには model_id, capability_tier, certification_status,
+   certification_reference, allowed_fallbacks, catalog_version のみを設定。
+   strategies.fast/deepには preferred_model_id を設定。
+   ID重複、存在しない参照、自己参照、循環、重複Fallback、deepからfastへの
+   Tier低下を禁止。Fallback順序は配列順。JSONはUTF-8 48KiB以内。
+   現行Schemaの制約を優先してください。
+4. certifiedは真正な既存証拠・Index・CLI Inventory・失効状態を確認した場合のみ。
+   既存Referenceを正確に転記し、SHA、証拠、承認を捏造しないでください。
+   pending/suspended/revokedはreference=nullで、実行対象へ追加しないでください。
+   未認定モデルは必要なら別途候補として報告し、無断で認定しないでください。
+   PreferredとFallbackは運用モードのValidatorを満たすモデルに限定してください。
+   既存認定が不足している場合は実行可能な構成を作れない旨を報告してください。
+5. OCR_LLM_MODELは別管理のTerminal Modelです。Terminalのためだけに
+   動的Catalogへモデルを登録したり認定を捏造したりしないでください。
+   独立承認が未導入の環境では現行の承認要件を説明してください。
+6. 生成したJSONを一時ファイルに保存し、リポジトリルートから
+   node .github/workflows/scripts/hash-review-model-catalog.mjs review-model-catalog.json
+   でCanonical Digestを実際に計算してください。
+   通常のsha256sumやLLMによる推測を禁止。実行不可の場合はNOT_COMPUTED。
+   利用可能な環境ではSchema、意味的制約、実行資格を既存Validatorで検証してください。
+7. 出力は、推奨構成、現行設定との差分、完全なJSON（コメント・仮値なし）、
+   実計算したDigest、Terminal設定案、検証済み/未検証、Ownerの最小操作。
+   不足情報があれば実行可能と称さないでください。
+   JSONとDigestの両方を一致させてから適用することを説明してください。
+8. リポジトリ・Variables・認定証拠の更新、Workflow起動、実モデルへのPRデータ送信、
+   次のTaskの自動開始は禁止。JSONと検証結果の提示で停止してください。
+
+今回の変更要望：
+【ここにモデル一覧、利用可能モデル、優先順位、運用方針を記載】
+~~~

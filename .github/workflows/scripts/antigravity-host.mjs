@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
 import { formatModelAttemptDiagnostic } from './ocr-public-failure.mjs';
+import { isSafeTerminalModelId } from './terminal-model-authorization.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
 import { isRateLimitExhausted, markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 
@@ -217,7 +218,7 @@ export function extractPayload(raw) {
 
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
-  authorizeBeforeSpawn, onDiagnostic, attemptIndex, modelCatalog }) {
+  authorizeBeforeSpawn, onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   if (typeof authorizeBeforeSpawn === 'function') {
     try {
@@ -257,6 +258,7 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
       const trustedModelIds = Array.isArray(modelCatalog?.models)
         ? modelCatalog.models.map(entry => entry?.model_id)
         : [];
+      if (independentTerminalModel === effectiveModel && isSafeTerminalModelId(effectiveModel)) trustedModelIds.push(effectiveModel);
       onDiagnostic(formatModelAttemptDiagnostic({
         model: effectiveModel, attempt: attemptIndex, trustedModelIds,
       }));
@@ -419,6 +421,7 @@ async function runMode({
   fallbackModels,
   modelCatalog,
   terminalDefaultModel,
+  independentTerminalModel,
   routingMode = 'off',
   runAttemptId,
   onAttemptEvent,
@@ -583,7 +586,9 @@ async function runMode({
     // Model approval is required before, not after, the last-resort attempt.
     if (certifiedRoute && terminalCandidateEnabled && modelIndex === models.length - 1) {
       const entry = modelCatalog?.models?.find(item => item?.model_id === currentModel);
-      if (entry?.certification_status !== 'certified' || !['fast', 'deep'].includes(entry.capability_tier)) {
+      const independent = independentTerminalModel === currentModel && isSafeTerminalModelId(currentModel) &&
+        typeof authorizeBeforeSpawn === 'function';
+      if (!independent && (entry?.certification_status !== 'certified' || !['fast', 'deep'].includes(entry.capability_tier))) {
         return fixedFailure('INVALID_FALLBACK_MODELS');
       }
     }
@@ -618,6 +623,7 @@ async function runMode({
           onDiagnostic,
           attemptIndex: currentIndex,
           modelCatalog,
+          independentTerminalModel,
         });
       } catch (error) {
         childResult = { error };
@@ -625,7 +631,13 @@ async function runMode({
       let attemptResult;
       let validatedResult;
       let validationMessage;
-      if (childResult.failureKind === 'authorization_denied') {
+      const executableNotAttested = certifiedRoute &&
+        childResult.error?.message === 'ROUTING_EXECUTABLE_NOT_ATTESTED';
+      if (childResult.failureKind === 'authorization_denied' || executableNotAttested) {
+        if (executableNotAttested) {
+          emitEvent('attempt_completed', currentIndex, normalizeAntigravityModel(currentModel),
+            'spawn_failed', Date.now() - startedAt, null);
+        }
         return complete(failure(mode, childResult.error.message));
       }
       if (childResult.error) {

@@ -871,15 +871,18 @@ test('enforce awaits asynchronous CLI identity before spawning', async () => {
 
 test('enforce without an attested executable fails without spawning', async () => {
   let spawnCount = 0;
+  const events = [];
   const result = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce', model: 'cert-primary',
-    modelCatalog: certifiedCatalog, fallbackModels: [], onAttemptEvent: () => {},
+    modelCatalog: certifiedCatalog, fallbackModels: [], onAttemptEvent: event => events.push(event),
     spawn: () => { spawnCount++; return childFor(JSON.stringify(validReview)); },
   });
   assert.equal(spawnCount, 0);
   assert.equal(result.status, 'failed');
   assert.equal(result.schema_version, '1.0');
-  assert.equal(result.message, 'REVIEW_EXECUTION_FAILED');
+  assert.equal(result.message, 'ROUTING_EXECUTABLE_NOT_ATTESTED');
+  assert.deepEqual(events.map(event => event.event), ['attempt_started', 'attempt_completed', 'host_completed']);
+  assert.equal(events[1].result, 'spawn_failed');
 });
 
 test('enforce requires explicit valid fallbackModels before spawning', async () => {
@@ -1746,4 +1749,43 @@ test('model-attempt diagnostic never echoes a hostile model id', async () => {
   });
   assert.equal(diagnostics[0], 'OCR_MODEL_ATTEMPT model=unavailable attempt=1 phase=start');
   assert.doesNotMatch(JSON.stringify(diagnostics), /ghp_SECRET|Bearer/);
+});
+
+test('off+Decision invokes an independently authorized terminal only after the routed chain fails', async () => {
+  const model = 'gemini-4-neon-high';
+  const seen = [];
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off', decisionLlmEnabled: true,
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'], modelCatalog: certifiedCatalog,
+    terminalDefaultModel: model, independentTerminalModel: model, env: { OCR_LLM_MODEL: model },
+    ...attestedExecutable(), maxRetries: 0, onAttemptEvent: () => {},
+    authorizeBeforeSpawn: async candidate => ['cert-primary', 'cert-fallback-a', model].includes(candidate),
+    spawn: (_command, args) => {
+      seen.push(args[args.indexOf('--model') + 1]);
+      return seen.length < 3 ? childFor('', { stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n', exitCode: 3 }) : childFor(JSON.stringify(validReview));
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a', model]);
+});
+
+test('independent terminal is not invoked after primary success or after authorization denial', async () => {
+  const model = 'gemini-4-neon-high';
+  for (const primarySuccess of [true, false]) {
+    const seen = [];
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'off', decisionLlmEnabled: true,
+      model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog,
+      terminalDefaultModel: model, independentTerminalModel: model, env: { OCR_LLM_MODEL: model },
+      ...attestedExecutable(), maxRetries: 0, onAttemptEvent: () => {},
+      authorizeBeforeSpawn: async candidate => candidate === 'cert-primary',
+      spawn: (_command, args) => {
+        seen.push(args[args.indexOf('--model') + 1]);
+        return primarySuccess ? childFor(JSON.stringify(validReview)) :
+          childFor('', { stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n', exitCode: 3 });
+      },
+    });
+    assert.equal(result.status, primarySuccess ? 'success' : 'failed');
+    assert.deepEqual(seen, ['cert-primary']);
+  }
 });

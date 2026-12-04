@@ -1,3 +1,4 @@
+import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -16,6 +17,7 @@ import { evaluateRoutingStartup, fetchCurrentRoutingAuthorization, hashRoutingSo
 import { loadVerifiedCertification, loadPinnedCliInventory, readInstalledCliIdentity } from './load-review-certification.mjs';
 import { readRoutingExecutionContext, writeRoutingExecutionContext, revalidateRoutingExecutionContext } from './routing-execution-context.mjs';
 import { canonicalizeReviewModelCatalog, loadReviewModelCatalogFromEnv, reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
+import { normalizeAntigravityModel } from './antigravity-host.mjs';
 
 const ROUTE_KEYS = Object.freeze([
   'schema_version', 'workflow_run_id', 'run_attempt', 'head_sha', 'effective_mode', 'decision_llm_enabled', 'status',
@@ -57,7 +59,10 @@ function validateRoute(value) {
   modelId(value.selected_model_id, true);
   if (!Array.isArray(value.fallback_models) || value.fallback_models.length > 16 || new Set(value.fallback_models).size !== value.fallback_models.length) routeError();
   for (const fallback of value.fallback_models) modelId(fallback);
-  if (value.effective_mode === 'off') modelId(value.terminal_model_id);
+  if (value.effective_mode === 'off') {
+    modelId(value.terminal_model_id);
+    if (isCredentialShapedModelId(value.terminal_model_id)) routeError();
+  }
   else if (value.terminal_model_id !== null) routeError();
   for (const key of ['policy_version', 'model_catalog_version']) {
     if (typeof value[key] !== 'string' || value[key].length < 1 || value[key].length > 128 || /[\r\n]/.test(value[key])) routeError();
@@ -294,13 +299,16 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   const auditRoute = { ...resolved, decisionStatus: normalizedDecisionStatus };
   const record = createRoutingDecisionRecord({ runBinding: binding, features, decision, egressStatus, route: auditRoute, policyVersions: { policyVersion: policy.policy_version, modelCatalogVersion: catalog.catalog_version } });
   const policyVersions = { policyVersion: policy.policy_version, modelCatalogVersion: catalog.catalog_version };
+  const terminalModelId = globalOptIn && typeof env.OCR_LLM_MODEL === 'string' && env.OCR_LLM_MODEL.trim()
+    ? normalizeAntigravityModel(env.OCR_LLM_MODEL)
+    : globalOptIn ? env.OCR_LLM_MODEL : null;
   const routeResult = {
     ...resolved,
     status: features.reviewable_file_count === 0 ? 'no_reviewable_files' : normalizedDecisionStatus === 'succeeded' ? 'prepared' : 'degraded',
     decisionStatus: normalizedDecisionStatus,
     reviewableCount: features.reviewable_file_count,
     selectedModelId: resolved.selectedReviewModel,
-    terminalModelId: globalOptIn ? env.OCR_LLM_MODEL : null,
+    terminalModelId,
   };
   const serializedRoute = serializeSelectedReviewRoute({ route: routeResult, runBinding: binding, policyVersions });
   {
