@@ -450,6 +450,52 @@ test('evidence is ordered by changed, related, test, then low-certainty priority
   ]);
 });
 
+test('batch validation rebuilds the same budget-pruned evidence set as compilation', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const evidence = Array.from({ length: 4 }, (_, index) =>
+    allowedSymbol('src/a.js', `budgetSymbol${String(index).padStart(2, '0')}${'x'.repeat(80)}`));
+  authorizeSymbols(context, evidence);
+  const common = {
+    context,
+    evidence,
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  };
+  const firstOnly = compiler.compileReviewBatches({
+    ...common,
+    evidence: [evidence[0]],
+  });
+  assert.equal(firstOnly.coverage.complete, true);
+  const maxPromptBytes = firstOnly.batches[0].promptBytes;
+  const input = {
+    ...common,
+    limits: { ...common.limits, maxPromptBytes },
+  };
+  const compiled = compiler.compileReviewBatches(input);
+
+  assert.equal(compiled.coverage.complete, true);
+  assert.deepEqual(compiled.batches[0].evidence.map(item => item.symbol.name), [
+    'budgetSymbol00' + 'x'.repeat(80),
+  ]);
+  assert.deepEqual(compiled.diagnostics, [{
+    code: 'EVIDENCE_BUDGET_DROPPED',
+    count: evidence.length - 1,
+  }]);
+  assert.deepEqual(compiler.validateBatchPlan({
+    ...input,
+    batches: compiled.batches,
+  }), { complete: true, issues: [] });
+
+  const allEvidence = compiler.compileReviewBatches(common);
+  assert.equal(allEvidence.coverage.complete, true);
+  assert.equal(compiler.validateBatchPlan({
+    ...common,
+    batches: compiled.batches,
+  }).complete, false, 'validation must reject a plan compiled under a different budget');
+});
+
 test('validated graph relations group related changed files without entering DTO evidence', {
   skip: !hasCompilerApi,
 }, () => {
