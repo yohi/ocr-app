@@ -401,7 +401,27 @@ test('buildStructuralContext keeps head evidence when base CodeGraph analysis fa
           return { status: 'complete', stdout: '- `target` (function) (value) — :3\n', reason: null, cleanupComplete: true };
         }
         if (args[0] === 'node') return { status: 'complete', stdout: nodeSource, reason: null, cleanupComplete: true };
-        return { status: 'complete', stdout: JSON.stringify({ symbol: 'target', targets: [], definitions: [], affected: [] }), reason: null, cleanupComplete: true };
+        const targetId = 'function:head-target';
+        const target = {
+          id: targetId, name: 'target', kind: 'function',
+          filePath: 'src/a.js', startLine: 3,
+        };
+        return {
+          status: 'complete',
+          stdout: JSON.stringify({
+            symbol: 'target',
+            targets: [target],
+            definitions: [{
+              definition: target,
+              roots: [targetId],
+              affected: [target],
+              edges: [],
+            }],
+            affected: [],
+          }),
+          reason: null,
+          cleanupComplete: true,
+        };
       },
     });
 
@@ -486,6 +506,80 @@ test('a partial-only CodeGraph side remains available as partial', async () => {
     assert.equal(result.statusByFile['src/a.js'].status, 'partial');
     assert.equal(result.statusByFile['src/a.js'].bySide.head.status, 'partial');
     assert.deepEqual(result.statusByFile['src/a.js'].selected.map(item => item.recordId), ['add-120']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('missing impact anchor IDs preserve changed-symbol evidence and mark the side partial', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-anchor-missing-test-'));
+  const nodeSource = readFileSync(new URL('./fixtures/codegraph-node-1.6.7.txt', import.meta.url), 'utf8');
+  const commitSha = 'c'.repeat(40);
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { headSha: commitSha },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [],
+        },
+        records: [
+          { id: 'add-120', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 120, kind: 'add' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [
+        { mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/a.js' },
+      ],
+      readBlob: async () => Buffer.from('synthetic source\n'),
+      isolationProbe: async () => ({
+        status: 'complete', stdout: '', reason: null, cleanupComplete: true,
+      }),
+      runCommand: async (_cliPath, args) => {
+        if (args[0] === 'init') return { status: 'complete', stdout: '', cleanupComplete: true };
+        if (args[0] === 'node' && args.includes('--symbols-only')) {
+          return {
+            status: 'complete',
+            stdout: '- `target` (function) (value) — :3\n',
+            cleanupComplete: true,
+          };
+        }
+        if (args[0] === 'node') {
+          return { status: 'complete', stdout: nodeSource, cleanupComplete: true };
+        }
+        return {
+          status: 'complete',
+          stdout: JSON.stringify({
+            symbol: 'target',
+            targets: [{
+              name: 'target', kind: 'function', filePath: 'src/a.js', startLine: 3,
+            }],
+            definitions: [{
+              definition: {
+                name: 'target', kind: 'function', filePath: 'src/a.js', startLine: 3,
+              },
+              roots: [],
+              affected: [{
+                name: 'target', kind: 'function', filePath: 'src/a.js', startLine: 3,
+              }],
+              edges: [],
+            }],
+            affected: [],
+          }),
+          cleanupComplete: true,
+        };
+      },
+    });
+
+    assert.equal(result.available, true);
+    assert.equal(result.statusByFile['src/a.js'].status, 'partial');
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.status, 'partial');
+    assert.deepEqual(result.statusByFile['src/a.js'].selected.map(item => item.recordId), ['add-120']);
+    assert.ok(result.statusByFile['src/a.js'].bySide.head.unresolved.some(item =>
+      item.recordId === 'add-120' && item.reason === 'IMPACT_ANCHOR_ID_MISSING'));
+    assert.match(result.evidence, /changed src\/a\.js:target/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

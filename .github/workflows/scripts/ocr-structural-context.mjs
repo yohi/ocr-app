@@ -132,7 +132,7 @@ export function parseGraphRelations({ impactJson, anchor, maxSymbols = MAX_SYMBO
   }
 
   const seen = new Set();
-  for (const definition of value.definitions) {
+  definitions: for (const definition of value.definitions) {
     if (!definition || typeof definition !== 'object' || Array.isArray(definition)) {
       issues.add('DEFINITION_INVALID');
       continue;
@@ -196,7 +196,7 @@ export function parseGraphRelations({ impactJson, anchor, maxSymbols = MAX_SYMBO
       }));
       if (relations.length >= maxSymbols) {
         issues.add('RELATION_LIMIT');
-        break;
+        break definitions;
       }
     }
   }
@@ -401,7 +401,7 @@ export function resolveChangedSymbols({ records, symbols } = {}) {
       unresolved.push(Object.freeze({ recordId, reason: 'NON_LINE_RECORD' }));
       continue;
     }
-    const candidates = symbols.filter(symbol => {
+    let candidates = symbols.filter(symbol => {
       if (!symbol || symbol.side !== record.side || symbol.file !== file) return false;
       const startLine = safeLine(symbol.startLine);
       const endLine = safeLine(symbol.endLine);
@@ -411,6 +411,21 @@ export function resolveChangedSymbols({ records, symbols } = {}) {
     if (candidates.length === 0) {
       unresolved.push(Object.freeze({ recordId, reason: 'NO_OVERLAPPING_SYMBOL' }));
       continue;
+    }
+    if (candidates.length > 1) {
+      const distinctNames = new Set(candidates.map(candidate => candidate.name)).size === candidates.length;
+      const uniquelyInnermost = distinctNames ? candidates.filter(candidate => {
+        const startLine = safeLine(candidate.startLine);
+        const endLine = safeLine(candidate.endLine);
+        return candidates.every(other => {
+          if (other === candidate) return true;
+          const otherStart = safeLine(other.startLine);
+          const otherEnd = safeLine(other.endLine);
+          return otherStart <= startLine && otherEnd >= endLine &&
+            (otherStart < startLine || otherEnd > endLine);
+        });
+      }) : [];
+      if (uniquelyInnermost.length === 1) candidates = uniquelyInnermost;
     }
     const ids = candidates.map(candidate => candidate.id);
     if (
@@ -493,7 +508,14 @@ export function buildStructuralEvidence({ symbols, impacts, budget = DEFAULT_BUD
     for (const impact of impacts.slice(0, MAX_SYMBOLS)) {
       if (!impact || !SAFE_SYMBOL.test(impact.target ?? '')) continue;
       for (const related of (Array.isArray(impact.related) ? impact.related : []).slice(0, MAX_SYMBOLS)) {
-        if (!related || !SAFE_PATH(related.file) || !SAFE_SYMBOL.test(related.symbol ?? '')) continue;
+        if (!related || !SAFE_PATH(related.file)) continue;
+        if (related.kind === 'file') {
+          if (!safeSummaryPath(related.file)) continue;
+          lines.push(`${impact.target} ${related.relation} file ${related.file}`);
+          if (lines.length >= MAX_SYMBOLS) break;
+          continue;
+        }
+        if (!SAFE_SYMBOL.test(related.symbol ?? '')) continue;
         lines.push(`${impact.target} ${related.relation} ${related.file}:${related.symbol}:${safeLine(related.line) ?? 0}`);
         if (lines.length >= MAX_SYMBOLS) break;
       }

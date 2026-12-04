@@ -1334,6 +1334,12 @@ export async function buildStructuralContext({
             });
             fileImpacts.push(parsed);
             allImpacts.push(parsed);
+            for (const issue of parsed.issues) {
+              sideUnresolved.push({
+                recordId: selected.recordId,
+                reason: `IMPACT_${issue}`,
+              });
+            }
             for (const relation of parsed.relations) {
               const from = Object.freeze({
                 id: relation.from.id,

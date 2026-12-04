@@ -85,6 +85,63 @@ test('parseImpactJson anchors duplicate names by observed file and start line', 
   assert.equal(parsed.related[0].relation, 'caller');
 });
 
+test('parseImpactJson reports missing impact-anchor IDs without projecting unanchored summaries', () => {
+  const parsed = parseImpactJson(JSON.stringify({
+    symbol: 'run',
+    targets: [{
+      name: 'run', kind: 'function', filePath: 'src/target.js', startLine: 1,
+    }],
+    definitions: [{
+      definition: {
+        name: 'run', kind: 'function', filePath: 'src/target.js', startLine: 1,
+      },
+      roots: [],
+      affected: [{
+        name: 'run', kind: 'function', filePath: 'src/target.js', startLine: 1,
+      }],
+      edges: [],
+    }],
+    affected: [{
+      name: 'unanchored', kind: 'function', filePath: 'src/private.js', startLine: 8,
+    }],
+  }), { anchor: { file: 'src/target.js', name: 'run', startLine: 1 } });
+
+  assert.equal(parsed.targetId, null);
+  assert.deepEqual(parsed.related, []);
+  assert.deepEqual(parsed.issues, ['ANCHOR_ID_MISSING']);
+});
+
+test('parseImpactJson omits summaries when candidate anchors are ambiguous and none is selected', () => {
+  const parsed = parseImpactJson(JSON.stringify({
+    symbol: 'run',
+    targets: [
+      { id: 'run-a', name: 'run', kind: 'function', filePath: 'src/a.js', startLine: 1 },
+      { id: 'run-b', name: 'run', kind: 'function', filePath: 'src/b.js', startLine: 1 },
+    ],
+    definitions: [
+      {
+        definition: { id: 'run-a', name: 'run', kind: 'function', filePath: 'src/a.js', startLine: 1 },
+        roots: ['run-a'],
+        affected: [],
+        edges: [],
+      },
+      {
+        definition: { id: 'run-b', name: 'run', kind: 'function', filePath: 'src/b.js', startLine: 1 },
+        roots: ['run-b'],
+        affected: [],
+        edges: [],
+      },
+    ],
+    affected: [{
+      name: 'unanchored', kind: 'function', filePath: 'src/private.js', startLine: 8,
+    }],
+  }));
+
+  assert.equal(parsed.targetId, null);
+  assert.deepEqual(parsed.related, []);
+  assert.deepEqual(parsed.issues, ['ANCHOR_AMBIGUOUS', 'ANCHOR_ID_MISSING']);
+});
+
 test('parseImpactJson preserves unique top-level ID-less affected summaries', () => {
   const target = {
     id: 'target-id',
@@ -270,6 +327,34 @@ test('resolveChangedSymbols leaves duplicate name-only range matches ambiguous',
   });
 });
 
+test('resolveChangedSymbols selects a uniquely bounded nested symbol despite an unbounded parent', () => {
+  const result = structuralContext.resolveChangedSymbols({
+    records: [{
+      id: 'change-1', path: 'src/a.js', newPath: 'src/a.js',
+      side: 'head', line: 24, kind: 'add',
+    }],
+    symbols: [
+      { side: 'head', file: 'src/a.js', name: 'Container', startLine: 1, endLine: 80 },
+      { id: 'method-id', side: 'head', file: 'src/a.js', name: 'run', startLine: 20, endLine: 30 },
+    ],
+  });
+
+  assert.deepEqual(result, {
+    selected: [{
+      recordId: 'change-1',
+      symbolId: 'method-id',
+      side: 'head',
+      file: 'src/a.js',
+      name: 'run',
+      qualifiedName: null,
+      kind: null,
+      startLine: 20,
+      endLine: 30,
+    }],
+    unresolved: [],
+  });
+});
+
 test('parseGraphRelations preserves CodeGraph IDs, call direction, and import edges', () => {
   assert.equal(typeof structuralContext.parseGraphRelations, 'function',
     'graph edge parsing must be available');
@@ -327,4 +412,60 @@ test('parseGraphRelations preserves CodeGraph IDs, call direction, and import ed
     ],
     issues: [],
   });
+});
+
+test('parseGraphRelations stops across definitions at the exact relation cap', () => {
+  const anchor = { id: 'target-id', name: 'run', file: 'src/a.js', line: 1 };
+  const definitions = ['one', 'two', 'three'].map((name, index) => ({
+    definition: { ...anchor, kind: 'function' },
+    roots: ['target-id'],
+    affected: [
+      { ...anchor, kind: 'function' },
+      {
+        id: `${name}-id`, name, kind: 'function',
+        filePath: `src/${name}.js`, startLine: index + 2,
+      },
+    ],
+    edges: [{ source: 'target-id', target: `${name}-id`, kind: 'calls' }],
+  }));
+  const result = structuralContext.parseGraphRelations({
+    anchor,
+    impactJson: { definitions },
+    maxSymbols: 2,
+  });
+
+  assert.equal(result.relations.length, 2);
+  assert.deepEqual(result.relations.map(relation => relation.to.name), ['one', 'two']);
+  assert.ok(result.issues.includes('RELATION_LIMIT'));
+});
+
+test('file dependency nodes project into structural evidence as file paths', () => {
+  const target = {
+    id: 'target-id', name: 'run', kind: 'function',
+    filePath: 'src/main.js', startLine: 1,
+  };
+  const dependency = {
+    id: 'file:src/dependency.js', name: 'src/dependency.js', kind: 'file',
+    filePath: 'src/dependency.js', startLine: 1,
+  };
+  const impact = parseImpactJson(JSON.stringify({
+    symbol: 'run',
+    targets: [target],
+    definitions: [{
+      definition: target,
+      roots: ['target-id'],
+      affected: [target, dependency],
+      edges: [{ source: 'target-id', target: dependency.id, kind: 'imports' }],
+    }],
+    affected: [],
+  }), { anchor: { ...target, file: target.filePath } });
+
+  assert.ok(impact.related.some(item =>
+    item.kind === 'file' && item.file === 'src/dependency.js' &&
+    item.symbol === 'src/dependency.js'));
+  const evidence = buildStructuralEvidence({
+    symbols: [{ file: 'src/main.js', name: 'run', line: 1 }],
+    impacts: [impact],
+  });
+  assert.match(evidence, /run affected file src\/dependency\.js/);
 });
