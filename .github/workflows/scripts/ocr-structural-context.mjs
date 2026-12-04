@@ -185,6 +185,10 @@ export function parseGraphRelations({ impactJson, anchor, maxSymbols = MAX_SYMBO
       const role = edge.kind === 'calls' ? (outgoing ? 'callee' : 'caller') : 'related';
       const key = `${edge.source}\0${edge.target}\0${edge.kind}`;
       if (seen.has(key)) continue;
+      if (relations.length === maxSymbols) {
+        issues.add('RELATION_LIMIT');
+        break definitions;
+      }
       seen.add(key);
       relations.push(Object.freeze({
         from,
@@ -194,10 +198,6 @@ export function parseGraphRelations({ impactJson, anchor, maxSymbols = MAX_SYMBO
         role,
         confidence: validConfidence(edge.metadata?.confidence),
       }));
-      if (relations.length >= maxSymbols) {
-        issues.add('RELATION_LIMIT');
-        break definitions;
-      }
     }
   }
 
@@ -354,7 +354,7 @@ export function parseImpactJson(source, { maxSymbols = MAX_SYMBOLS, anchor } = {
         const [id, node] = matchingNodes.entries().next().value;
         appendRelated(node, id);
       } else {
-        appendRelated(summary, null);
+        summaryIssues.add('AFFECTED_SUMMARY_UNRESOLVED');
       }
       if (related.length >= maxSymbols) break;
     }
@@ -413,8 +413,7 @@ export function resolveChangedSymbols({ records, symbols } = {}) {
       continue;
     }
     if (candidates.length > 1) {
-      const distinctNames = new Set(candidates.map(candidate => candidate.name)).size === candidates.length;
-      const uniquelyInnermost = distinctNames ? candidates.filter(candidate => {
+      const uniquelyInnermost = candidates.filter(candidate => {
         const startLine = safeLine(candidate.startLine);
         const endLine = safeLine(candidate.endLine);
         return candidates.every(other => {
@@ -424,7 +423,7 @@ export function resolveChangedSymbols({ records, symbols } = {}) {
           return otherStart <= startLine && otherEnd >= endLine &&
             (otherStart < startLine || otherEnd > endLine);
         });
-      }) : [];
+      });
       if (uniquelyInnermost.length === 1) candidates = uniquelyInnermost;
     }
     const ids = candidates.map(candidate => candidate.id);
