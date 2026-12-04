@@ -262,6 +262,75 @@ test('selectAuthorizedSource uses the merge-base identity for base-side blobs', 
   assert.equal(result.source.content, 'base source');
 });
 
+test('source authorization is bound to the exact evidence side and commit SHA', {
+  skip: !hasEvidenceApi,
+}, async () => {
+  const requests = [];
+  for (const side of ['base', 'head']) {
+    const commitSha = side === 'base' ? BASE_SHA : HEAD_SHA;
+    const normalized = evidenceModule.normalizeEvidence({
+      records: [makeRecord({
+        kind: 'source',
+        snapshot: { side, commitSha },
+        location: { path: 'src/changed.js', startLine: 1, endLine: 1 },
+      })],
+      snapshots,
+    });
+    await evidenceModule.selectAuthorizedSource({
+      evidence: normalized.evidence,
+      snapshots,
+      selection: {
+        complete: true,
+        reviewableFiles: [{ path: 'src/changed.js', status: 'modified' }],
+        excludedFiles: [],
+      },
+      authorizeSource: async request => {
+        requests.push({ side: request.side, commitSha: request.commitSha });
+        return { allowed: true };
+      },
+      readBlob: async () => ({
+        mode: '100644',
+        objectId: BLOB_ID,
+        bytes: Buffer.from('source\n'),
+      }),
+    });
+  }
+
+  assert.deepEqual(requests, [
+    { side: 'base', commitSha: BASE_SHA },
+    { side: 'head', commitSha: HEAD_SHA },
+  ]);
+});
+
+test('source extraction preserves lone CR bytes while normalizing CRLF line endings', {
+  skip: !hasEvidenceApi,
+}, async () => {
+  const normalized = evidenceModule.normalizeEvidence({
+    records: [makeRecord({
+      kind: 'source',
+      location: { path: 'src/changed.js', startLine: 1, endLine: 2 },
+    })],
+    snapshots,
+  });
+  const result = await evidenceModule.selectAuthorizedSource({
+    evidence: normalized.evidence,
+    snapshots,
+    selection: {
+      complete: true,
+      reviewableFiles: [{ path: 'src/changed.js', status: 'modified' }],
+      excludedFiles: [],
+    },
+    authorizeSource: async () => ({ allowed: true }),
+    readBlob: async () => ({
+      mode: '100644',
+      objectId: BLOB_ID,
+      bytes: Buffer.from('line before\rbefore continues\r\nsecond line'),
+    }),
+  });
+
+  assert.equal(result.source.content, 'line before\rbefore continues\nsecond line');
+});
+
 test('selectAuthorizedSource rejects symlinks, submodules, invalid UTF-8, large blobs, and excluded paths', {
   skip: !hasEvidenceApi,
 }, async () => {

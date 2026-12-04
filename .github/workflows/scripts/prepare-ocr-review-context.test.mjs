@@ -138,6 +138,7 @@ test('buildReviewContext prepares rules and diff for the selected files', async 
         '--no-ext-diff',
         '--no-textconv',
         '--no-color',
+        '--find-renames',
         '--unified=80',
         snapshots.mergeBaseSha,
         snapshots.headSha,

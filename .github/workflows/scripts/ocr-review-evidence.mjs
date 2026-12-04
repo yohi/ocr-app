@@ -326,6 +326,8 @@ export async function selectAuthorizedSource({
     authorization = await authorize({
       repoIdentity,
       snapshots,
+      side: sourceEvidence.snapshot.side,
+      commitSha: sourceEvidence.snapshot.commitSha,
       path,
       range: {
         startLine: sourceEvidence.location.startLine,
@@ -378,8 +380,8 @@ export async function selectAuthorizedSource({
     return deniedResult('SOURCE_UTF8_INVALID');
   }
   const { startLine, endLine } = sourceEvidence.location;
-  const lines = content === '' ? [] : content.split(/\r\n|\n|\r/);
-  if (content !== '' && /(?:\r\n|\n|\r)$/.test(content)) lines.pop();
+  const lines = content === '' ? [] : content.split(/\r\n|\n/);
+  if (content !== '' && /(?:\r\n|\n)$/.test(content)) lines.pop();
   if (endLine > lines.length) return deniedResult('SOURCE_RANGE_INVALID');
 
   return deepFreeze({

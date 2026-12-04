@@ -235,6 +235,7 @@ export async function buildReviewContext({
         '--no-ext-diff',
         '--no-textconv',
         '--no-color',
+        '--find-renames',
         `--unified=${contextLines}`,
         snapshots.mergeBaseSha,
         snapshots.headSha,

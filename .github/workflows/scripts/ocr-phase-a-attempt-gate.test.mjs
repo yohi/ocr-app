@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { authorizePhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
 
+const prompt = 'fixed verified prompt';
 const validAttempt = {
   activation: {
     ownerApproved: true,
@@ -18,18 +20,24 @@ const validAttempt = {
     mergeBaseSha: 'b'.repeat(40),
     headSha: 'a'.repeat(40),
   },
-  mode: 'review',
+  mode: 'off',
   modelId: 'review-model',
   destination: 'antigravity',
   sourceManifestSha256: 'c'.repeat(64),
   batchId: 'batch-001-0123456789abcdef',
-  prompt: 'fixed verified prompt',
-  promptBytes: Buffer.byteLength('fixed verified prompt', 'utf8'),
-  promptSha256: 'f'.repeat(64),
+  prompt,
+  promptBytes: Buffer.byteLength(prompt, 'utf8'),
+  promptSha256: createHash('sha256').update(prompt, 'utf8').digest('hex'),
   now: '2026-12-04T00:00:00.000Z',
 };
 
-test('Phase A stays denied without a trusted Owner activation verifier', () => {
+test('Phase A stays denied for a contract-valid attempt without a trusted Owner verifier', () => {
+  assert.equal(validAttempt.mode, 'off');
+  assert.equal(validAttempt.promptBytes, Buffer.byteLength(validAttempt.prompt, 'utf8'));
+  assert.equal(
+    validAttempt.promptSha256,
+    createHash('sha256').update(validAttempt.prompt, 'utf8').digest('hex'),
+  );
   for (const attempt of [
     validAttempt,
     { ...validAttempt, activation: null },

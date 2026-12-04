@@ -506,6 +506,36 @@ test('partial paired comparison does not confuse a failed difficult fixture with
   assert.ok(result.comparison.unpairedReasons.baseline[0].failureCodes.includes('RUN_FAILED'));
 });
 
+test('a failed exact counterpart takes precedence over a different successful repeat', async () => {
+  const truth = [{
+    fixtureId: 'synthetic-pr-001',
+    snapshotId: 'synthetic-pr-001@v1',
+    reviewStatus: 'owner-confirmed',
+    findings: [],
+  }];
+  const result = await summarizeBenchmark({
+    truth,
+    runs: [
+      successfulRun({ runId: 'baseline-r1', findings: [] }),
+      successfulRun({
+        runId: 'candidate-failed-r1',
+        method: 'candidate',
+        status: 'failed',
+        failureReason: 'PROVIDER_ERROR',
+        findings: [],
+      }),
+      successfulRun({
+        runId: 'candidate-success-r2',
+        method: 'candidate',
+        repeat: 2,
+        findings: [],
+      }),
+    ],
+  });
+
+  assert.equal(result.comparison.unpairedReasons.baseline[0].reason, 'COUNTERPART_NOT_SCORED');
+});
+
 test('unpaired scored runs retain method-only counts and have UNKNOWN paired metrics', async () => {
   const truth = [
     {
@@ -647,6 +677,62 @@ test('duplicate run IDs are excluded rather than double-counted across methods',
     item.runId === 'duplicate-run-id' && item.code === 'RUN_ID_DUPLICATE'));
 });
 
+test('run IDs are deduplicated only after each run identity is validated', async () => {
+  const result = await summarizeBenchmark({
+    truth: confirmedTruth,
+    runs: [
+      successfulRun({ runId: 'shared-run-id', fixtureId: '', findings: [] }),
+      successfulRun({ runId: 'shared-run-id', findings: [] }),
+    ],
+  });
+
+  assert.equal(result.methods.baseline.scoredRuns, 1);
+  assert.ok(result.failures.some(item =>
+    item.runId === 'shared-run-id' && item.code === 'RUN_IDENTITY_INVALID'));
+  assert.ok(!result.failures.some(item =>
+    item.runId === 'shared-run-id' && item.code === 'RUN_ID_DUPLICATE'));
+});
+
+test('excludedRuns contains failures only for runs that were not scored', async () => {
+  const truth = [{
+    fixtureId: 'synthetic-pr-001',
+    snapshotId: 'synthetic-pr-001@v1',
+    reviewStatus: 'owner-confirmed',
+    findings: [],
+  }];
+  const result = await summarizeBenchmark({
+    truth,
+    plannedComparisonSlots: [
+      { fixtureId: 'synthetic-pr-001', snapshotId: 'synthetic-pr-001@v1', repeat: 1 },
+    ],
+    runs: [
+      successfulRun({
+        runId: 'baseline-scored-with-metadata-gaps',
+        promptBytes: null,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        findings: [],
+      }),
+      successfulRun({
+        runId: 'candidate-failed',
+        method: 'candidate',
+        status: 'failed',
+        failureReason: 'PROVIDER_ERROR',
+        findings: [],
+      }),
+    ],
+  });
+
+  assert.equal(result.methods.baseline.scoredRuns, 1);
+  assert.ok(result.methods.baseline.failures.some(item =>
+    item.runId === 'baseline-scored-with-metadata-gaps' && item.code === 'COST_UNKNOWN'));
+  assert.ok(!result.comparison.unpairedReasons.excludedRuns.baseline.some(item =>
+    item.runId === 'baseline-scored-with-metadata-gaps'));
+  assert.ok(result.comparison.unpairedReasons.excludedRuns.candidate.some(item =>
+    item.runId === 'candidate-failed' && item.code === 'RUN_FAILED'));
+});
+
 test('duplicate fixture/method/repeat slots are excluded even when run IDs differ', async () => {
   const truth = [{
     fixtureId: 'synthetic-pr-001',
@@ -775,6 +861,7 @@ test('the eight synthetic fixtures expose reviewable proposed truth without clai
   for (const scenario of ['deletion', 'unchanged-caller', 'related-test-contract']) {
     const fixture = fixtures.find(item => item.scenario === scenario);
     assert.ok(Array.isArray(fixture.relatedContext), `${scenario} needs concrete unchanged context`);
+    assert.ok(fixture.relatedContext.length > 0, `${scenario} needs non-empty unchanged context`);
     assert.ok(fixture.relatedContext.every(item =>
       typeof item.path === 'string' && typeof item.content === 'string' && item.content.length > 0));
   }
@@ -786,6 +873,15 @@ test('the eight synthetic fixtures expose reviewable proposed truth without clai
     'same-file-split',
     'normal-control',
   ]) assert.ok(scenarios.has(required), `missing required scenario ${required}`);
+});
+
+test('a fixture requiring related context is invalid when that context is empty', async () => {
+  const fixture = JSON.parse(readFileSync(path.join(fixturesDirectory, '02-deletion.json'), 'utf8'));
+  fixture.relatedContext = [];
+  const result = await summarizeBenchmark({ truth: [fixture], runs: [] });
+
+  assert.ok(result.failures.some(item =>
+    item.fixtureId === fixture.fixtureId && item.code === 'TRUTH_FIXTURE_INVALID'));
 });
 
 test('the proposed fixture pack is directly consumable but stays unscored until Owner confirmation', async () => {
