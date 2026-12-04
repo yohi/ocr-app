@@ -22,7 +22,7 @@ function createGitFixture(initialFiles) {
   const globalConfig = join(root, 'global.gitconfig');
   mkdirSync(cwd);
   writeFileSync(globalConfig, '[diff]\n\trenames = false\n');
-  const git = (...args) => execFileSync('git', args, {
+  const runGit = (...args) => execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     env: {
@@ -30,7 +30,8 @@ function createGitFixture(initialFiles) {
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: globalConfig,
     },
-  }).trimEnd();
+  });
+  const git = (...args) => runGit(...args).trimEnd();
   const write = (path, content) => {
     const file = join(cwd, path);
     mkdirSync(dirname(file), { recursive: true });
@@ -57,7 +58,7 @@ function createGitFixture(initialFiles) {
       git('commit', '--quiet', '-m', 'change');
     },
     diff(...options) {
-      return git('diff', '--no-ext-diff', '--no-color', '--find-renames', ...options, base, 'HEAD', '--');
+      return runGit('diff', '--no-ext-diff', '--no-color', '--find-renames', ...options, base, 'HEAD', '--');
     },
     cleanup() {
       rmSync(root, { recursive: true, force: true });
@@ -189,6 +190,43 @@ test('oversized file is split by hunks without dropping changed lines', () => {
   assert.match(joined, /\+bbb/);
 });
 
+test('a final diff newline is not interpreted as hunk context', () => {
+  const diff = [
+    'diff --git a/deleted.js b/deleted.js',
+    '--- a/deleted.js',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-deleted',
+    '',
+  ].join('\n');
+  const chunks = splitDiffByHunks(diff, 200);
+
+  assert.equal(chunks.length, 1);
+  assert.match(chunks[0], /@@ -1,1 \+0,0 @@/);
+  assert.equal(chunks[0].endsWith('\n'), false);
+});
+
+test('later chunks are measured after repeated file metadata is removed', () => {
+  const diff = [
+    'diff --git a/old.js b/new.js',
+    'similarity index 100%',
+    'rename from old.js',
+    'rename to new.js',
+    'old mode 100644',
+    'new mode 100755',
+    '@@ -1 +1 @@',
+    '+x',
+    `+${'y'.repeat(20)}`,
+  ].join('\n');
+
+  const chunks = splitDiffByHunks(diff, 140);
+
+  assert.ok(chunks.length > 1);
+  assert.ok(chunks.every(chunk => chunk.length <= 140));
+  assert.match(chunks[0], /rename from old\.js/);
+  assert.doesNotMatch(chunks[1], /rename from old\.js|old mode 100644/);
+});
+
 test('real Git diffs preserve canonical change records across metadata-bearing batch splits', () => {
   const sourceLines = Array.from({ length: 40 }, (_, index) =>
     `line-${String(index + 1).padStart(2, '0')}-${'x'.repeat(48)}`);
@@ -310,6 +348,7 @@ test('real Git diffs preserve canonical change records across metadata-bearing b
       scenario.update(repo);
       repo.commit();
       const diff = repo.diff(...(scenario.diffOptions ?? []));
+      assert.ok(diff.endsWith('\n'), `${scenario.name}: fixture must preserve Git's final LF`);
       const maxDiffChars = scenario.split === 'single-hunk'
         ? Math.floor(diff.length / 2)
         : scenario.split === 'per-hunk' ? diff.length - 1 : diff.length + 1;

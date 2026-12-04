@@ -19,16 +19,18 @@ function splitSingleHunk(prefix, header, body, maxChars) {
   const render = (oldStart, oldCount, newStart, newCount) =>
     `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${suffix}`;
   const chunks = [];
+  let chunkPrefix = prefix;
   let currentBody = [];
   let currentOld = nextOld;
   let currentNew = nextNew;
   let oldCount = 0;
   let newCount = 0;
-  const renderChunk = () => [...prefix, render(currentOld, oldCount, currentNew, newCount), ...currentBody].join('\n');
+  const renderChunk = () => [...chunkPrefix, render(currentOld, oldCount, currentNew, newCount), ...currentBody].join('\n');
   const flush = () => {
     if (currentBody.length === 0) return;
     if (renderChunk().length > maxChars) throw new Error('DIFF_HUNK_UNSPLITTABLE');
     chunks.push(renderChunk());
+    chunkPrefix = removeRepeatedFileChangeMetadata(prefix.join('\n')).split('\n');
   };
   for (const line of body) {
     let deltaOld = 0;
@@ -37,7 +39,7 @@ function splitSingleHunk(prefix, header, body, maxChars) {
     else if (line.startsWith('-')) deltaOld = 1;
     else if (!line.startsWith('\\')) { deltaOld = 1; deltaNew = 1; }
     const candidate = [...currentBody, line];
-    const candidateLength = [...prefix,
+    const candidateLength = [...chunkPrefix,
       render(currentOld, oldCount + deltaOld, currentNew, newCount + deltaNew), ...candidate].join('\n').length;
     if (currentBody.length > 0 && candidateLength > maxChars) {
       flush();
@@ -66,6 +68,8 @@ function removeRepeatedFileChangeMetadata(diff) {
     'copy to ',
     'old mode ',
     'new mode ',
+    'new file mode ',
+    'deleted file mode ',
   ];
   return diff.split('\n')
     .filter(line => !recordMetadata.some(prefix => line.startsWith(prefix)))
@@ -73,7 +77,9 @@ function removeRepeatedFileChangeMetadata(diff) {
 }
 
 export function splitDiffByHunks(diff, maxChars) {
-  const lines = String(diff).split('\n');
+  const source = String(diff);
+  const lines = source.split('\n');
+  if (source.endsWith('\n')) lines.pop();
   const hunkStarts = lines.reduce((found, line, index) => {
     if (line.startsWith('@@ ')) found.push(index);
     return found;
@@ -83,12 +89,18 @@ export function splitDiffByHunks(diff, maxChars) {
     throw new Error('DIFF_HUNK_UNSPLITTABLE');
   }
   const prefix = lines.slice(0, hunkStarts[0]);
+  const repeatedPrefix = removeRepeatedFileChangeMetadata(prefix.join('\n')).split('\n');
   const chunks = [];
   for (let index = 0; index < hunkStarts.length; index += 1) {
     const end = index + 1 < hunkStarts.length ? hunkStarts[index + 1] : lines.length;
-    chunks.push(...splitSingleHunk(prefix, lines[hunkStarts[index]], lines.slice(hunkStarts[index] + 1, end), maxChars));
+    chunks.push(...splitSingleHunk(
+      index === 0 ? prefix : repeatedPrefix,
+      lines[hunkStarts[index]],
+      lines.slice(hunkStarts[index] + 1, end),
+      maxChars,
+    ));
   }
-  return chunks.map((chunk, index) => index === 0 ? chunk : removeRepeatedFileChangeMetadata(chunk));
+  return chunks;
 }
 
 export function groupFilesIntoBatches({ files, diffByFile, relations, limits } = {}) {

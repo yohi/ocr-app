@@ -108,6 +108,8 @@ export function parseReviewDiff(diff) {
   let current = null;
   const commit = () => {
     if (!current) return;
+    const newFileMode = current.lines.some(line => line.startsWith('new file mode '));
+    const deletedFileMode = current.lines.some(line => line.startsWith('deleted file mode '));
     const candidates = current.pathCandidates.filter(candidate =>
       (current.oldPathHint === null || current.oldPathHint === '/dev/null' || current.oldPathHint === candidate.oldPath)
       && (current.newPathHint === null || current.newPathHint === '/dev/null' || current.newPathHint === candidate.newPath)
@@ -119,8 +121,8 @@ export function parseReviewDiff(diff) {
     if (!selected || !path || path === '/dev/null') {
       malformed.push(current.header);
     } else {
-      const oldPath = current.oldPathHint === '/dev/null' ? null : selected.oldPath;
-      const newPath = current.newPathHint === '/dev/null' ? null : selected.newPath;
+      const oldPath = current.oldPathHint === '/dev/null' || newFileMode ? null : selected.oldPath;
+      const newPath = current.newPathHint === '/dev/null' || deletedFileMode ? null : selected.newPath;
       const oldMode = current.lines.find(line => line.startsWith('old mode '))?.slice('old mode '.length) ?? null;
       const newMode = current.lines.find(line => line.startsWith('new mode '))?.slice('new mode '.length) ?? null;
       const status = current.renameFrom !== null ? 'renamed'
@@ -146,14 +148,15 @@ export function parseReviewDiff(diff) {
       }
       current = {
         header: line, pathCandidates, oldPathHint: null, newPathHint: null,
-        renameFrom: null, renameTo: null, copyFrom: null, copyTo: null, lines: [line],
+        renameFrom: null, renameTo: null, copyFrom: null, copyTo: null, inHunk: false, lines: [line],
       };
       continue;
     }
     if (!current) continue;
     current.lines.push(line);
-    if (line.startsWith('--- ')) current.oldPathHint = pathFromLine(line);
-    else if (line.startsWith('+++ ')) current.newPathHint = pathFromLine(line);
+    if (!current.inHunk && line.startsWith('@@ ')) current.inHunk = true;
+    else if (!current.inHunk && line.startsWith('--- ')) current.oldPathHint = pathFromLine(line);
+    else if (!current.inHunk && line.startsWith('+++ ')) current.newPathHint = pathFromLine(line);
     else if (line.startsWith('rename from ')) current.renameFrom = pathFromLine(line);
     else if (line.startsWith('rename to ')) current.renameTo = pathFromLine(line);
     else if (line.startsWith('copy from ')) current.copyFrom = decodeGitPath(line.slice('copy from '.length));
@@ -467,7 +470,7 @@ export function extractChangeRecords({ diff, snapshots } = {}) {
         content: `${segment.oldPath} -> ${segment.newPath}`,
       });
     }
-    if (segment.status === 'mode_changed' && segment.oldMode && segment.newMode) {
+    if (segment.oldMode && segment.newMode && segment.oldMode !== segment.newMode) {
       addRecord({
         path: segment.path, oldPath: segment.oldPath, newPath: segment.newPath,
         side: 'head', line: null, kind: 'mode',

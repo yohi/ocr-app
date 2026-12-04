@@ -19,6 +19,81 @@ test('parses an ordinary diff and keeps file identity', () => {
   assert.equal(validateDiffCoverage({ diff, expectedPaths: ['a.mjs'] }).complete, true);
 });
 
+test('hunk content that resembles file headers does not change path identity', () => {
+  const diff = [
+    header('src/file.js', 'src/file.js'),
+    '--- a/src/file.js',
+    '+++ b/src/file.js',
+    '@@ -1,2 +1,2 @@',
+    '--- a/not-a-path.js',
+    '+++ b/not-a-path.js',
+  ].join('\n');
+  const parsed = parseReviewDiff(diff);
+
+  assert.deepEqual(parsed.files, ['src/file.js']);
+  assert.equal(parsed.malformed.length, 0);
+  assert.equal(parsed.segments[0].oldPath, 'src/file.js');
+  assert.equal(parsed.segments[0].newPath, 'src/file.js');
+});
+
+test('new and deleted file mode metadata preserves null old and new paths', () => {
+  const added = [
+    header('added.js', 'added.js'),
+    'new file mode 100644',
+    '@@ -0,0 +1 @@',
+    '+added',
+  ].join('\n');
+  const deleted = [
+    header('deleted.js', 'deleted.js'),
+    'deleted file mode 100644',
+    '@@ -1 +0,0 @@',
+    '-deleted',
+  ].join('\n');
+  const parsed = parseReviewDiff([added, deleted].join('\n'));
+
+  assert.deepEqual(parsed.segments.map(({ path, oldPath, newPath, status }) => ({
+    path, oldPath, newPath, status,
+  })), [
+    { path: 'added.js', oldPath: null, newPath: 'added.js', status: 'added' },
+    { path: 'deleted.js', oldPath: 'deleted.js', newPath: null, status: 'deleted' },
+  ]);
+});
+
+test('rename and copy records retain mode changes', () => {
+  const renamed = [
+    'diff --git a/old.sh b/new.sh',
+    'old mode 100644',
+    'new mode 100755',
+    'similarity index 100%',
+    'rename from old.sh',
+    'rename to new.sh',
+  ].join('\n');
+  const copied = [
+    'diff --git a/source.sh b/copy.sh',
+    'old mode 100644',
+    'new mode 100755',
+    'similarity index 100%',
+    'copy from source.sh',
+    'copy to copy.sh',
+  ].join('\n');
+  const { records, complete } = diffFiles.extractChangeRecords({
+    diff: [renamed, copied].join('\n'),
+    snapshots: {
+      baseTipSha: 'b'.repeat(40),
+      mergeBaseSha: 'c'.repeat(40),
+      headSha: 'd'.repeat(40),
+    },
+  });
+
+  assert.equal(complete, true);
+  assert.deepEqual(records.map(({ path, kind, content }) => ({ path, kind, content })), [
+    { path: 'new.sh', kind: 'rename', content: 'old.sh -> new.sh' },
+    { path: 'new.sh', kind: 'mode', content: '100644 -> 100755' },
+    { path: 'copy.sh', kind: 'copy', content: 'source.sh -> copy.sh' },
+    { path: 'copy.sh', kind: 'mode', content: '100644 -> 100755' },
+  ]);
+});
+
 test('parses spaces, Unicode and quoted paths without losing hunks', () => {
   const diff = [
     'diff --git "a/foo bar.mjs" "b/foo bar.mjs"',
