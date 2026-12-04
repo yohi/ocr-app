@@ -52,6 +52,7 @@ export async function runBatchedReview({
   invokeBatch,
   writeResult,
   onExecutionReceipt,
+  onRateLimitExhausted,
 } = {}) {
   const paths = reviewablePaths(context);
   if (paths === null) {
@@ -148,7 +149,13 @@ export async function runBatchedReview({
         ? { status: 'failed', coverage: 0, findings: [], message: 'BATCH_RECEIPT_MISSING' }
         : {}),
     });
-    if (isRateLimitExhausted(result)) stoppedAtRateLimit = true;
+    if (isRateLimitExhausted(result)) {
+      stoppedAtRateLimit = true;
+      const remainingBatches = batches.length - index - 1;
+      if (typeof onRateLimitExhausted === 'function') {
+        try { onRateLimitExhausted({ remainingBatches }); } catch {}
+      }
+    }
   }
 
   const merged = mergeBatchResults({ results, expectedPaths: paths });

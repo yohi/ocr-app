@@ -1326,5 +1326,5 @@ test('approved terminal lower-tier success labels PR summary as degraded', async
     authorizeBeforeMutation: async () => true,
   });
   assert.equal(code, 0);
-  assert.match(requests.at(-1).body.body, /要求されたDeep品質を満たしたとは判定していません/);
+  assert.match(requests.at(-1).body.body, /要求された認定品質を満たしたとは判定していません/);
 });

@@ -118,8 +118,19 @@ test('unapproved terminal skip records only a fixed status in the routing summar
   assert.match(host, /parseTerminalModelDiagnostic/);
   assert.match(host, /const terminalModel = parseTerminalModelDiagnostic\(line\)/);
   assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !terminalModel\) return;/);
-  assert.match(host, /TERMINAL_MODEL_STATUS=not_approved/);
-  assert.match(finalize, /terminal_model_status: process\.env\.TERMINAL_MODEL_STATUS \?\? null/);
+  assert.match(host, /TERMINAL_MODEL_STATUS=' \+ terminalModel\.reason/);
+  assert.match(finalize, /process\.env\.TERMINAL_MODEL_STATUS \?\? null/);
+});
+
+test('failed Host review logs one fixed summary from observed facts', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /formatOcrReviewFailureSummary/);
+  assert.match(host, /let rateLimitExhausted = false;/);
+  assert.match(host, /let rateLimitBatchStopped = false;/);
+  assert.match(host, /let terminalModelSkipped = false;/);
+  assert.match(host, /onRateLimitExhausted: \(\{ remainingBatches \}\) => \{\s*rateLimitExhausted = true;\s*if \(remainingBatches > 0\) \{\s*rateLimitBatchStopped = true;\s*try \{ fs\.appendFileSync\(process\.env\.GITHUB_ENV, 'RATE_LIMIT_BATCH_STOPPED=true\\n'\); \} catch \{\}\s*\}/);
+  assert.match(host, /if \(terminalModel\) \{\s*terminalModelSkipped = true;\s*fs\.appendFileSync\(process\.env\.GITHUB_ENV, 'TERMINAL_MODEL_STATUS=' \+ terminalModel\.reason \+ '\\n'\);/);
+  assert.match(host, /const failureSummary = formatOcrReviewFailureSummary\(\{\s*status: result\.status,\s*rateLimitExhausted,\s*rateLimitBatchStopped,\s*terminalModelSkipped,\s*coverageIncomplete: result\.message === 'BATCH_REVIEW_INCOMPLETE',\s*\}\);\s*if \(failureSummary\) console\.error\(failureSummary\);/);
 });
 
 test('off-mode attempt logging gets trusted IDs from the optional model catalog', () => {
@@ -185,6 +196,22 @@ test('routing evidence upload requires fresh upload authorization', () => {
   assert.match(step('Upload routing audit'), /SHADOW_AUDIT_UNAVAILABLE != 'true'/);
   assert.match(step('Upload routing audit'), /continue-on-error: true/);
   assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/review-model-catalog\.json/);
+});
+
+test('independent terminal proof requires an explicitly configured owner model and is shared by audit and upload checks', () => {
+  const jobHeader = workflow.split('    steps:')[0];
+  assert.match(jobHeader, /OCR_LLM_MODEL:\s*\$\{\{\s*vars\.OCR_LLM_MODEL\s*\|\|\s*'gemini-3\.8-flash-medium'\s*\}\}/);
+  assert.match(jobHeader, /OCR_LLM_MODEL_EXPLICITLY_CONFIGURED:\s*\$\{\{\s*vars\.OCR_LLM_MODEL\s*!=\s*''\s*\}\}/);
+  assert.match(routingReview, /ownerConfigurationExplicitlyConfigured:\s*env\.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED\s*===\s*'true'/);
+
+  for (const name of ['Finalize routing audit', 'Reauthorize routing audit upload']) {
+    const body = step(name);
+    assert.match(body, /readAttemptedTerminalAuthorization/);
+    assert.match(body, /ownerConfigurationExplicitlyConfigured:\s*process\.env\.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED\s*===\s*'true'/);
+  }
+  assert.match(step('Finalize routing audit'), /auditBundle\s*=\s*\{\s*\.\.\.auditBundle,\s*terminalAuthorization:\s*proof\s*\}/);
+  assert.match(step('Reauthorize routing audit upload'), /auditBundle\s*=\s*\{\s*\.\.\.auditBundle,\s*terminalAuthorization:\s*proof\s*\}/);
+  assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/terminal-authorization\.json/);
 });
 
 test('enforce routing gate revalidates context and startup authorization before eligibility', () => {

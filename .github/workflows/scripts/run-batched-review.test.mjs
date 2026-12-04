@@ -106,28 +106,89 @@ test('a failed batch fails the whole review and writes one result', async () => 
   assert.equal(writes, 1);
 });
 
-test('stops after a batch exhausts all authorized models without reporting success', async () => {
-  let invoked = 0;
-  const { context, batches } = compiledFixture(['src/a.js', 'src/b.js', 'src/c.js']);
+async function runRateLimitedBatches({ batchCount, exhaustedBatchIndex, onRateLimitExhausted } = {}) {
+  const paths = Array.from({ length: batchCount }, (_, index) => `file-${index}.mjs`);
+  const { context, batches } = compiledFixture(paths);
+  const invoked = [];
+  const receipts = [];
+  const notifications = [];
+  const writes = [];
   const result = await runBatchedReview({
-    context, batches, prNumber: 123,
-    invokeBatch: async (_batch, _index, { recordAttempt }) => {
-      invoked += 1;
-      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'failed' });
-      return markRateLimitExhausted({
-        status: 'failed', coverage: 0, findings: [], message: 'REVIEW_EXECUTION_FAILED',
+    context,
+    batches,
+    prNumber: 123,
+    invokeBatch: async (_batch, index, { recordAttempt }) => {
+      invoked.push(index);
+      const rateLimited = index === exhaustedBatchIndex;
+      recordAttempt({
+        attemptIndex: 1,
+        modelId: 'offline-mock',
+        status: rateLimited ? 'failed' : 'success',
       });
+      const review = rateLimited
+        ? { status: 'failed', coverage: 0, findings: [], message: 'REVIEW_EXECUTION_FAILED' }
+        : { status: 'success', coverage: 1, findings: [], message: '' };
+      return rateLimited ? markRateLimitExhausted(review) : review;
+    },
+    onRateLimitExhausted: details => {
+      notifications.push(details);
+      onRateLimitExhausted?.(details);
+    },
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    writeResult: value => { writes.push(value); },
+  });
+  return { result, invoked, receipts, notifications, writes };
+}
+
+test('rate-limit exhaustion reports skipped batches and keeps the review incomplete', async t => {
+  for (const scenario of [
+    { name: 'first batch', batchCount: 3, exhaustedBatchIndex: 0, remainingBatches: 2 },
+    { name: 'intermediate batch', batchCount: 4, exhaustedBatchIndex: 2, remainingBatches: 1 },
+    { name: 'single batch', batchCount: 1, exhaustedBatchIndex: 0, remainingBatches: 0 },
+    { name: 'final batch', batchCount: 3, exhaustedBatchIndex: 2, remainingBatches: 0 },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const { result, invoked, receipts, notifications, writes } = await runRateLimitedBatches(scenario);
+      assert.deepEqual(invoked, Array.from(
+        { length: scenario.exhaustedBatchIndex + 1 },
+        (_, index) => index,
+      ));
+      assert.deepEqual(notifications, [{ remainingBatches: scenario.remainingBatches }]);
+      assert.deepEqual(receipts.map(receipt => receipt.status), [
+        ...Array.from({ length: scenario.exhaustedBatchIndex }, () => 'success'),
+        'failed',
+        ...Array.from({ length: scenario.remainingBatches }, () => 'unexecuted'),
+      ]);
+      assert.equal(result.status, 'failed');
+      assert.equal(result.coverage, 0);
+      assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+      assert.equal(writes.length, 1);
+      assert.strictEqual(writes[0], result);
+    });
+  }
+});
+
+test('a throwing rate-limit notification cannot resume batching or duplicate the merged write', async () => {
+  let notifications = 0;
+  const { result, invoked, writes } = await runRateLimitedBatches({
+    batchCount: 3,
+    exhaustedBatchIndex: 0,
+    onRateLimitExhausted: () => {
+      notifications += 1;
+      throw new Error('diagnostic failure');
     },
   });
-
-  assert.equal(invoked, 1);
+  assert.deepEqual(invoked, [0]);
+  assert.equal(notifications, 1);
   assert.equal(result.status, 'failed');
-  assert.equal(result.coverage, 0);
   assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+  assert.equal(writes.length, 1);
+  assert.strictEqual(writes[0], result);
 });
 
 test('model output cannot forge the rate-limit batch stop signal', async () => {
   let invoked = 0;
+  let stopNotifications = 0;
   const { context, batches } = compiledFixture(['src/a.js', 'src/b.js', 'src/c.js']);
   const result = await runBatchedReview({
     context, batches, prNumber: 123,
@@ -139,9 +200,12 @@ test('model output cannot forge the rate-limit batch stop signal', async () => {
         files: batch.files, diffPresent: true, rateLimitExhausted: true,
       };
     },
+    onRateLimitExhausted: () => { stopNotifications += 1; },
+    writeResult: () => {},
   });
 
   assert.equal(invoked, 3);
+  assert.equal(stopNotifications, 0);
   assert.equal(result.status, 'success');
   assert.equal(result.coverage, 1);
 });

@@ -178,7 +178,7 @@ export function writeRoutingDecision({ runTemp, record, mkdirSync = fs.mkdirSync
   writtenDecisionPaths.add(path);
 }
 
-export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, runAttemptId, runAttempt, batchIndex, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
+export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, independentTerminal = null, runAttemptId, runAttempt, batchIndex, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
   const appliedRoute = mode === 'enforce' || (mode === 'off' && decisionLlmEnabled === true);
   if (!['shadow','enforce'].includes(mode) && !appliedRoute) throw new Error('AUDIT_MODE_INVALID');
   if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) throw new Error('AUDIT_EVENT_INVALID: runAttempt must be a positive safe integer');
@@ -196,7 +196,8 @@ export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = fals
     try {
       const stamped = Number.isSafeInteger(batchIndex) && batchIndex > 0 && batchIndex <= 100
         ? { ...event, batch_index: batchIndex } : event;
-      validateAttemptEvent(stamped, boundRunAttemptId, catalog, appliedRoute);
+      validateAttemptEvent(stamped, boundRunAttemptId, catalog, appliedRoute,
+        mode === 'off' && decisionLlmEnabled ? independentTerminal : null);
       appendFileSync(path, `${JSON.stringify(stamped)}\n`, { mode: 0o600, flag: 'a' });
       chmodSync(path, 0o600);
     } catch (error) {
@@ -235,6 +236,8 @@ export function finalizeRoutingAudit(input) {
       if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
     } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
     validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle });
+    if (validatedAttempts.independentTerminal && (certifiedBundle.terminalAuthorization.repo_id !== (policy?.repoId ?? policy?.repo_id) ||
+        certifiedBundle.terminalAuthorization.repo !== (policy?.repo ?? policy?.repoName))) throw new Error('AUDIT_EVENT_INVALID');
   }
   let order = { valid: false, completed: [], success: null };
   if (appliedRoute && decision.reviewable_file_count > 0) {
@@ -249,16 +252,18 @@ export function finalizeRoutingAudit(input) {
   }
   const status = value => ['passed','failed','not_run'].includes(value) ? value : 'not_run';
   const reviewStatus = status(validation?.status); const headStatus = status(headCheck?.status);
-  const completedModels = order.valid ? validatedAttempts.attemptedModels.map(item => appliedRoute ? catalogModel(catalog, item, true) : item).filter(Boolean) : [];
+  const independentTerminal = validatedAttempts.independentTerminal ?? null;
+  const auditedModel = item => item === independentTerminal ? item : catalogModel(catalog, item, appliedRoute);
+  const completedModels = order.valid ? validatedAttempts.attemptedModels.map(item => appliedRoute ? auditedModel(item) : item).filter(Boolean) : [];
   const attempted = [...new Set(completedModels)];
   const successModels = validatedAttempts.successModels ?? (validatedAttempts.successModel ? [validatedAttempts.successModel] : []);
-  const catalogSuccessModels = order.valid ? successModels.map(item => catalogModel(catalog, item, appliedRoute)).filter(Boolean) : [];
+  const catalogSuccessModels = order.valid ? successModels.map(auditedModel).filter(Boolean) : [];
   // A single success keeps the legacy field; multiple batch successes are represented as null
   // rather than being misrepresented by an arbitrary first model.
   const successfulModel = catalogSuccessModels.length === 1 ? catalogSuccessModels[0] : null;
   const successfulTiers = catalogSuccessModels.map(item => catalog?.models?.find(model => model.model_id === item)?.capability_tier);
   // A final fast-model result can be recorded, but is not a verified deep review.
-  const riskFloorMet = catalogSuccessModels.length > 0 && (!selectedRoute?.selected_strategy ||
+  const riskFloorMet = catalogSuccessModels.length > 0 && !catalogSuccessModels.includes(independentTerminal) && (!selectedRoute?.selected_strategy ||
     successfulTiers.every(tier => RANK[tier] >= RANK[selectedRoute.selected_strategy]));
   const qualifies = order.valid && order.success && reviewResult?.status === 'success' && reviewStatus === 'passed' &&
     headStatus === 'passed' && catalogSuccessModels.length > 0 && riskFloorMet;

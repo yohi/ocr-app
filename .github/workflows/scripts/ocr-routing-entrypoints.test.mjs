@@ -10,7 +10,7 @@ import { runRoutingReview } from './run-routing-review.mjs';
 import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
-import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, safeHostFailureCode } from './ocr-public-failure.mjs';
+import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } from './ocr-public-failure.mjs';
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
@@ -180,7 +180,7 @@ function fixture(count = 1) {
       }),
     },
     'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
-      parseTerminalModelDiagnostic: () => null, safeHostFailureCode },
+      parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
     'ocr-structural-context.mjs': { buildBatchEvidence },
@@ -462,7 +462,8 @@ test('routing artifact upload contains the public audit files and catalog snapsh
     .trim().split('\n').map(line => line.trim());
   assert.deepEqual(files, ['${{ runner.temp }}/ocr-routing/decision.json',
     '${{ runner.temp }}/ocr-routing/attempts.ndjson', '${{ runner.temp }}/ocr-routing/final.json',
-    '${{ runner.temp }}/ocr-routing/review-model-catalog.json']);
+    '${{ runner.temp }}/ocr-routing/review-model-catalog.json',
+    '${{ runner.temp }}/ocr-routing/terminal-authorization.json']);
 });
 
 // Resolve the final step's actual Actions output references, so missing YAML

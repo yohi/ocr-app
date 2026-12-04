@@ -23,6 +23,7 @@ jobs:
       OCR_REVIEW_MODEL_CATALOG_SHA256: ${{ vars.OCR_REVIEW_MODEL_CATALOG_SHA256 || '' }}
       # One configured terminal model, captured in the run-bound route before execution.
       OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL || 'gemini-3.8-flash-medium' }}
+      OCR_LLM_MODEL_EXPLICITLY_CONFIGURED: ${{ vars.OCR_LLM_MODEL != '' }}
       # Human Owner selected agy 1.5.8. Never silently return to 1.5.1.
       OCR_AGY_158_ENABLE: 'true'
       # Keep the certified CLI binary immutable throughout the review and audit lifecycle.
@@ -399,12 +400,17 @@ jobs:
           exit 1
 
       - name: Configure restrictive Antigravity policy
+        id: configure-policy
         if: steps.target.outputs.internal == 'true'
         run: |
           install -d "$HOME/.gemini/antigravity-cli"
-          cat > "$HOME/.gemini/antigravity-cli/settings.json" <<'EOF'
-          {
-            "model": "${{ env.OCR_LLM_MODEL }}",
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs';
+          import { join } from 'node:path';
+          import { isSafeTerminalModelId } from './self-repo/.github/workflows/scripts/terminal-model-authorization.mjs';
+          if (!isSafeTerminalModelId(process.env.OCR_LLM_MODEL)) throw new Error('INVALID_REVIEW_MODEL');
+          const settings = {
+            "model": process.env.OCR_LLM_MODEL,
             "agentMode": "",
             "enableTerminalSandbox": true,
             "toolPermission": "${{ env.OCR_AGY_158_ENABLE == 'true' && 'strict' || 'proceed-in-sandbox' }}",
@@ -419,12 +425,13 @@ jobs:
                 "mcp(*)"
               ]
             }
-          }
+          };
+          fs.writeFileSync(join(process.env.HOME, '.gemini/antigravity-cli/settings.json'), JSON.stringify(settings), { mode: 0o600 });
           EOF
 
       - name: Run Antigravity review host
         id: host-review
-        if: ${{ !cancelled() && steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
+        if: ${{ !cancelled() && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
         env:
           COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
           BASE_REF: ${{ github.event.client_payload.base_ref }}
@@ -462,7 +469,7 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const { compileReviewBatches, validateBatchPlan } = await import('./self-repo/.github/workflows/scripts/ocr-review-context-compiler.mjs');
             const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
             const { authorizePhaseAAttempt } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-attempt-gate.mjs');
@@ -549,6 +556,9 @@ jobs:
             let attemptRecorder = null;
             const attemptRecorders = [];
             const executionReceipts = [];
+            let rateLimitExhausted = false;
+            let rateLimitBatchStopped = false;
+            let terminalModelSkipped = false;
             const result = await runBatchedReview({
               context,
               batches: compiledPlan.batches,
@@ -620,7 +630,8 @@ jobs:
                     console.error(line);
                     try {
                       if (terminalModel) {
-                        fs.appendFileSync(process.env.GITHUB_ENV, 'TERMINAL_MODEL_STATUS=not_approved\n');
+                        terminalModelSkipped = true;
+                        fs.appendFileSync(process.env.GITHUB_ENV, 'TERMINAL_MODEL_STATUS=' + terminalModel.reason + '\n');
                       } else if (agy) {
                         fs.appendFileSync(process.env.GITHUB_ENV, `HOST_AGY_DIAGNOSTIC=${line}\n`);
                       } else if (diagnostic) {
@@ -637,11 +648,26 @@ jobs:
                   },
                 });
               },
+              onRateLimitExhausted: ({ remainingBatches }) => {
+                rateLimitExhausted = true;
+                if (remainingBatches > 0) {
+                  rateLimitBatchStopped = true;
+                  try { fs.appendFileSync(process.env.GITHUB_ENV, 'RATE_LIMIT_BATCH_STOPPED=true\n'); } catch {}
+                }
+              },
               writeResult: async value => fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(value)),
             });
             for (const recorder of attemptRecorders) recorder?.seal();
             if (executionReceipts.length !== compiledPlan.batches.length) throw new Error('BATCH_RECEIPT_INCOMPLETE');
             console.log(`PHASE_A_BATCH_RECEIPTS count=${executionReceipts.length}`);
+            const failureSummary = formatOcrReviewFailureSummary({
+              status: result.status,
+              rateLimitExhausted,
+              rateLimitBatchStopped,
+              terminalModelSkipped,
+              coverageIncomplete: result.message === 'BATCH_REVIEW_INCOMPLETE',
+            });
+            if (failureSummary) console.error(failureSummary);
             if (result.status === 'failed' && routingEnabled) {
               try { fs.appendFileSync(process.env.GITHUB_ENV, `HOST_FAILURE_CODE=${safeHostFailureCode(result.message)}\n`); } catch {}
             }
@@ -684,7 +710,7 @@ jobs:
           node self-repo/.github/workflows/scripts/check-pr-head.mjs
 
       - name: Resolve fixed review threads
-        if: always() && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
+        if: always() && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}
@@ -789,24 +815,39 @@ jobs:
             const cli = trustedInputs.needsModel ? readInstalledCliIdentity({ env: process.env, targetRoot: resolve('target-repo') }) : null;
             const revalidated = revalidateRoutingExecutionContext({ context: readRoutingExecutionContext({ runTemp: process.env.RUNNER_TEMP, expectedBinding: runBinding }),
               expectedBinding: runBinding, trustedInputs, repoIdentity: { repo_id: repositoryId, full_name: process.env.TARGET_REPO }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
+            let auditBundle = revalidated.certifiedBundle;
+            if (globalOptIn) {
+              const { readAttemptedTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
+              const proof = readAttemptedTerminalAuthorization({ attempts, runTemp: process.env.RUNNER_TEMP, binding: runBinding,
+                route, model: process.env.OCR_LLM_MODEL, cliIdentity: cli,
+                repoIdentity: { repo_id: repositoryId, full_name: process.env.TARGET_REPO },
+                ownerConfigurationExplicitlyConfigured: process.env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED === 'true',
+                catalog, evidence: revalidated.certifiedBundle.evidence });
+              if (proof) auditBundle = { ...auditBundle, terminalAuthorization: proof };
+            }
             auditStage = 'FINALIZE_RECORD';
             const record = finalizeRoutingAudit({ decision, attempts, reviewResult: result,
               validation: { status: resultEvidence.reviewValidationStatus }, headCheck: { status: process.env.HEAD_STATUS }, runBinding,
               policy: { repoId: repositoryId, repo: process.env.TARGET_REPO, prNumber: Number(process.env.PR_NUMBER), ...routingState, ownerApprovalRef: routingState.owner_approval_ref, selectedReviewModel: route.selected_model_id, proposedReviewModel },
-              catalog, selectedRoute: route, certifiedBundle: revalidated.certifiedBundle, runTemp: process.env.RUNNER_TEMP,
+              catalog, selectedRoute: route, certifiedBundle: auditBundle, runTemp: process.env.RUNNER_TEMP,
               resultSha256: resultEvidence.resultSha256 });
             auditStage = 'WRITE_AUDIT';
             writeRoutingAudit({ runTemp: process.env.RUNNER_TEMP, record, expectedBinding: runBinding });
-            if (record.review_validation_status === 'passed' && record.host_success_model !== null &&
-                record.executed_review_model === null && record.selected_strategy === 'deep' &&
-                record.host_success_model === route.terminal_model_id &&
-                process.env.GITHUB_ENV) {
+            const independentSuccess = Boolean(auditBundle?.terminalAuthorization &&
+              attempts.some(event => event.model === route.terminal_model_id &&
+                event.event === 'attempt_completed' && event.result === 'host_validated_success'));
+            if (record.review_validation_status === 'passed' && record.executed_review_model === null &&
+                (independentSuccess || (record.host_success_model !== null && record.selected_strategy === 'deep' &&
+                  record.host_success_model === route.terminal_model_id)) && process.env.GITHUB_ENV) {
               fs.appendFileSync(process.env.GITHUB_ENV, 'TERMINAL_FALLBACK_DEGRADED=true\n');
             }
             auditStage = 'LOG_SUMMARY';
             console.log(`OCR_ROUTING_SUMMARY ${JSON.stringify({
               ...createRoutingLogSummary(record),
-              terminal_model_status: process.env.TERMINAL_MODEL_STATUS ?? null,
+              independent_terminal_success_model: independentSuccess ? route.terminal_model_id : null,
+              terminal_model_status: auditBundle?.terminalAuthorization && record.attempted_review_models.includes(route.terminal_model_id)
+                ? (independentSuccess ? 'succeeded_unqualified' : 'attempted')
+                : process.env.TERMINAL_MODEL_STATUS ?? null,
               opencodereview_version_expected: process.env.OPENCODEREVIEW_VERSION_EXPECTED ?? null,
               opencodereview_version_actual: process.env.OPENCODEREVIEW_VERSION_ACTUAL ?? null,
               opencodereview_version_matches: process.env.OPENCODEREVIEW_VERSION_MATCH === 'true',
@@ -889,8 +930,22 @@ jobs:
               readEvidence, needsModel,
               ...(globalOptIn ? { certificationRepoIdentity: { repo_id: central.id, full_name: central.full_name } } : {}) };
             const cli = needsModel ? await readInstalledCliIdentity({ env: process.env, targetRoot }) : null;
-            revalidateRoutingExecutionContext({ context: sealed, expectedBinding: binding, trustedInputs,
+            const checked = revalidateRoutingExecutionContext({ context: sealed, expectedBinding: binding, trustedInputs,
               repoIdentity: { repo_id: repo.id, full_name: repo.full_name }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
+            if (globalOptIn && needsModel) {
+              const { readSelectedReviewRoute } = await import('./self-repo/.github/workflows/scripts/prepare-review-routing.mjs');
+              const { validateRoutingAttempts } = await import('./self-repo/.github/workflows/scripts/ocr-routing-audit.mjs');
+              const { readAttemptedTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
+              const route = readSelectedReviewRoute({ runBinding: binding, runTemp });
+              let auditBundle = checked.certifiedBundle;
+              const proof = readAttemptedTerminalAuthorization({ attempts, runTemp, binding, route,
+                model: process.env.OCR_LLM_MODEL, cliIdentity: cli,
+                repoIdentity: { repo_id: repo.id, full_name: repo.full_name },
+                ownerConfigurationExplicitlyConfigured: process.env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED === 'true',
+                catalog, evidence: checked.certifiedBundle.evidence });
+              if (proof) auditBundle = { ...auditBundle, terminalAuthorization: proof };
+              validateRoutingAttempts({ attempts, selectedRoute: route, certifiedBundle: auditBundle });
+            }
             authorized = true;
           } catch (error) {
             console.error(process.env.DECISION_ROUTING_MODE === 'enforce'
@@ -916,6 +971,7 @@ jobs:
             ${{ runner.temp }}/ocr-routing/attempts.ndjson
             ${{ runner.temp }}/ocr-routing/final.json
             ${{ runner.temp }}/ocr-routing/review-model-catalog.json
+            ${{ runner.temp }}/ocr-routing/terminal-authorization.json
           if-no-files-found: error
           retention-days: 30
 

@@ -113,21 +113,24 @@ test('trusted markdown rules select only the configured documentation paths', ()
 
 test('workflow policy denies Antigravity tools after trusted context preparation', () => {
   assert.match(workflow, /concurrency:\n  group: ocr-engine-\$\{\{ github\.event\.client_payload\.target_repo \}\}-\$\{\{ github\.event\.client_payload\.pr_number \}\}\n  cancel-in-progress: false/);
-  const settingsMatch = workflow.match(/settings\.json"?\s*<<'EOF'\n([\s\S]*?)\n\s*EOF/);
+  const settingsMatch = workflow.match(/const settings = (\{[\s\S]*?\n\s*\});\n\s*fs\.writeFileSync/);
   assert.ok(settingsMatch, 'restrictive settings.json must be written by the workflow');
-  const settings = JSON.parse(settingsMatch[1]);
+  const settings = JSON.parse(settingsMatch[1].replace('process.env.OCR_LLM_MODEL', '"configured-model"'));
   const policyStep = stepRun('Configure restrictive Antigravity policy');
   const reviewStep = stepRun('Run Antigravity review host');
 
   assert.match(policyStep, /install -d "\$HOME\/\.gemini\/antigravity-cli"/);
-  assert.match(policyStep, /cat > "\$HOME\/\.gemini\/antigravity-cli\/settings\.json"/);
+  assert.match(policyStep, /fs\.writeFileSync\(join\(process\.env\.HOME, '\.gemini\/antigravity-cli\/settings\.json'\), JSON\.stringify\(settings\)/);
+  assert.match(policyStep, /isSafeTerminalModelId\(process\.env\.OCR_LLM_MODEL\)/);
+  assert.match(workflow, /steps\.configure-policy\.outcome == 'success'/);
   assert.match(reviewStep, /runHost\(\{/);
   assert.match(reviewStep, /cwd: 'target-repo'/);
   assert.doesNotMatch(reviewStep, /\b(?:spawnSync|execSync|execFileSync)\s*\(\s*['"](?:agy|curl|wget|npm|rm|sudo)['"]/);
   assert.doesNotMatch(reviewStep, /execFileSync\(\s*['"]git['"]\s*,\s*\[['"](?:push|fetch)['"]/);
   assert.doesNotMatch(reviewStep, /--dangerously-skip-permissions/);
 
-  assert.equal(settings.model, '${{ env.OCR_LLM_MODEL }}');
+  assert.equal(settings.model, 'configured-model');
+  assert.doesNotMatch(policyStep, /\$\{\{ env\.OCR_LLM_MODEL \}\}/);
   assert.equal(settings.enableTerminalSandbox, true);
   assert.equal(settings.toolPermission, "${{ env.OCR_AGY_158_ENABLE == 'true' && 'strict' || 'proceed-in-sandbox' }}");
   assert.equal(settings.permissions.allow, undefined);
@@ -217,9 +220,9 @@ test('structural context is built by trusted workflow before the review host', (
   assert.doesNotMatch(workflow, /^\s*codegraph init target-repo/m);
   assert.match(workflow, /runBatchedReview/);
   assert.ok(workflow.indexOf('Prepare CodeGraph structural context') < workflow.indexOf('Run Antigravity review host'));
-  const settingsMatch = workflow.match(/settings\.json"?\s*<<'EOF'\n([\s\S]*?)\n\s*EOF/);
+  const settingsMatch = workflow.match(/const settings = (\{[\s\S]*?\n\s*\});\n\s*fs\.writeFileSync/);
   assert.ok(settingsMatch, 'restrictive settings.json must still be written by the workflow');
-  assert.deepEqual(JSON.parse(settingsMatch[1]).permissions.deny, [
+  assert.deepEqual(JSON.parse(settingsMatch[1].replace('process.env.OCR_LLM_MODEL', '"configured-model"')).permissions.deny, [
     'command(*)', 'unsandboxed(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)',
   ]);
 });
