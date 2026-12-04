@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import * as batchModule from './ocr-review-batches.mjs';
 import { extractChangeRecords, parseReviewDiff } from './ocr-diff-files.mjs';
@@ -6,6 +10,109 @@ import { extractChangeRecords, parseReviewDiff } from './ocr-diff-files.mjs';
 const {
   groupFilesIntoBatches, mergeBatchResults, allFilesCovered, splitDiffByHunks,
 } = batchModule;
+const CHANGE_SNAPSHOTS = {
+  baseTipSha: 'd'.repeat(40),
+  mergeBaseSha: 'b'.repeat(40),
+  headSha: 'a'.repeat(40),
+};
+
+function createGitFixture(initialFiles) {
+  const root = mkdtempSync(join(tmpdir(), 'ocr-change-coverage-'));
+  const cwd = join(root, 'repo');
+  const globalConfig = join(root, 'global.gitconfig');
+  mkdirSync(cwd);
+  writeFileSync(globalConfig, '[diff]\n\trenames = false\n');
+  const git = (...args) => execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: globalConfig,
+    },
+  }).trimEnd();
+  const write = (path, content) => {
+    const file = join(cwd, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  };
+  git('init', '--quiet', '-b', 'main');
+  git('config', 'user.name', 'OCR Test');
+  git('config', 'user.email', 'ocr-test@example.invalid');
+  git('config', 'core.filemode', 'true');
+  for (const [path, content] of Object.entries(initialFiles)) write(path, content);
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  return {
+    cwd,
+    git,
+    base,
+    write,
+    chmod: (path, mode) => chmodSync(join(cwd, path), mode),
+    remove: path => unlinkSync(join(cwd, path)),
+    rename: (from, to) => git('mv', from, to),
+    commit() {
+      git('add', '--all');
+      git('commit', '--quiet', '-m', 'change');
+    },
+    diff(...options) {
+      return git('diff', '--no-ext-diff', '--no-color', '--find-renames', ...options, base, 'HEAD', '--');
+    },
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function canonicalRecordPayload(record) {
+  return JSON.stringify({
+    path: record.path,
+    oldPath: record.oldPath,
+    newPath: record.newPath,
+    side: record.side,
+    line: record.line,
+    kind: record.kind,
+    content: record.content,
+  });
+}
+
+function sortedStrings(values) {
+  return [...values].sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+}
+
+function assertCanonicalCoverage(diff, maxDiffChars, label) {
+  const canonical = extractChangeRecords({ diff, snapshots: CHANGE_SNAPSHOTS });
+  assert.equal(canonical.complete, true, `${label}: source diff must be complete`);
+  const parsed = parseReviewDiff(diff);
+  const grouped = groupFilesIntoBatches({
+    files: parsed.files,
+    diffByFile: Object.fromEntries(parsed.byFile),
+    limits: { maxDiffChars, maxFilesPerBatch: 10 },
+  });
+  assert.deepEqual(grouped.uncovered, [], `${label}: every changed path must be batched`);
+  const batches = grouped.batches.map(batch => ({
+    ...batch,
+    recordIds: extractChangeRecords({
+      diff: batch.diff,
+      snapshots: CHANGE_SNAPSHOTS,
+    }).records.map(record => record.id),
+  }));
+  const batchedRecords = batches.flatMap(batch =>
+    extractChangeRecords({ diff: batch.diff, snapshots: CHANGE_SNAPSHOTS }).records);
+
+  assert.deepEqual(
+    sortedStrings(batchedRecords.map(canonicalRecordPayload)),
+    sortedStrings(canonical.records.map(canonicalRecordPayload)),
+    `${label}: canonical and batched change-record multisets must match`,
+  );
+  assert.equal(
+    batchModule.verifyChangeCoverage({ expectedRecords: canonical.records, batches }).complete,
+    true,
+    `${label}: canonical change coverage must pass`,
+  );
+  return { batches, canonical, parsed };
+}
 
 test('related files stay in one batch and every changed line is preserved', () => {
   const files = ['a.mjs', 'b.mjs', 'c.mjs'];
@@ -80,6 +187,154 @@ test('oversized file is split by hunks without dropping changed lines', () => {
   const joined = batches.map(batch => batch.diff).join('');
   assert.match(joined, /\+aaa/);
   assert.match(joined, /\+bbb/);
+});
+
+test('real Git diffs preserve canonical change records across metadata-bearing batch splits', () => {
+  const sourceLines = Array.from({ length: 40 }, (_, index) =>
+    `line-${String(index + 1).padStart(2, '0')}-${'x'.repeat(48)}`);
+  const renamedLargeLines = Array.from({ length: 30 }, (_, index) =>
+    `large-${String(index + 1).padStart(2, '0')}-${'x'.repeat(80)}`);
+  const scenarios = [
+    {
+      name: 'ordinary multiple hunk split',
+      initial: { 'src/ordinary.js': `${sourceLines.join('\n')}\n` },
+      update(repo) {
+        const changed = [...sourceLines];
+        changed[1] = `ordinary-new-02-${'y'.repeat(48)}`;
+        changed[36] = `ordinary-new-37-${'y'.repeat(48)}`;
+        repo.write('src/ordinary.js', `${changed.join('\n')}\n`);
+      },
+      path: 'src/ordinary.js',
+      status: 'modified',
+      split: 'per-hunk',
+    },
+    {
+      name: 'rename-only',
+      initial: { 'src/old-name.js': 'export const value = 1;\n' },
+      update: repo => repo.rename('src/old-name.js', 'src/new-name.js'),
+      path: 'src/new-name.js',
+      oldPath: 'src/old-name.js',
+      newPath: 'src/new-name.js',
+      status: 'renamed',
+    },
+    {
+      name: 'rename plus multiple hunks',
+      initial: { 'src/old-many.js': `${sourceLines.join('\n')}\n` },
+      update(repo) {
+        repo.rename('src/old-many.js', 'src/new-many.js');
+        const changed = [...sourceLines];
+        changed[1] = `renamed-new-02-${'y'.repeat(48)}`;
+        changed[36] = `renamed-new-37-${'y'.repeat(48)}`;
+        repo.write('src/new-many.js', `${changed.join('\n')}\n`);
+      },
+      path: 'src/new-many.js',
+      oldPath: 'src/old-many.js',
+      newPath: 'src/new-many.js',
+      status: 'renamed',
+      split: 'per-hunk',
+    },
+    {
+      name: 'rename plus one oversized hunk',
+      initial: { 'src/old-large.js': `${renamedLargeLines.join('\n')}\n` },
+      update(repo) {
+        repo.rename('src/old-large.js', 'src/new-large.js');
+        const changed = [...renamedLargeLines];
+        for (let index = 0; index < 12; index += 1) {
+          changed[index] = `changed-${String(index + 1).padStart(2, '0')}-${'y'.repeat(80)}`;
+        }
+        repo.write('src/new-large.js', `${changed.join('\n')}\n`);
+      },
+      diffOptions: ['--find-renames=40%'],
+      path: 'src/new-large.js',
+      oldPath: 'src/old-large.js',
+      newPath: 'src/new-large.js',
+      status: 'renamed',
+      split: 'single-hunk',
+    },
+    {
+      name: 'mode-only change',
+      initial: { 'scripts/run.sh': '#!/bin/sh\necho before\n' },
+      update: repo => repo.chmod('scripts/run.sh', 0o755),
+      path: 'scripts/run.sh',
+      oldPath: 'scripts/run.sh',
+      newPath: 'scripts/run.sh',
+      status: 'mode_changed',
+    },
+    {
+      name: 'mode change plus multiple hunk split',
+      initial: { 'scripts/many.sh': `${sourceLines.join('\n')}\n` },
+      update(repo) {
+        repo.chmod('scripts/many.sh', 0o755);
+        const changed = [...sourceLines];
+        changed[1] = `mode-new-02-${'y'.repeat(48)}`;
+        changed[36] = `mode-new-37-${'y'.repeat(48)}`;
+        repo.write('scripts/many.sh', `${changed.join('\n')}\n`);
+      },
+      path: 'scripts/many.sh',
+      oldPath: 'scripts/many.sh',
+      newPath: 'scripts/many.sh',
+      status: 'mode_changed',
+      split: 'per-hunk',
+    },
+    {
+      name: 'copy plus multiple hunks',
+      initial: { 'src/source.js': `${sourceLines.join('\n')}\n` },
+      update(repo) {
+        const changed = [...sourceLines];
+        changed[1] = `copy-new-02-${'y'.repeat(48)}`;
+        changed[36] = `copy-new-37-${'y'.repeat(48)}`;
+        repo.write('src/copied.js', `${changed.join('\n')}\n`);
+      },
+      diffOptions: ['--find-copies=50%', '--find-copies-harder'],
+      path: 'src/copied.js',
+      oldPath: 'src/source.js',
+      newPath: 'src/copied.js',
+      status: 'copied',
+      split: 'per-hunk',
+    },
+    {
+      name: 'deleted file split',
+      initial: { 'src/deleted.js': `${sourceLines.join('\n')}\n` },
+      update: repo => repo.remove('src/deleted.js'),
+      path: 'src/deleted.js',
+      oldPath: 'src/deleted.js',
+      newPath: null,
+      status: 'deleted',
+      split: 'single-hunk',
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const repo = createGitFixture(scenario.initial);
+    try {
+      scenario.update(repo);
+      repo.commit();
+      const diff = repo.diff(...(scenario.diffOptions ?? []));
+      const maxDiffChars = scenario.split === 'single-hunk'
+        ? Math.floor(diff.length / 2)
+        : scenario.split === 'per-hunk' ? diff.length - 1 : diff.length + 1;
+      const { batches, canonical, parsed } =
+        assertCanonicalCoverage(diff, maxDiffChars, scenario.name);
+
+      assert.equal(parsed.segments[0]?.status, scenario.status, `${scenario.name}: status`);
+      assert.equal(parsed.segments[0]?.oldPath ?? null,
+        scenario.oldPath === undefined ? scenario.path : scenario.oldPath);
+      assert.equal(parsed.segments[0]?.newPath ?? null,
+        scenario.newPath === undefined ? scenario.path : scenario.newPath);
+      if (scenario.split) assert.ok(batches.length > 1, `${scenario.name}: must split into batches`);
+      if (scenario.status === 'renamed') {
+        assert.equal(canonical.records.filter(record => record.kind === 'rename').length, 1);
+      }
+      if (scenario.status === 'copied') {
+        assert.equal(canonical.records.filter(record => record.kind === 'copy').length, 1);
+      }
+      if (scenario.status === 'mode_changed') {
+        assert.equal(canonical.records.filter(record => record.kind === 'mode').length, 1);
+      }
+    } finally {
+      repo.cleanup();
+    }
+  }
 });
 
 test('merge fails coverage when a reviewable file is missing from all batches', () => {

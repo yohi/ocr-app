@@ -3,6 +3,7 @@ import { extractChangeRecords, parseReviewDiff } from './ocr-diff-files.mjs';
 
 const SAFE_PATH = value => typeof value === 'string' && value.length > 0 && value.length <= 256
   && !/[\u0000-\u001f\u007f]/.test(value);
+const compareText = (left, right) => left < right ? -1 : left > right ? 1 : 0;
 const COVERAGE_SNAPSHOT = {
   baseTipSha: 'd'.repeat(40),
   mergeBaseSha: 'b'.repeat(40),
@@ -57,6 +58,20 @@ function splitSingleHunk(prefix, header, body, maxChars) {
   return chunks;
 }
 
+function removeRepeatedFileChangeMetadata(diff) {
+  const recordMetadata = [
+    'rename from ',
+    'rename to ',
+    'copy from ',
+    'copy to ',
+    'old mode ',
+    'new mode ',
+  ];
+  return diff.split('\n')
+    .filter(line => !recordMetadata.some(prefix => line.startsWith(prefix)))
+    .join('\n');
+}
+
 export function splitDiffByHunks(diff, maxChars) {
   const lines = String(diff).split('\n');
   const hunkStarts = lines.reduce((found, line, index) => {
@@ -73,7 +88,7 @@ export function splitDiffByHunks(diff, maxChars) {
     const end = index + 1 < hunkStarts.length ? hunkStarts[index + 1] : lines.length;
     chunks.push(...splitSingleHunk(prefix, lines[hunkStarts[index]], lines.slice(hunkStarts[index] + 1, end), maxChars));
   }
-  return chunks;
+  return chunks.map((chunk, index) => index === 0 ? chunk : removeRepeatedFileChangeMetadata(chunk));
 }
 
 export function groupFilesIntoBatches({ files, diffByFile, relations, limits } = {}) {
@@ -264,7 +279,7 @@ export function verifyChangeCoverage({ expectedRecords, batches } = {}) {
   for (const record of expected) {
     if (typeof record?.id === 'string' && !seenIds.has(record.id)) missing.push(record.id);
   }
-  const duplicateIds = [...duplicate].sort();
+  const duplicateIds = [...duplicate].sort(compareText);
   return Object.freeze({
     complete: inputValid &&
       missing.length === 0 &&
