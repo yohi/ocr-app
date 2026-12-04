@@ -5,24 +5,48 @@
   "scenario": "deletion",
   "title": "Deleted token parser still has an unchanged caller",
   "reviewStatus": "pending-owner-confirmation",
-  "reviewableFiles": [{ "path": "src/legacy-token.js", "status": "deleted" }],
+  "reviewableFiles": [
+    {
+      "path": "src/legacy-parser.js",
+      "status": "modified"
+    }
+  ],
   "syntheticChange": {
-    "path": "src/legacy-token.js",
-    "context": "The deleted export remains imported by an unchanged authentication entrypoint.",
-    "diff": "@@ -1,5 +0,0 @@\n-export function parseLegacyToken(value) {\n-  if (!value) return null;\n-  return decodeURIComponent(value);\n-}"
+    "path": "src/legacy-parser.js",
+    "context": "A single exported parser is removed from a still-existing module; an unchanged authentication entrypoint imports that missing export."
   },
-  "relatedContext": [{
-    "path": "src/auth/login.js",
-    "status": "unchanged",
-    "content": "import { parseLegacyToken } from '../legacy-token.js';\n\nexport function login(request) {\n  const token = parseLegacyToken(request.headers.authorization);\n  return token ? authenticate(token) : reject();\n}"
-  }],
+  "relatedContext": [
+    {
+      "path": "src/auth-entry.js",
+      "status": "unchanged",
+      "content": "import { parseLegacyToken } from './legacy-parser.js';\nexport function authenticate(value) {\n  return parseLegacyToken(value);\n}\n"
+    }
+  ],
   "findings": [
     {
       "id": "DELETE-001",
-      "anchor": { "path": "src/legacy-token.js", "startLine": 1, "endLine": 4, "side": "base" },
-      "evidence": "The deleted module removes parseLegacyToken while the synthetic unchanged caller still imports it, causing module loading to fail.",
+      "anchor": {
+        "path": "src/legacy-parser.js",
+        "startLine": 1,
+        "endLine": 1,
+        "side": "base"
+      },
+      "evidence": "The removed parseLegacyToken export is still imported by the unchanged caller, so importing the caller fails while the source module remains present.",
       "severity": "major"
     }
   ],
-  "ownerNotes": "Confirm deleted-line anchoring and whether the caller is in the intended review context."
+  "ownerNotes": "Confirm this is function/export deletion rather than file deletion and that the unchanged importer is in scope.",
+  "context": "A single exported parser is removed from a still-existing module; an unchanged authentication entrypoint imports that missing export.",
+  "sources": {
+    "base": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/legacy-parser.js": "export function parseLegacyToken(value) {\n  if (!value) return null;\n  return decodeURIComponent(value);\n}\n\nexport function tokenVersion(value) {\n  return typeof value === 'string' ? value.split('.')[0] : null;\n}\n",
+      "src/auth-entry.js": "import { parseLegacyToken } from './legacy-parser.js';\nexport function authenticate(value) {\n  return parseLegacyToken(value);\n}\n"
+    },
+    "head": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/legacy-parser.js": "function parseLegacyToken(value) {\n  if (!value) return null;\n  return decodeURIComponent(value);\n}\n\nexport function tokenVersion(value) {\n  return typeof value === 'string' ? value.split('.')[0] : null;\n}\n",
+      "src/auth-entry.js": "import { parseLegacyToken } from './legacy-parser.js';\nexport function authenticate(value) {\n  return parseLegacyToken(value);\n}\n"
+    }
+  }
 }

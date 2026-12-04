@@ -5,11 +5,26 @@
   "scenario": "normal-control",
   "title": "Benign formatting and naming cleanup",
   "reviewStatus": "pending-owner-confirmation",
-  "reviewableFiles": [{ "path": "src/format.js", "status": "modified" }],
+  "reviewableFiles": [
+    {
+      "path": "src/format.js",
+      "status": "modified"
+    }
+  ],
   "syntheticChange": {
-    "path": "src/format.js",
-    "diff": "@@ -3,2 +3,2 @@\n-export function format_name(value) {\n-  return String(value).trim();\n+export function formatName(value) {\n+  return String(value).trim();"
+    "path": "src/format.js"
   },
   "findings": [],
-  "ownerNotes": "Confirm this is a behavior-preserving control and that no callers depend on the old export."
+  "ownerNotes": "Confirm this is a behavior-preserving control and that no callers depend on the old export.",
+  "context": "The implementation is refactored behind the same public export without changing its observable behavior.",
+  "sources": {
+    "base": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/format.js": "export function formatName(value) {\n  return String(value).trim();\n}\n"
+    },
+    "head": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/format.js": "function normalizeDisplayValue(value) {\n  const text = String(value);\n  return text.trim();\n}\nexport function formatName(value) {\n  return normalizeDisplayValue(value);\n}\n"
+    }
+  }
 }

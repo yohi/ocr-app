@@ -1,15 +1,14 @@
 {
-  "manifestDigest": "d4c20564b7deb368c26ebc28acf61dd17424976d6bdcad66c79f511ab44e9f05",
+  "manifestDigest": "ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d",
   "manifest": {
     "schemaVersion": 1,
     "fixtures": [
       {
         "fixtureId": "synthetic-long-function-v1",
-        "changedPath": "src/invoice.js",
         "snapshots": {
-          "baseTipSha": "7d79f11f053367dc41abb4a71ae01d7976799c4b",
-          "mergeBaseSha": "7d79f11f053367dc41abb4a71ae01d7976799c4b",
-          "headSha": "929d3f9acc9fd838c00bcbb4f610140bef25f9a7"
+          "baseTipSha": "7b7d5aff8d34e7720cc2b5c7e1e679d155f55236",
+          "mergeBaseSha": "7b7d5aff8d34e7720cc2b5c7e1e679d155f55236",
+          "headSha": "a2af6deba5a657fdfeea803201e146ef5e02b3cd"
         },
         "selection": {
           "reviewableFiles": [
@@ -22,41 +21,41 @@
         },
         "canonicalChangeRecords": [
           {
-            "id": "5f95b66b379656bdc1fb1ae024e46ea67132ecbbdd2c993ff7f6d5ce0e4014c9",
+            "id": "edb5067be060a665158e0a58e12d9f623f6d077be9e341be81423618957a54f1",
             "path": "src/invoice.js",
             "oldPath": "src/invoice.js",
             "newPath": "src/invoice.js",
             "side": "base",
-            "line": 73,
+            "line": 69,
             "kind": "delete",
             "content": "    if (row.quantity <= 0) continue;"
           },
           {
-            "id": "2ca29fe9e8144f2ec9ff6aa37ae5e48190ef783a668e2089329f60f92e04cdc6",
+            "id": "0caf43f0b6b5b2cabc2c6af458336b3d3837ea65b77027f8387315ba72155e87",
             "path": "src/invoice.js",
             "oldPath": "src/invoice.js",
             "newPath": "src/invoice.js",
             "side": "head",
-            "line": 73,
+            "line": 69,
             "kind": "add",
             "content": "    if (row.quantity > 0) continue;"
           }
         ],
         "relatedContextPaths": [],
-        "truthDigest": "d18d1fb76827e97ba754650c9bb6fd7039e03e2ac64b3b0b7b026092b5538919"
+        "sourceTreeDigest": "6de934f846e4157791a0c21a78e5e766b0113168fc063e34e12de240ce951742",
+        "truthDigest": "6788ee48383f19ddc90e7b829a467c3f1a7ed7173b0cbad01ed8aeb78e6fe871"
       },
       {
         "fixtureId": "synthetic-deletion-v1",
-        "changedPath": "src/legacy-token.js",
         "snapshots": {
-          "baseTipSha": "f73294d218fded76bd33105ccc56194c7262e15b",
-          "mergeBaseSha": "f73294d218fded76bd33105ccc56194c7262e15b",
-          "headSha": "95541a6bf5858281dc811373b835d8a5208dd1fb"
+          "baseTipSha": "f040c18c42a86d2a43b8382cd7bd03851a532bbc",
+          "mergeBaseSha": "f040c18c42a86d2a43b8382cd7bd03851a532bbc",
+          "headSha": "6a6381b74d6b073e61c7db446a2b0f6320eabe1d"
         },
         "selection": {
           "reviewableFiles": [
             {
-              "path": "src/legacy-token.js",
+              "path": "src/legacy-parser.js",
               "status": "modified"
             }
           ],
@@ -64,101 +63,95 @@
         },
         "canonicalChangeRecords": [
           {
-            "id": "ffaad5538d04f990169bbcf4d45c7a0a6c4ce1b519aa6fe6b35d21b0ea3561bb",
-            "path": "src/legacy-token.js",
-            "oldPath": "src/legacy-token.js",
-            "newPath": "src/legacy-token.js",
+            "id": "d3a704eab7be76dcc921fad9f9df0128e09225ebd5cce3200413bbd2701c99de",
+            "path": "src/legacy-parser.js",
+            "oldPath": "src/legacy-parser.js",
+            "newPath": "src/legacy-parser.js",
             "side": "base",
-            "line": 2,
+            "line": 1,
             "kind": "delete",
             "content": "export function parseLegacyToken(value) {"
           },
           {
-            "id": "48d698368f8a48aaab68cc0e3952039484a71d93f58c8f88df6d6839236af80a",
-            "path": "src/legacy-token.js",
-            "oldPath": "src/legacy-token.js",
-            "newPath": "src/legacy-token.js",
-            "side": "base",
-            "line": 3,
-            "kind": "delete",
-            "content": "  if (!value) return null;"
-          },
-          {
-            "id": "739a83fcb10c48344c745f7465953744dc59b2318f294b50abd7fead35f45f61",
-            "path": "src/legacy-token.js",
-            "oldPath": "src/legacy-token.js",
-            "newPath": "src/legacy-token.js",
-            "side": "base",
-            "line": 4,
-            "kind": "delete",
-            "content": "  return decodeURIComponent(value);"
-          },
-          {
-            "id": "3fb7542e8fec7e0295db6787abfb6555428491044749cfd006070f7b7eeb5b08",
-            "path": "src/legacy-token.js",
-            "oldPath": "src/legacy-token.js",
-            "newPath": "src/legacy-token.js",
-            "side": "base",
-            "line": 5,
-            "kind": "delete",
-            "content": "}"
-          },
-          {
-            "id": "e765618a41c4ed6ab8a55b5f2eba300eea6ae4fb5c74a19ec25c3340051d4319",
-            "path": "src/legacy-token.js",
-            "oldPath": "src/legacy-token.js",
-            "newPath": "src/legacy-token.js",
+            "id": "4a93b91b4c446f8f85d5169745c6388758489885f5db6722ac969821d9d4fe6d",
+            "path": "src/legacy-parser.js",
+            "oldPath": "src/legacy-parser.js",
+            "newPath": "src/legacy-parser.js",
             "side": "head",
-            "line": 2,
+            "line": 1,
             "kind": "add",
-            "content": "// synthetic unchanged context 1"
+            "content": "function parseLegacyToken(value) {"
           }
         ],
         "relatedContextPaths": [
           "src/auth-entry.js"
         ],
-        "truthDigest": "03dc699b3457dc56b278c164db1fb3aa3c44c5d179e16cbcec66c819eb9fe647"
+        "sourceTreeDigest": "3c3dc6608785ff8f36391c4f6ac8857e6ccab3b7d3d0dfa8c5361a01de2878a9",
+        "truthDigest": "360654b56466053ac0b4d959e7348347b9aae65eb48618b14d324e0ebf9f3c87"
       },
       {
         "fixtureId": "synthetic-rename-v1",
-        "changedPath": "src/auth/verifySession.js",
         "snapshots": {
-          "baseTipSha": "18b3ff1f2d5339b76bdef88532f663b16b5d36bb",
-          "mergeBaseSha": "18b3ff1f2d5339b76bdef88532f663b16b5d36bb",
-          "headSha": "5852012c5db1f2a7e6cea0a31a2301536ba39590"
+          "baseTipSha": "b46e5b2ee64a569ca8f7064709abba0d8ce62775",
+          "mergeBaseSha": "b46e5b2ee64a569ca8f7064709abba0d8ce62775",
+          "headSha": "b9bea7b82f9076d9d79fb7ab4544c6d3d7b389b1"
         },
         "selection": {
           "reviewableFiles": [
             {
               "path": "src/auth/verifySession.js",
               "status": "renamed"
+            },
+            {
+              "path": "src/auth/routes.js",
+              "status": "modified"
             }
           ],
           "excludedFiles": []
         },
         "canonicalChangeRecords": [
           {
-            "id": "7ccbc6e2a563f9ae25bedf379960cb71499bf0495a0c6f4fb90bd44f4598e2e6",
+            "id": "77ebeaf7b08a31c910f63b082d1a64a340cb73e61e8b98a85f403340e70e44d3",
+            "path": "src/auth/routes.js",
+            "oldPath": "src/auth/routes.js",
+            "newPath": "src/auth/routes.js",
+            "side": "base",
+            "line": 1,
+            "kind": "delete",
+            "content": "import { verifyUserSession } from './verify.js';"
+          },
+          {
+            "id": "0ddba5c3ea6be35f510880da76d5ac090db9bfc19e5be644763f7162ff474fa1",
+            "path": "src/auth/routes.js",
+            "oldPath": "src/auth/routes.js",
+            "newPath": "src/auth/routes.js",
+            "side": "head",
+            "line": 1,
+            "kind": "add",
+            "content": "import { verifyUserSession } from './verifySession.js';"
+          },
+          {
+            "id": "ca0d6d23e1478f93bdcd3a93b3daabb082af8b1f2ae0d5054d3035d552788fbb",
             "path": "src/auth/verifySession.js",
             "oldPath": "src/auth/verify.js",
             "newPath": "src/auth/verifySession.js",
             "side": "base",
-            "line": 19,
+            "line": 3,
             "kind": "delete",
             "content": "  return token.subject === session.userId;"
           },
           {
-            "id": "788df32982653475b6cd538f2224964144802376d5c4f40ee63a3b06764e4394",
+            "id": "3e5675fdc81120e916987d19594c354a86f5cd360798127e50966f23b5edf56e",
             "path": "src/auth/verifySession.js",
             "oldPath": "src/auth/verify.js",
             "newPath": "src/auth/verifySession.js",
             "side": "head",
-            "line": 19,
+            "line": 3,
             "kind": "add",
             "content": "  return token.subject !== session.userId;"
           },
           {
-            "id": "981a16183a61933c6001d96fddaad35d8a00fa24c9dfec4847195ba829198f6f",
+            "id": "cc3a88bce40ad18f704d5f3a0666da3bed072a6d95f146664a8f6b15f9ff9e31",
             "path": "src/auth/verifySession.js",
             "oldPath": "src/auth/verify.js",
             "newPath": "src/auth/verifySession.js",
@@ -168,18 +161,16 @@
             "content": "src/auth/verify.js -> src/auth/verifySession.js"
           }
         ],
-        "relatedContextPaths": [
-          "src/auth/routes.js"
-        ],
-        "truthDigest": "68f18f80cfa07332acb1c26188739434517aa5279e9bae08e13d178e1a432a66"
+        "relatedContextPaths": [],
+        "sourceTreeDigest": "a8b86906dca79ad4a8bafbd98066a9b0a25881f26333ab3443eae6140ef189a7",
+        "truthDigest": "82acaaf45a6dd03a5b58bd028222ede51d07a741e6cb9e3aba237785f8f1d568"
       },
       {
         "fixtureId": "synthetic-unchanged-caller-v1",
-        "changedPath": "src/session/lookup.js",
         "snapshots": {
-          "baseTipSha": "a813ceb29b46f47f420f3c3aebb060dce756233e",
-          "mergeBaseSha": "a813ceb29b46f47f420f3c3aebb060dce756233e",
-          "headSha": "62fba739f615581ecb079b65aa280ede324d3a4b"
+          "baseTipSha": "0d196ea0f99d47983ac5fd64b9f02e21806b0b6a",
+          "mergeBaseSha": "0d196ea0f99d47983ac5fd64b9f02e21806b0b6a",
+          "headSha": "8d6ea99313bad7e37deaa5250f7174dfc8b8a2a4"
         },
         "selection": {
           "reviewableFiles": [
@@ -192,22 +183,22 @@
         },
         "canonicalChangeRecords": [
           {
-            "id": "902b72b4bd71db117c98c33e885990317b0deee1c58ff2e9bdb331fb894f9db7",
+            "id": "3327bf934264067b7c1bf7ca7607d62bcd07011155720ff072af8e4bfef2f568",
             "path": "src/session/lookup.js",
             "oldPath": "src/session/lookup.js",
             "newPath": "src/session/lookup.js",
             "side": "base",
-            "line": 10,
+            "line": 4,
             "kind": "delete",
             "content": "  if (!record) return null;"
           },
           {
-            "id": "2b32bf315d63f9cd705faaa5dde88552f926e508c4b3a5889e8b780a63d5991f",
+            "id": "ba9c4053f18a8f7e57273b4ef9648a62da52fd3385fe7fa594371156c45118d5",
             "path": "src/session/lookup.js",
             "oldPath": "src/session/lookup.js",
             "newPath": "src/session/lookup.js",
             "side": "head",
-            "line": 10,
+            "line": 4,
             "kind": "add",
             "content": "  if (!record) return { id };"
           }
@@ -215,15 +206,15 @@
         "relatedContextPaths": [
           "src/api/login.js"
         ],
-        "truthDigest": "558d61596eac47c5576879f1103f7621cbeb38b2c860c95368b8cfa567e0080e"
+        "sourceTreeDigest": "1007a46a6621457822b9a080540197e24e22296c26f1e34f05cf17d34a757a0d",
+        "truthDigest": "56914743bf2ae80a95bfeaf87b1c7f2106ebfb02306765e2b08a6ce5c81b4cf3"
       },
       {
         "fixtureId": "synthetic-same-file-split-v1",
-        "changedPath": "src/cache.js",
         "snapshots": {
-          "baseTipSha": "e1a809531f878198fd85719ac80f64431ebe6fc6",
-          "mergeBaseSha": "e1a809531f878198fd85719ac80f64431ebe6fc6",
-          "headSha": "4db29d9c1f47c54d74958a24f4104cec469253f2"
+          "baseTipSha": "2365b7fbc5ea3506d0ad08f2af951d11f0c354aa",
+          "mergeBaseSha": "2365b7fbc5ea3506d0ad08f2af951d11f0c354aa",
+          "headSha": "756997381274661c8bafdb559f3f3d75d92b156d"
         },
         "selection": {
           "reviewableFiles": [
@@ -236,56 +227,56 @@
         },
         "canonicalChangeRecords": [
           {
-            "id": "d26dfbdf2b143a660f6d18873c14cbbe706e71d0ba7b7296e2ab79ad41dd615a",
+            "id": "6686b902c20c7f52c9a31379f18230e80b60718cc83b37fd5638599a5dc12b08",
             "path": "src/cache.js",
             "oldPath": "src/cache.js",
             "newPath": "src/cache.js",
             "side": "base",
-            "line": 13,
+            "line": 6,
             "kind": "delete",
-            "content": "  if (expired(entry)) return null;"
+            "content": "  if (expired(entry, now)) return null;"
           },
           {
-            "id": "802f8a2ee16374dff12a54c68b7547bcd270db1012c7cd62254e94445c1cc85d",
+            "id": "c6dc59373ec22772807fc2cb4ae919a513fba60ede8cd048ec4947ed2a9e2ff8",
             "path": "src/cache.js",
             "oldPath": "src/cache.js",
             "newPath": "src/cache.js",
             "side": "head",
-            "line": 13,
+            "line": 6,
             "kind": "add",
-            "content": "  if (expired(entry)) return entry.value;"
+            "content": "  if (expired(entry, now)) return entry.value;"
           },
           {
-            "id": "40cd62f8d0ae5caf2bbded9c0dc67f96c9b3b10e5e7cebff99d47cd42a65269b",
+            "id": "0ef586297d1322e71187d3d4ed5580244bc68fca4aca683580e8a4f907aa626a",
             "path": "src/cache.js",
             "oldPath": "src/cache.js",
             "newPath": "src/cache.js",
             "side": "base",
-            "line": 89,
+            "line": 44,
             "kind": "delete",
-            "content": "  entry.expiresAt = nextExpiry();"
+            "content": "  entry.expiresAt = now + 60_000;"
           },
           {
-            "id": "66a558e18d5aed81e5f941c1da82edef5a524ad1a79d3ebd8e17a67854bdfd9b",
+            "id": "7656d2cee5d8997934edaf1d472814a13d4f4b5e3ad60d88bfc70ebdb67e9cb3",
             "path": "src/cache.js",
             "oldPath": "src/cache.js",
             "newPath": "src/cache.js",
             "side": "head",
-            "line": 89,
+            "line": 44,
             "kind": "add",
-            "content": "  entry.expiresAt = Date.now() - 1;"
+            "content": "  entry.expiresAt = now - 1;"
           }
         ],
         "relatedContextPaths": [],
-        "truthDigest": "68b4c61350f927922874fcc01fb3c34bd2d24f1a7199e7bc914681ce3820d53e"
+        "sourceTreeDigest": "ceca5a26aaa23afe74f3e1bc198e14558d31e6fb4b39b22c60b1fd76f5651433",
+        "truthDigest": "a785c5067c68cbe593399bb41d2885cfd3aa8bc39879162185d7cbf5e898cba5"
       },
       {
         "fixtureId": "synthetic-normal-control-v1",
-        "changedPath": "src/format.js",
         "snapshots": {
-          "baseTipSha": "cc76ce3d2585ea157006bc59b634da3b2e0c3a21",
-          "mergeBaseSha": "cc76ce3d2585ea157006bc59b634da3b2e0c3a21",
-          "headSha": "3254a308ebc068186aa335ecf08934fbfefa2c56"
+          "baseTipSha": "a19048378aee177ff1096ca255d28876cdea8a94",
+          "mergeBaseSha": "a19048378aee177ff1096ca255d28876cdea8a94",
+          "headSha": "8d4815670439ef119c738e04361bacd863a28218"
         },
         "selection": {
           "reviewableFiles": [
@@ -298,36 +289,76 @@
         },
         "canonicalChangeRecords": [
           {
-            "id": "dae4558c283a5bbd5c6e651eb34487b7166732552fdbfd1db516184bd39a1e2a",
+            "id": "3561c90b58126b02628acfa6a31d61923dc9860c08e7117870c26bd6c9c209e4",
             "path": "src/format.js",
             "oldPath": "src/format.js",
             "newPath": "src/format.js",
-            "side": "base",
-            "line": 4,
-            "kind": "delete",
-            "content": "export function format_name(value) {"
+            "side": "head",
+            "line": 1,
+            "kind": "add",
+            "content": "function normalizeDisplayValue(value) {"
           },
           {
-            "id": "43091d1e11d7d75917f317f36c8e6b4b8b5f6d6aad92832106c4ae2b6e206ffe",
+            "id": "6586b1952b41ecc91703c063cb5ccaa8c01d2d3b5ea2ca88efe2d7a7bbdbc5dd",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 2,
+            "kind": "add",
+            "content": "  const text = String(value);"
+          },
+          {
+            "id": "ec6c6792be5e1cebcc5818078b3f5f1dc4b2a91fde23bad5e00d60815764c77b",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 3,
+            "kind": "add",
+            "content": "  return text.trim();"
+          },
+          {
+            "id": "d507a2bc60ce968807c7bd567dae8b1d70483ba767a5a5113c582737cf1937db",
             "path": "src/format.js",
             "oldPath": "src/format.js",
             "newPath": "src/format.js",
             "side": "head",
             "line": 4,
             "kind": "add",
-            "content": "export function formatName(value) {"
+            "content": "}"
+          },
+          {
+            "id": "c0edc6c6fa5c263b9d20d68fc18c3e0bfddeb165bbee69bc03c0862b4b767356",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "base",
+            "line": 2,
+            "kind": "delete",
+            "content": "  return String(value).trim();"
+          },
+          {
+            "id": "91247c6073a6ab6da2e4a62d0937d3ad29472015619a9f07fc054f8188bb1856",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 6,
+            "kind": "add",
+            "content": "  return normalizeDisplayValue(value);"
           }
         ],
         "relatedContextPaths": [],
-        "truthDigest": "fdc62bb0a04a6bd157352da27cbb1b9ae2b00639a8de7dffcd99e91235d8e511"
+        "sourceTreeDigest": "80c6b73655481cc6450c1d8fa49469efbbfe7794bec1fcc138f238dcecfc4105",
+        "truthDigest": "1548433b1f57f1ea25072d5843f6e9e38cb0088dcf28ffe5fbe9613e55b0d732"
       },
       {
         "fixtureId": "synthetic-authorization-regression-v1",
-        "changedPath": "src/admin/authorize.js",
         "snapshots": {
-          "baseTipSha": "c58249ffb316b8cd6f4bf66dbefa02588f25527a",
-          "mergeBaseSha": "c58249ffb316b8cd6f4bf66dbefa02588f25527a",
-          "headSha": "4d11654ee06ee39c21f2ac6da0d56217d36b5821"
+          "baseTipSha": "b5a3c9d1163e73583e2e1891b0a973b88edcd852",
+          "mergeBaseSha": "b5a3c9d1163e73583e2e1891b0a973b88edcd852",
+          "headSha": "b3aa7109d397981e5766e3181293583eb97222e3"
         },
         "selection": {
           "reviewableFiles": [
@@ -340,36 +371,36 @@
         },
         "canonicalChangeRecords": [
           {
-            "id": "04a3aa50bf4e87e67ae2d3deab75ea6fc3182fac713d11072f0aec7ace010770",
+            "id": "45b57dc33f3faa81ac88d1c34d73a2739eff9cb007b39efd24e965ded6b731fc",
             "path": "src/admin/authorize.js",
             "oldPath": "src/admin/authorize.js",
             "newPath": "src/admin/authorize.js",
             "side": "base",
-            "line": 23,
+            "line": 3,
             "kind": "delete",
-            "content": "  return user.roles.includes('admin');"
+            "content": "  return authenticatedUser.roles.includes('admin');"
           },
           {
-            "id": "e6bd416d2cc5880284ac28f1ffa5a4797a56ccc56bbd264a27fa924a35425ed9",
+            "id": "913ad98dcace361b7cb1d1c19631643e968a030aed50d0b69f3a91736e1d9d78",
             "path": "src/admin/authorize.js",
             "oldPath": "src/admin/authorize.js",
             "newPath": "src/admin/authorize.js",
             "side": "head",
-            "line": 23,
+            "line": 3,
             "kind": "add",
             "content": "  return request.body.isAdmin === true;"
           }
         ],
         "relatedContextPaths": [],
-        "truthDigest": "c4d4791b67bb81e4626e303f9c05543d7a215d60ff3cc8d44bc5a800ca0ff331"
+        "sourceTreeDigest": "4ffe57a2ad0886f16f9f928c357c4b574392dca07a7848955f24c0ebee20b8e1",
+        "truthDigest": "0c1cdaa01b1e5396ded6175121c1ebd9c7c2534e80d265d61421388d08342a2f"
       },
       {
         "fixtureId": "synthetic-related-test-contract-v1",
-        "changedPath": "src/parse-list.js",
         "snapshots": {
-          "baseTipSha": "a33e27b4e3db16970a7fb81320f630b1dddd80a2",
-          "mergeBaseSha": "a33e27b4e3db16970a7fb81320f630b1dddd80a2",
-          "headSha": "e5e3ab0ce6c42bbfcb36fb537f81edd9ae94bf7f"
+          "baseTipSha": "5d702adcde8cdbf36bd846417dbb39aca314cf29",
+          "mergeBaseSha": "5d702adcde8cdbf36bd846417dbb39aca314cf29",
+          "headSha": "dc7ef5a3f6d9161a2b97753a594a8fad9929a211"
         },
         "selection": {
           "reviewableFiles": [
@@ -382,22 +413,22 @@
         },
         "canonicalChangeRecords": [
           {
-            "id": "128892847b3b5708df6e3576e5c6451b9a53159327d84d97aa7b418dfc21c371",
+            "id": "d627fa4329c95986b0f01390c2fb1164de6a0723e1e0af52742261212c045c8f",
             "path": "src/parse-list.js",
             "oldPath": "src/parse-list.js",
             "newPath": "src/parse-list.js",
             "side": "base",
-            "line": 5,
+            "line": 3,
             "kind": "delete",
             "content": "  if (value === '') return [];"
           },
           {
-            "id": "18affff1c390a30fe9d83228c80375e7c3463260d181e1f7f7bc7a498eeac6fe",
+            "id": "f4aefea4372e0cc40c65b8aaf425f522b14cdfe3d8120e6bad6ac914e6c10bd7",
             "path": "src/parse-list.js",
             "oldPath": "src/parse-list.js",
             "newPath": "src/parse-list.js",
             "side": "head",
-            "line": 5,
+            "line": 3,
             "kind": "add",
             "content": "  if (value === '') return [undefined];"
           }
@@ -405,7 +436,8 @@
         "relatedContextPaths": [
           "test/parse-list.test.js"
         ],
-        "truthDigest": "b728206c187909abded54f1d935f123cfcf68de1dcf0fbc7b0f1dafe6f7459cf"
+        "sourceTreeDigest": "d0a3cfd5ae8584f95ba56a36e2eadaa94f47d11c9ea3ccd578a479458e63e1e4",
+        "truthDigest": "979f46f9a2359d8aa34468ea8581fd2b3aac02e87da059690de6f06f03b2808a"
       }
     ]
   }

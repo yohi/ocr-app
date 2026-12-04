@@ -5,19 +5,49 @@
   "scenario": "same-file-split",
   "title": "Second separated hunk contains the defect",
   "reviewStatus": "pending-owner-confirmation",
-  "reviewableFiles": [{ "path": "src/cache.js", "status": "modified" }],
+  "reviewableFiles": [
+    {
+      "path": "src/cache.js",
+      "status": "modified"
+    }
+  ],
   "syntheticChange": {
     "path": "src/cache.js",
     "hunkCount": 2,
-    "diff": "@@ -12,1 +12,1 @@ export function readCache(key) {\n-  if (expired(entry)) return null;\n+  if (expired(entry)) return entry.value;\n@@ -88,1 +88,1 @@ export function refreshCache(entry) {\n-  entry.expiresAt = nextExpiry();\n+  entry.expiresAt = Date.now() - 1;"
+    "context": "Two separated cache defects independently return expired values and make refreshed entries immediately expire."
   },
   "findings": [
     {
       "id": "SPLIT-001",
-      "anchor": { "path": "src/cache.js", "startLine": 89, "endLine": 89 },
-      "evidence": "The second hunk sets the refreshed entry's expiry in the past, so every subsequent read treats it as expired.",
+      "anchor": {
+        "path": "src/cache.js",
+        "startLine": 6,
+        "endLine": 6
+      },
+      "evidence": "The read path returns the cached value after its expiry has passed.",
+      "severity": "high"
+    },
+    {
+      "id": "SPLIT-002",
+      "anchor": {
+        "path": "src/cache.js",
+        "startLine": 44,
+        "endLine": 44
+      },
+      "evidence": "Refreshing an entry sets its expiry before the current time, so the refreshed entry remains expired.",
       "severity": "high"
     }
   ],
-  "ownerNotes": "Confirm both hunk line mappings; the first hunk is intentionally a benign change."
+  "ownerNotes": "Confirm the two independent expiry defects and their separate Head anchors; neither is treated as a benign change.",
+  "context": "Two separated cache defects independently return expired values and make refreshed entries immediately expire.",
+  "sources": {
+    "base": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/cache.js": "const entries = new Map();\nfunction expired(entry, now = Date.now()) { return entry.expiresAt <= now; }\nexport function readCache(key, now = Date.now()) {\n  const entry = entries.get(key);\n  if (!entry) return null;\n  if (expired(entry, now)) return null;\n  return entry.value;\n}\nexport function writeCache(key, value, ttl, now = Date.now()) {\n  entries.set(key, { value, expiresAt: now + ttl });\n  return value;\n}\nexport function cacheKeys() {\n  return [...entries.keys()].sort();\n}\nexport function cacheSize() {\n  return entries.size;\n}\nexport function hasCache(key) {\n  return entries.has(key);\n}\nexport function cacheValues() {\n  return [...entries.values()].map(entry => entry.value);\n}\nexport function cacheExpiry(key) {\n  return entries.get(key)?.expiresAt ?? null;\n}\nexport function cacheSnapshot(now = Date.now()) {\n  const values = [];\n  for (const [key, entry] of entries) {\n    values.push({ key, expired: expired(entry, now), expiresAt: entry.expiresAt });\n  }\n  return values;\n}\nexport function removeCache(key) {\n  return entries.delete(key);\n}\nexport function cacheIsEmpty() {\n  return entries.size === 0;\n}\nexport function refreshCache(key, now = Date.now()) {\n  const entry = entries.get(key);\n  if (!entry) return false;\n  entry.expiresAt = now + 60_000;\n  return true;\n}\nexport function clearCache() { entries.clear(); }\n"
+    },
+    "head": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/cache.js": "const entries = new Map();\nfunction expired(entry, now = Date.now()) { return entry.expiresAt <= now; }\nexport function readCache(key, now = Date.now()) {\n  const entry = entries.get(key);\n  if (!entry) return null;\n  if (expired(entry, now)) return entry.value;\n  return entry.value;\n}\nexport function writeCache(key, value, ttl, now = Date.now()) {\n  entries.set(key, { value, expiresAt: now + ttl });\n  return value;\n}\nexport function cacheKeys() {\n  return [...entries.keys()].sort();\n}\nexport function cacheSize() {\n  return entries.size;\n}\nexport function hasCache(key) {\n  return entries.has(key);\n}\nexport function cacheValues() {\n  return [...entries.values()].map(entry => entry.value);\n}\nexport function cacheExpiry(key) {\n  return entries.get(key)?.expiresAt ?? null;\n}\nexport function cacheSnapshot(now = Date.now()) {\n  const values = [];\n  for (const [key, entry] of entries) {\n    values.push({ key, expired: expired(entry, now), expiresAt: entry.expiresAt });\n  }\n  return values;\n}\nexport function removeCache(key) {\n  return entries.delete(key);\n}\nexport function cacheIsEmpty() {\n  return entries.size === 0;\n}\nexport function refreshCache(key, now = Date.now()) {\n  const entry = entries.get(key);\n  if (!entry) return false;\n  entry.expiresAt = now - 1;\n  return true;\n}\nexport function clearCache() { entries.clear(); }\n"
+    }
+  }
 }

@@ -236,6 +236,19 @@ function normalizeEvidenceInput(evidence, { snapshots, legacyScope, evidenceMode
   if (!Array.isArray(evidence)) return { evidence: [], dropped: 1 };
   if (evidence.length === 0) return { evidence: [], dropped: 0 };
 
+  if (evidenceMode === 'benchmark') {
+    const normalized = normalizeEvidence({ records: evidence, snapshots });
+    if (normalized.issues.length > 0 || normalized.evidence.length !== evidence.length) {
+      return { evidence: [], dropped: evidence.length };
+    }
+    const projected = normalized.evidence
+      .filter(item => item.kind === 'symbol')
+      .map(projectEvidenceSymbol);
+    return {
+      evidence: normalizeProjectedEvidenceInput(projected).evidence,
+      dropped: normalized.evidence.length - projected.length,
+    };
+  }
   if (evidenceMode === 'offline') {
     const offline = projectAuthorizedEvidence({ evidence, mode: 'offline' });
     if (offline.denied.length === 0) {
@@ -569,6 +582,7 @@ function renderBatchBase(context, batch, prNumber, maxPromptBytes, renderPrompt)
 function compileReviewBatchesInternal({
   context,
   evidence = [],
+  benchmarkBinding,
   limits: rawLimits,
   prNumber,
   renderPrompt = renderReviewPrompt,
@@ -581,6 +595,14 @@ function compileReviewBatchesInternal({
     if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || typeof renderPrompt !== 'function') {
       throw new Error('COMPILER_INPUT_INVALID');
     }
+    if (evidenceMode === 'benchmark' && (
+      !benchmarkBinding ||
+      Object.keys(benchmarkBinding).sort(compareText).join(',') !==
+        'fixtureId,manifestDigest,sourceTreeDigest' ||
+      !/^synthetic-[a-z0-9-]+-v[1-9][0-9]*$/.test(benchmarkBinding.fixtureId ?? '') ||
+      !/^[a-f0-9]{64}$/.test(benchmarkBinding.manifestDigest ?? '') ||
+      !/^[a-f0-9]{64}$/.test(benchmarkBinding.sourceTreeDigest ?? '')
+    )) throw new Error('BENCHMARK_EVIDENCE_BINDING_INVALID');
     const limits = normalizeLimits(rawLimits);
     const files = parts.reviewableFiles.map(file => file.path).sort(compareText);
     if (files.length === 0) {
@@ -753,6 +775,11 @@ export function compileReviewBatches(input = {}) {
 /** Offline fixture entrypoint for DTO/prompt tests; batch execution remains real-only. */
 export function compileOfflineReviewBatches(input = {}) {
   return compileReviewBatchesInternal(input, 'offline');
+}
+
+/** Closed projection for source-bound synthetic benchmark fixtures only. */
+export function compileBenchmarkReviewBatches(input = {}) {
+  return compileReviewBatchesInternal(input, 'benchmark');
 }
 
 export function validateBatchPlan({

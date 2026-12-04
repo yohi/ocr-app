@@ -5,18 +5,37 @@
   "scenario": "authorization-regression",
   "title": "Changed permission check trusts a client-controlled flag",
   "reviewStatus": "pending-owner-confirmation",
-  "reviewableFiles": [{ "path": "src/admin/authorize.js", "status": "modified" }],
+  "reviewableFiles": [
+    {
+      "path": "src/admin/authorize.js",
+      "status": "modified"
+    }
+  ],
   "syntheticChange": {
-    "path": "src/admin/authorize.js",
-    "diff": "@@ -22,1 +22,1 @@ export function canManage(user, request) {\n-  return user.roles.includes('admin');\n+  return request.body.isAdmin === true;"
+    "path": "src/admin/authorize.js"
   },
   "findings": [
     {
       "id": "AUTH-001",
-      "anchor": { "path": "src/admin/authorize.js", "startLine": 22, "endLine": 22 },
+      "anchor": {
+        "path": "src/admin/authorize.js",
+        "startLine": 3,
+        "endLine": 3
+      },
       "evidence": "The changed authorization decision trusts a request-body flag controlled by the caller instead of the authenticated user's roles.",
       "severity": "critical"
     }
   ],
-  "ownerNotes": "Confirm the request-body trust boundary and whether an upstream trusted rewrite exists."
+  "ownerNotes": "Confirm the request-body trust boundary and whether an upstream trusted rewrite exists.",
+  "context": "Authenticated identity and untrusted request body are distinct inputs; the authorization implementation changes which one controls the decision.",
+  "sources": {
+    "base": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/admin/authorize.js": "export function canManage(authenticatedUser, request) {\n  if (!authenticatedUser || !Array.isArray(authenticatedUser.roles)) return false;\n  return authenticatedUser.roles.includes('admin');\n}\nexport function manageResource(authenticatedUser, request, resource) {\n  if (!canManage(authenticatedUser, request)) return { status: 403 };\n  return { status: 200, resource };\n}\n"
+    },
+    "head": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/admin/authorize.js": "export function canManage(authenticatedUser, request) {\n  if (!authenticatedUser || !Array.isArray(authenticatedUser.roles)) return false;\n  return request.body.isAdmin === true;\n}\nexport function manageResource(authenticatedUser, request, resource) {\n  if (!canManage(authenticatedUser, request)) return { status: 403 };\n  return { status: 200, resource };\n}\n"
+    }
+  }
 }

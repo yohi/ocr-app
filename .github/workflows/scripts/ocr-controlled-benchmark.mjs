@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildStructuralContext } from './build-structural-context.mjs';
 import {
-  compileOfflineReviewBatches,
+  compileBenchmarkReviewBatches,
   renderReviewPrompt,
 } from './ocr-review-context-compiler.mjs';
 import { readChangedFiles } from './ocr-diff-files.mjs';
@@ -48,85 +48,42 @@ async function git(cwd, args, extraEnv = {}) {
   return stdout.trim();
 }
 
-function reconstructPatch(diff, path) {
-  const oldLines = new Map();
-  const newLines = new Map();
-  const lines = diff.split(/\r?\n/);
-  let oldLine = 0;
-  let newLine = 0;
-  let active = false;
-  for (const line of lines) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) {
-      oldLine = Number(hunk[1]);
-      newLine = Number(hunk[2]);
-      active = true;
-      continue;
-    }
-    if (!active || line.startsWith('rename ') || line.startsWith('similarity ')) continue;
-    if (line.startsWith(' ')) {
-      oldLines.set(oldLine++, line.slice(1));
-      newLines.set(newLine++, line.slice(1));
-    } else if (line.startsWith('-')) {
-      oldLines.set(oldLine++, line.slice(1));
-    } else if (line.startsWith('+')) {
-      newLines.set(newLine++, line.slice(1));
-    } else if (line.length > 0 && !line.startsWith('\\')) {
-      active = false;
-    }
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(key =>
+      `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
   }
-  const render = map => {
-    const maxLine = Math.max(1, ...map.keys());
-    const output = [];
-    for (let line = 1; line <= maxLine; line += 1) {
-      output.push(map.get(line) ?? `// synthetic unchanged context ${line}`);
-    }
-    return output.join('\n') + '\n';
-  };
-  const before = render(oldLines);
-  const after = render(newLines);
-  return { before: `// ${path}\n${before}`, after: `// ${path}\n${after}` };
+  return JSON.stringify(value);
 }
 
-function supplementaryFiles(fixture) {
+function validateSourceTree(tree) {
+  if (!tree || typeof tree !== 'object' || Array.isArray(tree) || Object.keys(tree).length === 0) {
+    throw new Error('SYNTHETIC_SOURCE_TREE_INVALID');
+  }
   const files = {};
-  if (fixture.syntheticChange.unchangedCaller) {
-    files['src/api/login.js'] = [
-      "import { findSession } from '../session/lookup.js';",
-      'export function login(id) {',
-      '  const session = findSession(id);',
-      '  if (!session) return createSession(id);',
-      '  return session;',
-      '}',
-      '',
-    ].join('\n');
-  }
-  if (fixture.syntheticChange.relatedTest) {
-    files['test/parse-list.test.js'] = [
-      "import { parseList } from '../src/parse-list.js';",
-      "assert.deepEqual(parseList(''), []);",
-      '',
-    ].join('\n');
-  }
-  if (fixture.syntheticChange.oldPath) {
-    files['src/auth/routes.js'] = [
-      "import { verifySession } from './verifySession.js';",
-      'export function authenticatedRoute(token, session) {',
-      '  return verifySession(token, session);',
-      '}',
-      '',
-    ].join('\n');
-  }
-  if (fixture.scenario === 'deletion') {
-    files['src/auth-entry.js'] = [
-      "import { parseLegacyToken } from './legacy-token.js';",
-      'export function authenticate(value) {',
-      '  return parseLegacyToken(value);',
-      '}',
-      '',
-    ].join('\n');
+  for (const path of Object.keys(tree).sort()) {
+    const content = tree[path];
+    if (!SAFE_PATH(path) || typeof content !== 'string' || content.length === 0) {
+      throw new Error('SYNTHETIC_SOURCE_TREE_INVALID');
+    }
+    files[path] = content;
   }
   return files;
+}
+
+async function writeSourceTree(repository, tree, { replace = false } = {}) {
+  if (replace) {
+    const tracked = (await git(repository, ['ls-files', '-z'])).split('\0').filter(Boolean);
+    for (const path of tracked) {
+      if (!SAFE_PATH(path)) throw new Error('SYNTHETIC_TRACKED_PATH_INVALID');
+      await rm(join(repository, path), { force: true });
+    }
+  }
+  for (const [path, content] of Object.entries(tree)) {
+    await mkdir(dirname(join(repository, path)), { recursive: true });
+    await writeFile(join(repository, path), content, { mode: 0o644 });
+  }
 }
 
 async function commit(cwd, message, date) {
@@ -141,7 +98,7 @@ async function commit(cwd, message, date) {
   return git(cwd, ['rev-parse', 'HEAD']);
 }
 
-export async function prepareSyntheticFixtures({ destination } = {}) {
+export async function buildSyntheticFixtureSet({ destination } = {}) {
   if (typeof destination !== 'string') {
     throw new TypeError('SYNTHETIC_FIXTURE_INPUT_INVALID');
   }
@@ -155,36 +112,21 @@ export async function prepareSyntheticFixtures({ destination } = {}) {
 
   const prepared = [];
   for (const filename of files) {
-    const truth = JSON.parse(await readFile(join(fixtureRoot, filename), 'utf8'));
+    const fixtureData = JSON.parse(await readFile(join(fixtureRoot, filename), 'utf8'));
+    const { sources: sourceInput, ...truthInput } = fixtureData;
+    const sourceTrees = {
+      base: validateSourceTree(sourceInput?.base),
+      head: validateSourceTree(sourceInput?.head),
+    };
+    deepFreeze(sourceTrees);
+    const truth = deepFreeze(truthInput);
     const repository = join(outputRoot, truth.fixtureId);
     await mkdir(repository, { recursive: true });
     await git(repository, ['init', '--quiet', '--template=', '--initial-branch=main']);
     await git(repository, ['config', 'core.hooksPath', '/dev/null']);
-
-    const changed = truth.syntheticChange;
-    const changedPath = changed.newPath ?? changed.path;
-    if (!SAFE_PATH(changedPath) || (changed.oldPath && !SAFE_PATH(changed.oldPath))) {
-      throw new Error('SYNTHETIC_CHANGED_PATH_INVALID');
-    }
-    const patch = reconstructPatch(changed.diff, changedPath);
-    const basePath = changed.oldPath ?? changedPath;
-    await mkdir(dirname(join(repository, basePath)), { recursive: true });
-    await writeFile(join(repository, basePath), patch.before, { mode: 0o644 });
-    for (const [path, content] of Object.entries(supplementaryFiles(truth))) {
-      await mkdir(dirname(join(repository, path)), { recursive: true });
-      await writeFile(join(repository, path), content, { mode: 0o644 });
-    }
+    await writeSourceTree(repository, sourceTrees.base);
     const baseSha = await commit(repository, 'synthetic base snapshot', FIXED_DATE);
-
-    if (changed.oldPath && changed.newPath) {
-      await rm(join(repository, changed.oldPath), { force: true });
-    }
-    if (truth.syntheticChange.scenario !== 'deletion') {
-      await mkdir(dirname(join(repository, changedPath)), { recursive: true });
-      await writeFile(join(repository, changedPath), patch.after, { mode: 0o644 });
-    } else {
-      await rm(join(repository, changedPath), { force: true });
-    }
+    await writeSourceTree(repository, sourceTrees.head, { replace: true });
     const headSha = await commit(repository, 'synthetic head snapshot', FIXED_DATE);
     const mergeBaseSha = await git(repository, ['merge-base', baseSha, headSha]);
     const baseTipSha = baseSha;
@@ -194,9 +136,9 @@ export async function prepareSyntheticFixtures({ destination } = {}) {
     prepared.push({
       fixtureId: truth.fixtureId,
       repository,
-      changedPath,
+      sourceTrees,
       snapshots: { baseTipSha, mergeBaseSha, headSha },
-      truth: deepFreeze(truth),
+      truth,
     });
   }
   for (const fixture of prepared) {
@@ -206,27 +148,39 @@ export async function prepareSyntheticFixtures({ destination } = {}) {
       excludedFiles: Object.freeze(built.internalContext.verifiedSelection.excludedFiles),
     });
     fixture.canonicalChangeRecords = Object.freeze(built.internalContext.records);
-    fixture.relatedContextPaths = Object.freeze(
-      Object.keys(supplementaryFiles(fixture.truth)).sort(),
+    fixture.changedPath = built.internalContext.verifiedSelection.reviewableFiles[0]?.path;
+    fixture.relatedContextPaths = Object.freeze(Object.keys(fixture.sourceTrees.base)
+      .filter(path => /\.(?:[cm]?js|jsx|tsx?)$/.test(path) &&
+        fixture.sourceTrees.base[path] === fixture.sourceTrees.head[path])
+      .sort());
+    fixture.changedPaths = Object.freeze(
+      [...new Set(fixture.canonicalChangeRecords.map(record => record.path))].sort(),
     );
+    fixture.sourceTreeDigest = sha256(stableJson(fixture.sourceTrees));
     Object.freeze(fixture.snapshots);
+    Object.freeze(fixture.sourceTrees);
     Object.freeze(fixture);
   }
   const manifest = {
     schemaVersion: 1,
     fixtures: prepared.map(({
-      fixtureId, changedPath, snapshots, selection, canonicalChangeRecords, relatedContextPaths, truth,
+      fixtureId, snapshots, selection, canonicalChangeRecords, relatedContextPaths, sourceTrees, truth,
     }) => ({
       fixtureId,
-      changedPath,
       snapshots,
       selection,
       canonicalChangeRecords,
       relatedContextPaths,
-      truthDigest: sha256(JSON.stringify(truth)),
+      sourceTreeDigest: sha256(stableJson(sourceTrees)),
+      truthDigest: sha256(stableJson(truth)),
     })),
   };
   const manifestDigest = sha256(JSON.stringify(manifest));
+  return { fixtures: Object.freeze(prepared), manifest, manifestDigest };
+}
+
+export async function prepareSyntheticFixtures({ destination } = {}) {
+  const generated = await buildSyntheticFixtureSet({ destination });
   let pinnedManifest;
   try {
     pinnedManifest = JSON.parse(await readFile(join(FIXTURE_DIRECTORY, 'git-snapshots.manifest'), 'utf8'));
@@ -234,12 +188,11 @@ export async function prepareSyntheticFixtures({ destination } = {}) {
     throw new Error('SYNTHETIC_FIXTURE_MANIFEST_UNAVAILABLE');
   }
   if (
-    pinnedManifest.manifestDigest !== manifestDigest ||
-    JSON.stringify(pinnedManifest.manifest) !== JSON.stringify(manifest)
+    pinnedManifest.manifestDigest !== generated.manifestDigest ||
+    JSON.stringify(pinnedManifest.manifest) !== JSON.stringify(generated.manifest)
   ) throw new Error('SYNTHETIC_FIXTURE_MANIFEST_MISMATCH');
-  const fixtures = Object.freeze(prepared);
-  preparedFixtureSets.set(fixtures, manifestDigest);
-  return { fixtures, manifest, manifestDigest };
+  preparedFixtureSets.set(generated.fixtures, generated.manifestDigest);
+  return generated;
 }
 
 export function verifyBenchmarkAuthorization() {
@@ -380,6 +333,7 @@ export async function runControlledBenchmark({
       repeat: index + 1,
     })));
   const runs = [];
+  const fixtureComparisons = [];
   let modelCalls = 0;
   const aggregationTruth = [];
   for (const fixture of fixtures) {
@@ -409,9 +363,14 @@ export async function runControlledBenchmark({
     const evidence = Array.isArray(structural.evidenceRecords)
       ? structural.evidenceRecords
       : [];
-    const compiled = compileOfflineReviewBatches({
+    const compiled = compileBenchmarkReviewBatches({
       context: built,
       evidence,
+      benchmarkBinding: {
+        fixtureId: fixture.fixtureId,
+        manifestDigest: fixtureManifestDigest,
+        sourceTreeDigest: fixture.sourceTreeDigest,
+      },
       prNumber: 1,
     });
     if (!compiled.coverage?.complete || structural.cleanupComplete === false) {
@@ -421,6 +380,24 @@ export async function runControlledBenchmark({
     const candidateContextMode = semanticEvidenceUsed ? 'semantic' : 'fallback';
     const baselinePrompt = renderLegacyBaselinePrompt(built.legacyContext);
     const candidatePrompt = compiled.batches.map(batch => batch.prompt).join('\n');
+    fixtureComparisons.push({
+      fixtureId: fixture.fixtureId,
+      snapshotId: fixture.snapshots.headSha,
+      structuralStatus: structural.status,
+      cleanupComplete: structural.cleanupComplete,
+      contextMode: candidateContextMode,
+      internalEvidenceCount: evidence.length,
+      projectedEvidenceCount: compiled.batches.reduce((count, batch) => count + batch.evidence.length, 0),
+      candidateBatchCount: compiled.batches.length,
+      candidateMaxBatchBytes: Math.max(...compiled.batches.map(batch => batch.promptBytes)),
+      changeCoverageComplete: compiled.coverage.complete,
+      changeRecordCount: fixture.canonicalChangeRecords.length,
+      baselinePromptBytes: Buffer.byteLength(baselinePrompt, 'utf8'),
+      candidatePromptBytes: Buffer.byteLength(candidatePrompt, 'utf8'),
+      baselinePromptSha256: sha256(baselinePrompt),
+      candidatePromptSha256: sha256(candidatePrompt),
+      baselineCandidatePromptChanged: baselinePrompt !== candidatePrompt,
+    });
     for (let repeat = 1; repeat <= repeats; repeat += 1) {
       for (const [method, prompt] of [
         ['baseline', baselinePrompt],
@@ -459,6 +436,7 @@ export async function runControlledBenchmark({
   return {
     fixtureManifestDigest,
     plannedComparisonSlots,
+    fixtureComparisons,
     runs,
     modelCalls,
     summary,

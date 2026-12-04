@@ -116,6 +116,7 @@ const hasCompilerApi = [
   'renderReviewPrompt',
   'compileReviewBatches',
   'compileOfflineReviewBatches',
+  'compileBenchmarkReviewBatches',
   'verifyChangeCoverage',
   'validateBatchPlan',
 ].every(name => typeof compiler[name] === 'function');
@@ -151,6 +152,46 @@ function authorizeSymbols(context, evidence) {
     }));
   return context;
 }
+
+test('benchmark compiler accepts only evidence bound to a complete fixture manifest identity', () => {
+  const { context } = makeContext();
+  const evidence = [allowedSymbol('src/a.js', 'benchmarkSymbol')];
+  const binding = {
+    fixtureId: 'synthetic-review-v1',
+    manifestDigest: '1'.repeat(64),
+    sourceTreeDigest: '2'.repeat(64),
+  };
+  const compile = compiler.compileBenchmarkReviewBatches;
+  assert.equal(typeof compile, 'function');
+  const result = compile({ context, evidence, benchmarkBinding: binding, prNumber: 1 });
+  assert.equal(result.coverage.complete, true);
+  assert.equal(result.batches.length, 1);
+  assert.equal(result.batches[0].evidence[0].symbol.name, 'benchmarkSymbol');
+  assert.match(result.batches[0].prompt, /benchmarkSymbol/);
+  assert.doesNotMatch(result.batches[0].prompt, /sourceTreeDigest|manifestDigest|fixtureId/);
+
+  const realPath = compiler.compileReviewBatches({ context, evidence, prNumber: 1 });
+  assert.equal(realPath.coverage.complete, true);
+  assert.equal(realPath.batches[0].evidence.length, 0);
+
+  const wrongSnapshot = compiler.compileBenchmarkReviewBatches({
+    context,
+    evidence: [{ ...evidence[0], snapshot: { side: 'head', commitSha: 'f'.repeat(40) } }],
+    benchmarkBinding: binding,
+    prNumber: 1,
+  });
+  assert.equal(wrongSnapshot.coverage.complete, true);
+  assert.equal(wrongSnapshot.batches[0].evidence.length, 0);
+
+  const unbound = compile({
+    context,
+    evidence,
+    benchmarkBinding: { ...binding, manifestDigest: 'not-a-digest' },
+    prNumber: 1,
+  });
+  assert.equal(unbound.coverage.complete, false);
+  assert.deepEqual(unbound.diagnostics, [{ code: 'BENCHMARK_EVIDENCE_BINDING_INVALID', count: 1 }]);
+});
 
 const bareProjectedSymbol = (path, name, startLine = 1, endLine = 1) => ({
   kind: 'symbol',

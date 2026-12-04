@@ -5,24 +5,47 @@
   "scenario": "unchanged-caller",
   "title": "Changed return contract conflicts with an unchanged caller",
   "reviewStatus": "pending-owner-confirmation",
-  "reviewableFiles": [{ "path": "src/session/lookup.js", "status": "modified" }],
+  "reviewableFiles": [
+    {
+      "path": "src/session/lookup.js",
+      "status": "modified"
+    }
+  ],
   "syntheticChange": {
     "path": "src/session/lookup.js",
-    "unchangedCaller": "src/api/login.js expects null when a session is absent and creates a new session in that case.",
-    "diff": "@@ -9,3 +9,3 @@ export function findSession(id) {\n-  if (!record) return null;\n+  if (!record) return { id };\n   return record;"
+    "unchangedCaller": "src/api/login.js expects null when a session is absent and creates a new session in that case."
   },
-  "relatedContext": [{
-    "path": "src/api/login.js",
-    "status": "unchanged",
-    "content": "const session = findSession(sessionId);\nif (session === null) return createSession(user);\nreturn resumeSession(session);"
-  }],
+  "relatedContext": [
+    {
+      "path": "src/api/login.js",
+      "status": "unchanged",
+      "content": "import { findSession } from '../session/lookup.js';\nexport function login(id, createSession) {\n  const session = findSession(id);\n  if (!session) return createSession(id);\n  return session;\n}\n"
+    }
+  ],
   "findings": [
     {
       "id": "CALLER-001",
-      "anchor": { "path": "src/session/lookup.js", "startLine": 10, "endLine": 10 },
+      "anchor": {
+        "path": "src/session/lookup.js",
+        "startLine": 4,
+        "endLine": 4
+      },
       "evidence": "Returning a truthy partial session changes the unchanged caller's missing-session branch and can bypass session creation.",
       "severity": "major"
     }
   ],
-  "ownerNotes": "Confirm the caller contract and whether the returned partial object is valid by design."
+  "ownerNotes": "Confirm the caller contract and whether the returned partial object is valid by design.",
+  "context": "The lookup changes its missing-session return contract while an unchanged caller still branches on null.",
+  "sources": {
+    "base": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/session/lookup.js": "const sessions = new Map([['active', { id: 'active', userId: 'u1' }]]);\nexport function findSession(id) {\n  const record = sessions.get(id);\n  if (!record) return null;\n  return record;\n}\n",
+      "src/api/login.js": "import { findSession } from '../session/lookup.js';\nexport function login(id, createSession) {\n  const session = findSession(id);\n  if (!session) return createSession(id);\n  return session;\n}\n"
+    },
+    "head": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/session/lookup.js": "const sessions = new Map([['active', { id: 'active', userId: 'u1' }]]);\nexport function findSession(id) {\n  const record = sessions.get(id);\n  if (!record) return { id };\n  return record;\n}\n",
+      "src/api/login.js": "import { findSession } from '../session/lookup.js';\nexport function login(id, createSession) {\n  const session = findSession(id);\n  if (!session) return createSession(id);\n  return session;\n}\n"
+    }
+  }
 }

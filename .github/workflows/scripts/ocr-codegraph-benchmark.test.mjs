@@ -908,7 +908,9 @@ test('the eight synthetic fixtures expose reviewable proposed truth without clai
     assert.equal(typeof fixture.fixtureId, 'string');
     assert.equal(typeof fixture.snapshotId, 'string');
     assert.ok(Array.isArray(fixture.findings));
-    assert.equal(typeof fixture.syntheticChange?.diff, 'string');
+    assert.ok(fixture.sources?.base && fixture.sources?.head);
+    assert.ok(Object.keys(fixture.sources.base).length > 0);
+    assert.ok(Object.keys(fixture.sources.head).length > 0);
     for (const finding of fixture.findings) {
       assert.equal(typeof finding.id, 'string');
       assert.equal(typeof finding.anchor?.path, 'string');

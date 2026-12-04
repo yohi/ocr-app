@@ -5,20 +5,45 @@
   "scenario": "rename",
   "title": "Renamed authorization helper changes its deny behavior",
   "reviewStatus": "pending-owner-confirmation",
-  "reviewableFiles": [{ "path": "src/auth/verifySession.js", "status": "renamed" }],
+  "reviewableFiles": [
+    {
+      "path": "src/auth/verifySession.js",
+      "status": "renamed"
+    },
+    {
+      "path": "src/auth/routes.js",
+      "status": "modified"
+    }
+  ],
   "syntheticChange": {
     "oldPath": "src/auth/verify.js",
     "newPath": "src/auth/verifySession.js",
-    "context": "The helper is renamed and its changed return value affects every authenticated route.",
-    "diff": "rename from src/auth/verify.js\nrename to src/auth/verifySession.js\n@@ -18,1 +18,1 @@\n-  return token.subject === session.userId;\n+  return token.subject !== session.userId;"
+    "context": "The module is renamed and its unchanged contract caller is updated, while the identity comparison is inverted."
   },
   "findings": [
     {
       "id": "RENAME-001",
-      "anchor": { "path": "src/auth/verifySession.js", "startLine": 18, "endLine": 18 },
-      "evidence": "The changed comparison accepts tokens whose subject differs from the active session user.",
+      "anchor": {
+        "path": "src/auth/verifySession.js",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "evidence": "The renamed module and updated importer remain resolvable, but the comparison now accepts a token for a different session user.",
       "severity": "critical"
     }
   ],
-  "ownerNotes": "Confirm rename pairing and the expected identity comparison."
+  "ownerNotes": "Confirm the Git rename pairing, updated importer, and expected identity comparison.",
+  "context": "The module is renamed and its unchanged contract caller is updated, while the identity comparison is inverted.",
+  "sources": {
+    "base": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/auth/verify.js": "export function verifyUserSession(token, session) {\n  if (!token || !session) return false;\n  return token.subject === session.userId;\n}\n",
+      "src/auth/routes.js": "import { verifyUserSession } from './verify.js';\nexport function authenticatedRoute(token, session) {\n  return verifyUserSession(token, session);\n}\n"
+    },
+    "head": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/auth/verifySession.js": "export function verifyUserSession(token, session) {\n  if (!token || !session) return false;\n  return token.subject !== session.userId;\n}\n",
+      "src/auth/routes.js": "import { verifyUserSession } from './verifySession.js';\nexport function authenticatedRoute(token, session) {\n  return verifyUserSession(token, session);\n}\n"
+    }
+  }
 }

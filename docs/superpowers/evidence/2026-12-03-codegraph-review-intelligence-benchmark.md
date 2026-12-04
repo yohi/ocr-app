@@ -32,7 +32,7 @@ node --test .github/workflows/scripts/ocr-codegraph-benchmark.test.mjs
 
 ## Synthetic fixture と提案 truth
 
-8 fixture は `fixtures/ocr-codegraph-benchmark/` にある。各 JSON は集計器の `truth` 入力形式で synthetic change、snapshot identity、finding anchor、根拠、severity、Owner 向け確認事項を記録した。`git-snapshots.manifest` は固定 author/committer identity・日時から再生成したBase/Head SHA、B/M/H、selection、canonical change records、関連未変更ファイル、Truth digestを束縛する。全件 `pending-owner-confirmation` のため、入力形式を満たしても採点されない。
+8 fixture は `fixtures/ocr-codegraph-benchmark/` にある。各 JSON は集計器の `truth` 入力形式で synthetic change、snapshot identity、finding anchor、根拠、severity、Owner 向け確認事項に加え、完全なBase/Head source treeを記録した。`git-snapshots.manifest` は固定 author/committer identity・日時から再生成したBase/Head SHA、B/M/H、selection、canonical Git change records、関連未変更ファイル、source-tree digest、Truth digestを束縛する。Manifest digest は `ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d`。全件 `pending-owner-confirmation` のため、入力形式を満たしても採点されない。
 
 | Fixture | シナリオ | 提案 finding | 確認状態 |
 | --- | --- | --- | --- |
@@ -49,11 +49,11 @@ node --test .github/workflows/scripts/ocr-codegraph-benchmark.test.mjs
 
 ### Controlled offline runner
 
-`.github/workflows/scripts/ocr-controlled-benchmark.mjs` は固定8 fixtureだけをGit repositoryとして準備し、legacy contextとCandidate Compilerの両方に同じsnapshot/selection/change recordsを渡す。Candidateは既存の隔離付きCodeGraph adapterと `compileOfflineReviewBatches` を使い、CodeGraph隔離不能時はunavailable/fallbackとして記録し、semantic evidence利用結果と混同しない。予定slot manifestは1 repeatで8 paired slots（16 review runs）、2 repeatsで16 slots（32 runs）。
+`.github/workflows/scripts/ocr-controlled-benchmark.mjs` は固定8 fixtureの完全なBase/Head treeからGit repositoryを準備し、legacy contextとCandidate Compilerの両方に同じsnapshot/selection/change recordsを渡す。Candidateは `compileBenchmarkReviewBatches` の閉じたBenchmark Evidence projectionを使用する。Production compilerは従来のreal evidence認可のみを使用し、このprojectionを読み込まない。予定slot manifestは1 repeatで8 paired slots（16 review runs）、2 repeatsで16 slots（32 runs）。
 
 このrunnerはprivate mock adapterだけを受け付け、実モデル呼び出しは実装されていない。自己申告JSON等からOwner承認を信頼する経路もなく、trusted Owner authorityが未接続のため `verifyBenchmarkAuthorization()` は常に拒否する。mockの成功応答も `unexecuted` として扱い、品質採点に使わない。Truth/findings/Owner注釈はcontext・promptに含めず、既存集計器のpaired comparisonへ渡すrun identityとplanned slotsのみを生成する。
 
-offline runnerのテストはsynthetic Git identity再現、manifest照合、Truth隔離、mock-only制約、失敗run保持を確認する。これらはモデル品質の検証ではない。実モデル、追加送信、費用、品質は引き続き未測定である。
+offline runnerのテストは完全なsource tree、Base/Headの構文とfixture契約、synthetic Git identity再現、manifest照合、Truth隔離、mock-only制約、失敗run保持を確認する。これらはモデル品質の検証ではない。実モデル、追加送信、費用、品質は引き続き未測定である。
 
 ### Readiness finalization (2026-12-05)
 
@@ -61,26 +61,30 @@ offline runnerのテストはsynthetic Git identity再現、manifest照合、Tru
 
 変更後の `hashRoutingSourceManifest` は `sha256:8535895581aea0c01ac6b7ae7dc232f6b89c82d9bffe3b5c37895e2ba7a6ef62`。Source manifestはworkflowと全tracked workflow scriptsを含むため、この変更と新規runner scriptsのCommitにより既存source-manifest-bound approvalは一致しない。過去承認は再利用せず、新しい承認も発行していない。
 
-Docker daemonは利用可能で、固定Node base imageもローカルに存在したが、CodeGraph sandbox imageは存在しなかった。依存取得を避けるため `docker build --network=none --pull=false` のみ試行した。npm依存 `require-from-string@2.0.2` がローカルcacheになく build失敗。外部通信の許可・再試行はせず、container作成、Index生成、Symbol/relationship解析は行っていない。従って8件すべて `ISOLATION_UNAVAILABLE`、Index/Symbol/relationship は `NOT_RUN`、internal/projected evidence は `0 emitted / 0`、candidate は `FALLBACK_ONLY`。fixture準備用一時repositoryは削除済み。Source read-only、network none、非root、capability drop等のcontainer実効設定は実証していない。
+前記は依存を取得しない方針で実施した初回の試行結果であり、今回の最終観測ではない。Final runではDockerfileと `package.json` / `package-lock.json` だけの最小build contextを用い、固定base image `node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530`、lockfile SHA-256 `0033c83bb637d99b6c857c77bc76fc589b5be3bb89cb9ff63d3ab7e2b26dd536`、`npm ci --ignore-scripts --no-audit --no-fund` でimageを再構築した。ネットワークは依存取得を含むbuild時のみ有効、CodeGraph解析containerは全実行で `--network none`。CodeGraph package version `1.6.7`、再構築image ID `sha256:1346ab5b63334e13649a72b49b2578090eb754cd743a1bfc9985c7ff066713af`。isolation probeはUID 65532、source read-only、index write-only、host canary不可視、network blockedを確認し、全fixture cleanupは成功した。
 
-offline runnerは固定8 snapshot、同一selection/change records、Truth隔離、8 paired slots（16 planned review runs）を確認した。mock statusは全16件 `unexecuted`、model callsは0。CodeGraph unavailable時はBaselineとCandidateのpromptがfallback-onlyとなり、8 fixtureすべてprompt bytes/digestが一致した。これは意味Evidenceの有効性を示す結果ではない。
+ローカルDocker daemonはrootlessで、標準runnerが渡すhost supplemental GID `1000` はcontainer内mount permissionに対応しなかった。そのため今回の手動controlled analysisでは、rootless user namespace上でhostユーザーのprimary groupに対応するcontainer GID `0` のみを追加してprobeとCodeGraphを実行した。containerは引き続きUID/GID `65532:65532`、capability全drop、read-only rootfs/source、`no-new-privileges`、network none、memory/CPU/PID制限を維持した。rootful runner環境で同じgid mappingが使えることは `NOT_VERIFIED`。通常runnerのこの環境での再現性も未確認であり、ローカルmapping回避はProduction設定へ追加していない。
 
-| Fixture | B / M / H (Git SHA) | Index / Isolation / Symbol / Relations | Internal / projected evidence | Baseline bytes / SHA-256 | Candidate bytes / SHA-256 | Change coverage / cleanup |
+最終的なoffline prompt comparison は **READY_WITH_LIMITATION**。Deletion fixture の `src/legacy-token.js` は既存の意図的なsensitive-path filterに該当し、snapshotから除外されていた。synthetic module/importの両方を中立名 `legacy-parser.js` に変更し、security filter自体は変更せず再実行した。8/8 fixtureで実CodeGraph symbol evidenceがCandidate promptへ投影され、8/8でBaseline/Candidate prompt bytesとSHA-256が異なる。change-record coverageとcleanupは全fixtureでcomplete/pass。Structural statusは7件 `complete`、renameは`partial`（renameに伴うimport/declaration行に `NO_OVERLAPPING_SYMBOL` / `NON_LINE_RECORD` が残る）。したがって全fixtureで同等の完全structural evidenceがあるとは主張しない。正常対照を含めCandidate contextが変化すること自体は品質向上の証明ではない。TruthはすべてOwner確認待ちで、モデル品質評価・実モデルbenchmarkは **NOT_RUN** のまま。
+
+| Fixture | B / M / H (Git SHA) | Structural / cleanup | Internal / projected symbols | Batches / records / coverage | Baseline → Candidate bytes (Δ) | Baseline SHA-256 → Candidate SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `synthetic-long-function-v1` | `7d79f11f053367dc41abb4a71ae01d7976799c4b` / `7d79f11f053367dc41abb4a71ae01d7976799c4b` / `929d3f9acc9fd838c00bcbb4f610140bef25f9a7` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 4136 / `2318b427b9c4bbfb52d7fb226944263643719b94e89da53fdea0e4ce3d3c956d` | 4136 / `2318b427b9c4bbfb52d7fb226944263643719b94e89da53fdea0e4ce3d3c956d` | PASS / PASS |
-| `synthetic-deletion-v1` | `f73294d218fded76bd33105ccc56194c7262e15b` / `f73294d218fded76bd33105ccc56194c7262e15b` / `95541a6bf5858281dc811373b835d8a5208dd1fb` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 1636 / `ea436ca1eda59bf9f7d45813809b95baa75269bf2cfd5afa5acc869b1064a5cf` | 1636 / `ea436ca1eda59bf9f7d45813809b95baa75269bf2cfd5afa5acc869b1064a5cf` | PASS / PASS |
-| `synthetic-rename-v1` | `18b3ff1f2d5339b76bdef88532f663b16b5d36bb` / `18b3ff1f2d5339b76bdef88532f663b16b5d36bb` / `5852012c5db1f2a7e6cea0a31a2301536ba39590` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 2293 / `cb8666e0ba9b71c993f90643b1dfc7d4933cc17ee9ff9e2b1acf99793e0d2d73` | 2293 / `cb8666e0ba9b71c993f90643b1dfc7d4933cc17ee9ff9e2b1acf99793e0d2d73` | PASS / PASS |
-| `synthetic-unchanged-caller-v1` | `a813ceb29b46f47f420f3c3aebb060dce756233e` / `a813ceb29b46f47f420f3c3aebb060dce756233e` / `62fba739f615581ecb079b65aa280ede324d3a4b` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 1861 / `a36c04aba57d75439aef980fcc6bcdd4ad3823bf31e9e59fa80b2a710f4828e4` | 1861 / `a36c04aba57d75439aef980fcc6bcdd4ad3823bf31e9e59fa80b2a710f4828e4` | PASS / PASS |
-| `synthetic-same-file-split-v1` | `e1a809531f878198fd85719ac80f64431ebe6fc6` / `e1a809531f878198fd85719ac80f64431ebe6fc6` / `4db29d9c1f47c54d74958a24f4104cec469253f2` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 4688 / `77b55853942df5576d25b175504f4d4b09333f4433fbab4050e9d927b9951840` | 4688 / `77b55853942df5576d25b175504f4d4b09333f4433fbab4050e9d927b9951840` | PASS / PASS |
-| `synthetic-normal-control-v1` | `cc76ce3d2585ea157006bc59b634da3b2e0c3a21` / `cc76ce3d2585ea157006bc59b634da3b2e0c3a21` / `3254a308ebc068186aa335ecf08934fbfefa2c56` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 1630 / `28989674fb6e1f64f8e9cf6a27b58003979c9bd586bf013735d69f5ab899299b` | 1630 / `28989674fb6e1f64f8e9cf6a27b58003979c9bd586bf013735d69f5ab899299b` | PASS / PASS |
-| `synthetic-authorization-regression-v1` | `c58249ffb316b8cd6f4bf66dbefa02588f25527a` / `c58249ffb316b8cd6f4bf66dbefa02588f25527a` / `4d11654ee06ee39c21f2ac6da0d56217d36b5821` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 2336 / `0f9c7c70eee7a5bf3815b01d27f8af055d8f384080525f0f135dae08c55b10e0` | 2336 / `0f9c7c70eee7a5bf3815b01d27f8af055d8f384080525f0f135dae08c55b10e0` | PASS / PASS |
-| `synthetic-related-test-contract-v1` | `a33e27b4e3db16970a7fb81320f630b1dddd80a2` / `a33e27b4e3db16970a7fb81320f630b1dddd80a2` / `e5e3ab0ce6c42bbfcb36fb537f81edd9ae94bf7f` | NOT_RUN / ISOLATION_UNAVAILABLE / NOT_RUN / NOT_RUN | 0 emitted / 0 | 1654 / `e10330ff4bbb5d53199f671bea6f6cad52702b716805229060b4eb05d22f3077` | 1654 / `e10330ff4bbb5d53199f671bea6f6cad52702b716805229060b4eb05d22f3077` | PASS / PASS |
+| `synthetic-long-function-v1` | `7b7d5aff8d34e7720cc2b5c7e1e679d155f55236` / same / `a2af6deba5a657fdfeea803201e146ef5e02b3cd` | complete / PASS | 2 / 1 (`calculateInvoice`) | 1 / 2 / complete | 7882 → 8041 (+159) | `1655c75703ed0d3158fca2579d16b3bda1796cef955e666ebab922335c113869` → `ac15c05908f439f97c5e26cc1eeaa5797c700929898d857dc31502384eeb8ffd` |
+| `synthetic-deletion-v1` | `f040c18c42a86d2a43b8382cd7bd03851a532bbc` / same / `6a6381b74d6b073e61c7db446a2b0f6320eabe1d` | complete / PASS | 4 / 1 (`parseLegacyToken`) | 1 / 2 / complete | 1734 → 1897 (+163) | `57e2187d14d7426946d27a7a99167501bd92559bdcbebf53aa9b987052186cfb` → `ce9b5414b14ee3dea279705844a73f81c903467d52748e768cb025b2f942f93a` |
+| `synthetic-rename-v1` | `b46e5b2ee64a569ca8f7064709abba0d8ce62775` / same / `b9bea7b82f9076d9d79fb7ab4544c6d3d7b389b1` | partial / PASS | 6 / 1 (`verifyUserSession`) | 1 / 5 / complete | 2177 → 2346 (+169) | `113532b3ecb0dafe1a5743baffce76733368c82db761dcc2a33fe0fcd028d393` → `5b95644de0dba8474eeafc6d06860cc6e72b9c412e6df3dbdc0957f6c2d3db90` |
+| `synthetic-unchanged-caller-v1` | `0d196ea0f99d47983ac5fd64b9f02e21806b0b6a` / same / `8d6ea99313bad7e37deaa5250f7174dfc8b8a2a4` | complete / PASS | 6 / 1 (`findSession`) | 1 / 2 / complete | 1705 → 1864 (+159) | `2e99bca122c6465bb4eb14f2cad1b7b8174facd79ccf374cb0e0701ac342df29` → `cc9e9ca47f9c8088889ab240fd8c3863e326098b06c5d1ac99635679d34a0755` |
+| `synthetic-same-file-split-v1` | `2365b7fbc5ea3506d0ad08f2af951d11f0c354aa` / same / `756997381274661c8bafdb559f3f3d75d92b156d` | complete / PASS | 4 / 2 (`readCache`, `refreshCache`) | 1 / 4 / complete | 2955 → 3257 (+302) | `949374b45c2a6c7524303bbeebf8ddd68d4b923a8084fd6a599f34414782fce1` → `b1bec46e3a3ce463999389badc3f9afeabb0e8b12afe837530605399d06c6c4d` |
+| `synthetic-normal-control-v1` | `a19048378aee177ff1096ca255d28876cdea8a94` / same / `8d4815670439ef119c738e04361bacd863a28218` | complete / PASS | 7 / 3 (`formatName`, `normalizeDisplayValue`) | 1 / 6 / complete | 1651 → 2114 (+463) | `7a6b03f5ceaf1bf8a0783b3fba770c414972e45b7748aa7ef5485740a95c3d8f` → `2632a49e83e8bec9e87fae4f6ccd10f654906ff16250436cc0c314f3c18ea76f` |
+| `synthetic-authorization-regression-v1` | `b5a3c9d1163e73583e2e1891b0a973b88edcd852` / same / `b3aa7109d397981e5766e3181293583eb97222e3` | complete / PASS | 4 / 1 (`canManage`) | 1 / 2 / complete | 1908 → 2066 (+158) | `e8f341efd0c1ede97f26edc17274866427ee234bd182989d0ac0ad3455768619` → `3beb332d91cbe2cfb538825053d7c9e6afa4dc8dae31d7af8be8e8a12b6e7c61` |
+| `synthetic-related-test-contract-v1` | `5d702adcde8cdbf36bd846417dbb39aca314cf29` / same / `dc7ef5a3f6d9161a2b97753a594a8fad9929a211` | complete / PASS | 6 / 1 (`parseList`) | 1 / 2 / complete | 1726 → 1879 (+153) | `bbea92240a78852f5f49338a86a7abcb3e486a3bca0b5674bf630cbd41056094` → `f94b82a5135ae13c88f6b0b99dbb7543a719c5310c580373c7fe125e07803ad6` |
+
+全fixtureのchange-record coverageはcomplete、Candidateは各1 batch。Baseline/Candidate prompt bytes合計は45,202 bytes（1 repeat、16 prompt）。最大promptは8,041 bytesで、Compilerの既定上限60,000 bytes以内。2 repeatsなら90,404 bytes（今回のpromptをそのまま再利用した場合）。全fixtureでBaseline/Candidateのprompt digestは異なる。tokenizer/model未選定のためtoken見積りは `NOT_RUN`。将来2 repeatsを計画する場合は最大32 review requests（Baseline 16 / Candidate 16、今回各Candidate 1 batch）だが、これは承認済み実行枠ではない。実model callsは0、cost/token usageはUNKNOWN。
 
 Before any model execution, a trusted verifier must validate an Owner decision containing at least:
 
 ```yaml
 fixture_ids: [explicit list]
-fixture_manifest_sha256: d4c20564b7deb368c26ebc28acf61dd17424976d6bdcad66c79f511ab44e9f05
+fixture_manifest_sha256: ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d
 model_id: PENDING_OWNER_INPUT
 provider_and_destination: PENDING_OWNER_INPUT
 allowed_payload_scope: PENDING_OWNER_INPUT
