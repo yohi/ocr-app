@@ -26,7 +26,7 @@ node --test .github/workflows/scripts/ocr-codegraph-benchmark.test.mjs
 - requested model と実 attempt model の不一致・不明、snapshot 不一致、重複 run/truth identity を比較成功に含めない。
 - paired comparison は fixture/snapshot/repeat に加えて requested/verified actual model ID が一致する slot に限定し、同じ slot の重複 run は無効にする。
 - paired quality は両方式で採点済みの同じ slot だけから別々に算出し、method 全体の operational summary は維持する。failed / unexecuted / model不一致など片方式だけの採点は unpaired reason と failure code を残し、難しい slot の欠落を品質向上として数えない。
-- `plannedComparisonSlots` があれば予定 slot 全件の paired 完了状態を `complete` / `partial` で区別する。予定 manifest がない場合は `plan_unknown` とし、観測 run だけから全体完了を推測しない。
+- paired slot が0件なら manifest の有無に関わらず `unavailable`。paired slot があり `plannedComparisonSlots` が未指定なら `plan_unknown` とし、観測 run だけから全体完了を推測しない。manifest がある場合は予定 slot 全件の paired 完了状態を `complete` / `partial` で区別する。
 - 照合不能な finding は人手確認待ちにし、その run を TP/FP/FN に混ぜない。
 - Critical/Major 見逃しは `critical`、`major`、既存 finding schema の `high` を対象にする。
 
