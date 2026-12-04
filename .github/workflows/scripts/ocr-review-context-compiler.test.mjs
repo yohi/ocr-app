@@ -371,6 +371,32 @@ test('batch plans are deterministic and reject tampered prompts, digests, and re
   }).coverage.complete, false);
 });
 
+test('batch validation enforces maxFilesPerBatch at and above the configured limit', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const input = {
+    context,
+    evidence: [],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 2, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  };
+  const result = compiler.compileReviewBatches(input);
+
+  assert.equal(result.batches[0].files.length, 2);
+  assert.equal(compiler.validateBatchPlan({
+    ...input,
+    batches: result.batches,
+  }).complete, true, 'a batch at the file limit remains valid');
+  const overLimit = compiler.validateBatchPlan({
+    ...input,
+    limits: { ...input.limits, maxFilesPerBatch: 1 },
+    batches: result.batches,
+  });
+  assert.equal(overLimit.complete, false);
+  assert.ok(overLimit.issues.includes('BATCH_FILE_LIMIT_EXCEEDED'));
+});
+
 test('batch plan validation recomputes the same injected renderer used at compile time', {
   skip: !hasCompilerApi,
 }, () => {
@@ -705,12 +731,17 @@ test('a lower-context fallback from the same snapshots preserves every P0 record
   skip: !hasCompilerApi,
 }, () => {
   const { context, records } = makeContext();
-  const withContext = diff => diff.replaceAll(
-    '@@ -1 +1 @@',
-    '@@ -1,81 +1,81 @@',
-  ).replaceAll('+new-', `${'+new-'}\n${Array.from({ length: 80 }, (_, index) =>
-    ` context-padding-${index}-${'x'.repeat(80)}`).join('\n')}`);
+  const withContext = diff => diff
+    .replaceAll('@@ -1 +1 @@', '@@ -1,81 +1,81 @@')
+    .replaceAll(/^(\+new-[^\n]+)$/gm, line =>
+      `${line}\n${Array.from({ length: 80 }, (_, index) =>
+        ` context-padding-${index}-${'x'.repeat(80)}`).join('\n')}`);
   const context80 = withContext(context.internalContext.fallbackDiff);
+  assert.deepEqual(
+    extractChangeRecords({ diff: context80, snapshots }).records.map(record => record.id).sort(),
+    records.map(record => record.id).sort(),
+    'a high-context candidate must preserve the complete changed-line ledger',
+  );
   context.internalContext.fallbackDiffs = [
     { contextLines: 80, snapshots, diff: context80 },
     { contextLines: 0, snapshots, diff: context.internalContext.fallbackDiff },
@@ -726,6 +757,44 @@ test('a lower-context fallback from the same snapshots preserves every P0 record
   assert.equal(result.batches.some(batch => batch.diff.includes('context-padding')), false);
   assert.deepEqual(result.batches.flatMap(batch => batch.recordIds).sort(),
     records.map(record => record.id).sort());
+});
+
+test('prompt overflow only re-splits the oversized batch', {
+  skip: !hasCompilerApi,
+}, () => {
+  const bigPath = 'src/big-context.js';
+  const smallPath = 'src/small-context.js';
+  const makeContextDiff = (path, contextCount) => [
+    `diff --git a/${path} b/${path}`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    `@@ -1,${contextCount + 2} +1,${contextCount + 2} @@`,
+    ' context-before',
+    ...Array.from({ length: contextCount }, (_, index) =>
+      ` context-${String(index).padStart(3, '0')}-${'x'.repeat(16)}`),
+    `-old-${path}`,
+    `+new-${path}`,
+  ].join('\n');
+  const diff = [
+    makeContextDiff(bigPath, 20),
+    makeContextDiff(smallPath, 45),
+  ].join('\n');
+  const context = contextForDiff(diff, [bigPath, smallPath]);
+  const renderPrompt = dto => dto.reviewable_files[0].path === bigPath && dto.diff.length > 250
+    ? 'x'.repeat(500)
+    : 'ok';
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [],
+    limits: { maxDiffChars: 2_000, maxFilesPerBatch: 1, maxPromptBytes: 100 },
+    prNumber: 7,
+    renderPrompt,
+  });
+
+  assert.equal(result.coverage.complete, true);
+  assert.ok(result.batches.filter(batch => batch.files.includes(bigPath)).length > 1);
+  assert.equal(result.batches.filter(batch => batch.files.includes(smallPath)).length, 1);
+  assert.match(result.batches.find(batch => batch.files.includes(smallPath)).diff, /context-044/);
 });
 
 test('multiple hunk splits preserve every changed record exactly once', {
@@ -781,4 +850,22 @@ test('compiler rejects unsplittable changed lines and more than 100 batches', {
   });
   assert.equal(tooMany.coverage.complete, false);
   assert.ok(tooMany.diagnostics.some(item => item.code === 'BATCH_LIMIT_EXCEEDED'));
+});
+
+test('compiler failure result tolerates malformed expected records', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  context.internalContext.records = [null];
+
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 7,
+  });
+
+  assert.equal(result.coverage.complete, false);
+  assert.deepEqual(result.coverage.missing, []);
+  assert.equal(result.batches.length, 0);
 });

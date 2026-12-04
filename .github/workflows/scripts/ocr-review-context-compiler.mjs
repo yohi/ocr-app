@@ -549,7 +549,10 @@ function failResult(code, expectedRecords = []) {
     batches: [],
     coverage: {
       complete: false,
-      missing: expectedRecords.map(record => record.id).filter(id => typeof id === 'string'),
+      missing: Array.isArray(expectedRecords)
+        ? expectedRecords.flatMap(record =>
+          typeof record?.id === 'string' ? [record.id] : [])
+        : [],
       unexpected: [],
       duplicate: [],
     },
@@ -621,37 +624,76 @@ function compileReviewBatchesInternal({
     };
     const relationEdges = extractBatchRelations(evidence, parts.snapshots, files);
 
-    let effectiveMaxDiffChars = limits.maxDiffChars;
-    let grouped;
-    let coveredBatches;
-    while (true) {
-      grouped = groupFilesIntoBatches({
-        files,
-        diffByFile,
-        relations: relationEdges,
-        limits: {
-          maxDiffChars: effectiveMaxDiffChars,
-          maxFilesPerBatch: limits.maxFilesPerBatch,
-        },
-      });
-      if (grouped.uncovered.length > 0 || grouped.batches.length === 0) {
-        throw new Error('COMPILER_BATCH_COVERAGE_INCOMPLETE');
+    const grouped = groupFilesIntoBatches({
+      files,
+      diffByFile,
+      relations: relationEdges,
+      limits: {
+        maxDiffChars: limits.maxDiffChars,
+        maxFilesPerBatch: limits.maxFilesPerBatch,
+      },
+    });
+    if (grouped.uncovered.length > 0 || grouped.batches.length === 0) {
+      throw new Error('COMPILER_BATCH_COVERAGE_INCOMPLETE');
+    }
+    if (grouped.batches.length > MAX_BATCHES) throw new Error('BATCH_LIMIT_EXCEEDED');
+    const initialBatches = grouped.batches.map(batch => ({
+      ...batch,
+      recordIds: deriveRecordIds(batch.diff, parts.snapshots),
+    }));
+    const initialCoverage = verifyChangeCoverage({ expectedRecords, batches: initialBatches });
+    if (!initialCoverage.complete) throw new Error('CHANGE_COVERAGE_INCOMPLETE');
+
+    const coveredBatches = [];
+    for (let index = 0; index < initialBatches.length; index += 1) {
+      const batch = initialBatches[index];
+      if (renderBatchBase(context, batch, prNumber, limits.maxPromptBytes, renderPrompt)) {
+        coveredBatches.push(batch);
+        continue;
       }
-      if (grouped.batches.length > MAX_BATCHES) throw new Error('BATCH_LIMIT_EXCEEDED');
-      coveredBatches = grouped.batches.map(batch => ({
-        ...batch,
-        recordIds: deriveRecordIds(batch.diff, parts.snapshots),
-      }));
-      const coverage = verifyChangeCoverage({ expectedRecords, batches: coveredBatches });
-      if (!coverage.complete) throw new Error('CHANGE_COVERAGE_INCOMPLETE');
-      const oversizedP0 = coveredBatches.some(batch =>
-        !renderBatchBase(context, batch, prNumber, limits.maxPromptBytes, renderPrompt));
-      if (!oversizedP0) break;
-      if (effectiveMaxDiffChars <= 1) throw new Error('P0_PROMPT_TOO_LARGE');
-      effectiveMaxDiffChars = Math.max(1, Math.floor(effectiveMaxDiffChars / 2));
+
+      const batchFiles = new Set(batch.files);
+      const batchRelations = relationEdges.filter(edge =>
+        batchFiles.has(edge.from) && batchFiles.has(edge.to));
+      const batchExpectedRecords = expectedRecords.filter(record =>
+        batchFiles.has(record.path));
+      let effectiveMaxDiffChars = limits.maxDiffChars;
+      let candidates = [batch];
+      while (candidates.some(candidate =>
+        !renderBatchBase(context, candidate, prNumber, limits.maxPromptBytes, renderPrompt))) {
+        if (effectiveMaxDiffChars <= 1) throw new Error('P0_PROMPT_TOO_LARGE');
+        effectiveMaxDiffChars = Math.max(1, Math.floor(effectiveMaxDiffChars / 2));
+        const repartitioned = groupFilesIntoBatches({
+          files: batch.files,
+          diffByFile,
+          relations: batchRelations,
+          limits: {
+            maxDiffChars: effectiveMaxDiffChars,
+            maxFilesPerBatch: limits.maxFilesPerBatch,
+          },
+        });
+        if (repartitioned.uncovered.length > 0 || repartitioned.batches.length === 0) {
+          throw new Error('COMPILER_BATCH_COVERAGE_INCOMPLETE');
+        }
+        candidates = repartitioned.batches.map(candidate => ({
+          ...candidate,
+          recordIds: deriveRecordIds(candidate.diff, parts.snapshots),
+        }));
+        const batchCoverage = verifyChangeCoverage({
+          expectedRecords: batchExpectedRecords,
+          batches: candidates,
+        });
+        if (!batchCoverage.complete) throw new Error('CHANGE_COVERAGE_INCOMPLETE');
+        if (
+          coveredBatches.length + candidates.length +
+          (initialBatches.length - index - 1) > MAX_BATCHES
+        ) throw new Error('BATCH_LIMIT_EXCEEDED');
+      }
+      coveredBatches.push(...candidates);
     }
 
     const coverage = verifyChangeCoverage({ expectedRecords, batches: coveredBatches });
+    if (!coverage.complete) throw new Error('CHANGE_COVERAGE_INCOMPLETE');
     const diagnostics = [];
     if (normalizedEvidence.dropped > 0) {
       diagnostics.push({ code: 'EVIDENCE_DROPPED', count: normalizedEvidence.dropped });
@@ -738,6 +780,10 @@ export function validateBatchPlan({
         complete: false,
         issues: [Array.isArray(batches) ? 'BATCH_LIMIT_EXCEEDED' : 'BATCH_LIST_INVALID'],
       });
+    }
+    if (batches.some(batch =>
+      !Array.isArray(batch?.files) || batch.files.length > limits.maxFilesPerBatch)) {
+      issues.add('BATCH_FILE_LIMIT_EXCEEDED');
     }
     const coverage = verifyChangeCoverage({ expectedRecords, batches });
     if (!coverage.complete) issues.add('CHANGE_COVERAGE_INCOMPLETE');
