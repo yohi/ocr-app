@@ -266,6 +266,9 @@ test('truth awaiting Owner confirmation stays unscored and appears in the review
   assert.equal(result.methods.baseline.precision, null);
   assert.ok(result.methods.baseline.failures.some(item => item.code === 'TRUTH_PENDING_OWNER_CONFIRMATION'));
   assert.equal(result.humanReviewRequired[0].kind, 'truth_confirmation');
+  assert.equal(result.comparison.pairedQuality.baseline.recall, null);
+  assert.ok(result.comparison.unpairedReasons.excludedRuns.baseline.some(item =>
+    item.code === 'TRUTH_PENDING_OWNER_CONFIRMATION'));
 });
 
 test('successful output with a different snapshot identity is excluded from the score', async () => {
@@ -305,6 +308,318 @@ test('matching requested and actual models make a two-method comparison eligible
   assert.equal(result.comparison.sameRequestedModel, true);
   assert.equal(result.comparison.requestedModelId, 'low-cost-review-v1');
   assert.equal(result.comparison.eligible, true);
+  assert.equal(result.comparison.state, 'plan_unknown');
+  assert.ok(result.comparison.reasons.includes('PLANNED_SLOT_MANIFEST_UNKNOWN'));
+});
+
+test('paired quality uses complete requested slots and reports both methods separately', async () => {
+  const truth = [
+    {
+      fixtureId: 'fixture-a',
+      snapshotId: 'fixture-a@v1',
+      reviewStatus: 'owner-confirmed',
+      findings: [{
+        id: 'TRUTH-A',
+        anchor: { path: 'src/a.js', startLine: 1 },
+        evidence: 'Fixture A defect.',
+        severity: 'major',
+      }],
+    },
+    {
+      fixtureId: 'fixture-b',
+      snapshotId: 'fixture-b@v1',
+      reviewStatus: 'owner-confirmed',
+      findings: [{
+        id: 'TRUTH-B',
+        anchor: { path: 'src/b.js', startLine: 1 },
+        evidence: 'Fixture B defect.',
+        severity: 'critical',
+      }],
+    },
+  ];
+  const tp = truthFindingId => [{
+    adjudication: 'true_positive',
+    truthFindingId,
+  }];
+  const result = await summarizeBenchmark({
+    truth,
+    plannedComparisonSlots: [
+      { fixtureId: 'fixture-a', snapshotId: 'fixture-a@v1', repeat: 1 },
+      { fixtureId: 'fixture-b', snapshotId: 'fixture-b@v1', repeat: 1 },
+    ],
+    runs: [
+      successfulRun({
+        runId: 'baseline-a',
+        fixtureId: 'fixture-a',
+        snapshotId: 'fixture-a@v1',
+        findings: tp('TRUTH-A'),
+      }),
+      successfulRun({
+        runId: 'candidate-a',
+        fixtureId: 'fixture-a',
+        snapshotId: 'fixture-a@v1',
+        method: 'candidate',
+        findings: tp('TRUTH-A'),
+      }),
+      successfulRun({
+        runId: 'baseline-b',
+        fixtureId: 'fixture-b',
+        snapshotId: 'fixture-b@v1',
+        findings: [],
+      }),
+      successfulRun({
+        runId: 'candidate-b',
+        fixtureId: 'fixture-b',
+        snapshotId: 'fixture-b@v1',
+        method: 'candidate',
+        findings: tp('TRUTH-B'),
+      }),
+    ],
+  });
+
+  assert.equal(result.methods.baseline.recall, 0.5);
+  assert.equal(result.methods.candidate.recall, 1);
+  assert.equal(result.comparison.state, 'complete');
+  assert.equal(result.comparison.plannedSlotCount, 2);
+  assert.equal(result.comparison.pairedRunCount, 2);
+  assert.equal(result.comparison.baselineOnlyScoredRunCount, 0);
+  assert.equal(result.comparison.candidateOnlyScoredRunCount, 0);
+  assert.deepEqual(result.comparison.pairedQuality.baseline, {
+    tp: 1,
+    fp: 0,
+    fn: 1,
+    precision: 1,
+    recall: 0.5,
+    criticalMajorMisses: 1,
+  });
+  assert.deepEqual(result.comparison.pairedQuality.candidate, {
+    tp: 2,
+    fp: 0,
+    fn: 0,
+    precision: 1,
+    recall: 1,
+    criticalMajorMisses: 0,
+  });
+  assert.deepEqual(
+    result.comparison.pairedSlots.map(slot => slot.identity),
+    [
+      {
+        fixtureId: 'fixture-a',
+        snapshotId: 'fixture-a@v1',
+        repeat: 1,
+        requestedModelId: 'low-cost-review-v1',
+        actualModelId: 'low-cost-review-v1',
+      },
+      {
+        fixtureId: 'fixture-b',
+        snapshotId: 'fixture-b@v1',
+        repeat: 1,
+        requestedModelId: 'low-cost-review-v1',
+        actualModelId: 'low-cost-review-v1',
+      },
+    ],
+  );
+});
+
+test('partial paired comparison does not confuse a failed difficult fixture with quality improvement', async () => {
+  const truth = [
+    {
+      fixtureId: 'fixture-a',
+      snapshotId: 'fixture-a@v1',
+      reviewStatus: 'owner-confirmed',
+      findings: [{
+        id: 'TRUTH-A',
+        anchor: { path: 'src/a.js', startLine: 1 },
+        evidence: 'Fixture A defect.',
+        severity: 'major',
+      }],
+    },
+    {
+      fixtureId: 'fixture-b',
+      snapshotId: 'fixture-b@v1',
+      reviewStatus: 'owner-confirmed',
+      findings: [{
+        id: 'TRUTH-B',
+        anchor: { path: 'src/b.js', startLine: 1 },
+        evidence: 'Fixture B defect.',
+        severity: 'critical',
+      }],
+    },
+  ];
+  const result = await summarizeBenchmark({
+    truth,
+    plannedComparisonSlots: [
+      { fixtureId: 'fixture-a', snapshotId: 'fixture-a@v1', repeat: 1 },
+      { fixtureId: 'fixture-b', snapshotId: 'fixture-b@v1', repeat: 1 },
+    ],
+    runs: [
+      successfulRun({
+        runId: 'baseline-a',
+        fixtureId: 'fixture-a',
+        snapshotId: 'fixture-a@v1',
+        findings: [{ adjudication: 'true_positive', truthFindingId: 'TRUTH-A' }],
+      }),
+      successfulRun({
+        runId: 'candidate-a',
+        fixtureId: 'fixture-a',
+        snapshotId: 'fixture-a@v1',
+        method: 'candidate',
+        findings: [{ adjudication: 'true_positive', truthFindingId: 'TRUTH-A' }],
+      }),
+      successfulRun({
+        runId: 'baseline-b',
+        fixtureId: 'fixture-b',
+        snapshotId: 'fixture-b@v1',
+        findings: [],
+      }),
+      successfulRun({
+        runId: 'candidate-b',
+        fixtureId: 'fixture-b',
+        snapshotId: 'fixture-b@v1',
+        method: 'candidate',
+        status: 'failed',
+        failureReason: '429_EXHAUSTED',
+        rateLimits: 3,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+      }),
+    ],
+  });
+
+  assert.equal(result.methods.baseline.recall, 0.5);
+  assert.equal(result.methods.candidate.recall, 1);
+  assert.equal(result.methods.candidate.failedRuns, 1);
+  assert.equal(result.methods.candidate.usage.inputTokens.total, null);
+  assert.equal(result.methods.candidate.usage.inputTokens.unknownRuns, 1);
+  assert.equal(result.comparison.state, 'partial');
+  assert.equal(result.comparison.eligible, true);
+  assert.equal(result.comparison.plannedSlotCount, 2);
+  assert.equal(result.comparison.pairedRunCount, 1);
+  assert.equal(result.comparison.baselineOnlyScoredRunCount, 1);
+  assert.equal(result.comparison.candidateOnlyScoredRunCount, 0);
+  assert.equal(result.comparison.pairedQuality.baseline.recall, 1);
+  assert.equal(result.comparison.pairedQuality.candidate.recall, 1);
+  assert.ok(result.comparison.unpairedReasons.excludedRuns.candidate.some(item =>
+    item.runId === 'candidate-b' && item.code === 'RATE_LIMITED'));
+  assert.equal(result.comparison.unpairedReasons.baseline[0].reason, 'COUNTERPART_NOT_SCORED');
+  assert.ok(result.comparison.unpairedReasons.baseline[0].failureCodes.includes('RUN_FAILED'));
+});
+
+test('unpaired scored runs retain method-only counts and have UNKNOWN paired metrics', async () => {
+  const truth = [
+    {
+      fixtureId: 'fixture-a',
+      snapshotId: 'fixture-a@v1',
+      reviewStatus: 'owner-confirmed',
+      findings: [],
+    },
+    {
+      fixtureId: 'fixture-b',
+      snapshotId: 'fixture-b@v1',
+      reviewStatus: 'owner-confirmed',
+      findings: [],
+    },
+  ];
+  const result = await summarizeBenchmark({
+    truth,
+    plannedComparisonSlots: [
+      { fixtureId: 'fixture-a', snapshotId: 'fixture-a@v1', repeat: 1 },
+      { fixtureId: 'fixture-b', snapshotId: 'fixture-b@v1', repeat: 1 },
+    ],
+    runs: [
+      successfulRun({
+        runId: 'baseline-only',
+        fixtureId: 'fixture-a',
+        snapshotId: 'fixture-a@v1',
+        findings: [],
+      }),
+      successfulRun({
+        runId: 'candidate-only',
+        fixtureId: 'fixture-b',
+        snapshotId: 'fixture-b@v1',
+        method: 'candidate',
+        findings: [],
+      }),
+    ],
+  });
+
+  assert.equal(result.methods.baseline.scoredRuns, 1);
+  assert.equal(result.methods.candidate.scoredRuns, 1);
+  assert.equal(result.comparison.state, 'unavailable');
+  assert.equal(result.comparison.pairedRunCount, 0);
+  assert.equal(result.comparison.baselineOnlyScoredRunCount, 1);
+  assert.equal(result.comparison.candidateOnlyScoredRunCount, 1);
+  assert.deepEqual(result.comparison.pairedQuality.baseline, {
+    tp: null,
+    fp: null,
+    fn: null,
+    precision: null,
+    recall: null,
+    criticalMajorMisses: null,
+  });
+  assert.deepEqual(result.comparison.pairedQuality.candidate, result.comparison.pairedQuality.baseline);
+  assert.ok(result.comparison.reasons.includes('NO_PAIRED_COMPARABLE_RUNS'));
+});
+
+test('pair identity requires matching fixture, snapshot, repeat, requested and verified actual models', async () => {
+  const truth = [{
+    fixtureId: 'synthetic-pr-001',
+    snapshotId: 'synthetic-pr-001@v1',
+    reviewStatus: 'owner-confirmed',
+    findings: [],
+  }];
+  const baseline = successfulRun({ findings: [] });
+  const cases = [
+    {
+      name: 'repeat mismatch',
+      candidate: successfulRun({ runId: 'candidate-repeat', method: 'candidate', repeat: 2, findings: [] }),
+      reason: 'REPEAT_MISMATCH',
+    },
+    {
+      name: 'snapshot mismatch',
+      candidate: successfulRun({
+        runId: 'candidate-snapshot',
+        method: 'candidate',
+        snapshotId: 'synthetic-pr-001@other',
+        findings: [],
+      }),
+      reason: 'SNAPSHOT_ID_MISMATCH',
+    },
+    {
+      name: 'requested and actual model mismatch',
+      candidate: successfulRun({
+        runId: 'candidate-model',
+        method: 'candidate',
+        requestedModelId: 'different-review-v2',
+        actualAttemptedModelIds: ['different-review-v2'],
+        findings: [],
+      }),
+      reason: 'REQUESTED_MODEL_MISMATCH',
+    },
+    {
+      name: 'unverified actual model mismatch',
+      candidate: successfulRun({
+        runId: 'candidate-actual',
+        method: 'candidate',
+        actualAttemptedModelIds: ['different-review-v2'],
+        fallbackModelIds: ['different-review-v2'],
+        findings: [],
+      }),
+      reason: 'ACTUAL_MODEL_MISMATCH',
+    },
+  ];
+
+  for (const scenario of cases) {
+    const result = await summarizeBenchmark({
+      truth,
+      plannedComparisonSlots: [{ fixtureId: 'synthetic-pr-001', snapshotId: 'synthetic-pr-001@v1', repeat: 1 }],
+      runs: [baseline, scenario.candidate],
+    });
+    assert.equal(result.comparison.pairedRunCount, 0, scenario.name);
+    assert.equal(result.comparison.pairedQuality.baseline.recall, null, scenario.name);
+    assert.ok(result.comparison.reasons.includes(scenario.reason), scenario.name);
+  }
 });
 
 test('duplicate run IDs are excluded rather than double-counted across methods', async () => {
@@ -327,6 +642,9 @@ test('duplicate run IDs are excluded rather than double-counted across methods',
   assert.equal(result.methods.candidate.successfulRuns, 0);
   assert.ok(result.failures.some(item =>
     item.runId === 'duplicate-run-id' && item.code === 'RUN_ID_DUPLICATE'));
+  assert.equal(result.comparison.pairedRunCount, 0);
+  assert.ok(result.comparison.unpairedReasons.excludedRuns.benchmark.some(item =>
+    item.runId === 'duplicate-run-id' && item.code === 'RUN_ID_DUPLICATE'));
 });
 
 test('duplicate fixture/method/repeat slots are excluded even when run IDs differ', async () => {
@@ -342,6 +660,9 @@ test('duplicate fixture/method/repeat slots are excluded even when run IDs diffe
 
   assert.equal(result.methods.baseline.scoredRuns, 0);
   assert.ok(result.failures.some(item => item.code === 'RUN_SLOT_DUPLICATE'));
+  assert.equal(result.comparison.pairedRunCount, 0);
+  assert.ok(result.comparison.unpairedReasons.excludedRuns.benchmark.some(item =>
+    item.code === 'RUN_SLOT_DUPLICATE'));
 });
 
 test('comparison eligibility requires a shared fixture/snapshot/repeat pair', async () => {

@@ -3,6 +3,7 @@ const RUN_STATUSES = new Set(['success', 'failed', 'unexecuted']);
 const TRUTH_REVIEW_STATUSES = new Set(['owner-confirmed', 'pending-owner-confirmation']);
 const SEVERITIES = new Set(['critical', 'major', 'high', 'medium', 'low']);
 const CRITICAL_MAJOR_SEVERITIES = new Set(['critical', 'major', 'high']);
+const compareText = (left, right) => left < right ? -1 : left > right ? 1 : 0;
 const USAGE_FIELDS = [
   'promptBytes',
   'costUsd',
@@ -276,21 +277,31 @@ function createMethodSummary(runs, truthFixtures, humanReviewRequired) {
     if (adjudicationPending) continue;
 
     const missedTruth = fixture.findings.filter(item => !matchedTruthIds.has(item.id));
-    summary.tp += matchedTruthIds.size;
-    summary.fp += falsePositiveIds.size;
-    summary.fn += missedTruth.length;
-    summary.criticalMajorMisses += missedTruth.filter(item =>
+    const tp = matchedTruthIds.size;
+    const fp = falsePositiveIds.size;
+    const fn = missedTruth.length;
+    const criticalMajorMisses = missedTruth.filter(item =>
       CRITICAL_MAJOR_SEVERITIES.has(item.severity)).length;
+    summary.tp += tp;
+    summary.fp += fp;
+    summary.fn += fn;
+    summary.criticalMajorMisses += criticalMajorMisses;
     summary.scoredRuns += 1;
     summary.scoredRunSlots.push({
       fixtureId: run.fixtureId,
       snapshotId: run.snapshotId,
       repeat: run.repeat,
+      requestedModelId: run.requestedModelId,
+      actualModelId: actual[0],
+      tp,
+      fp,
+      fn,
+      criticalMajorMisses,
     });
   }
 
   for (const field of ['requestedModelIds', 'actualAttemptedModelIds', 'fallbackModelIds']) {
-    modelIds[field].sort();
+    modelIds[field].sort(compareText);
   }
   if (summary.scoredRuns > 0) {
     summary.precision = summary.tp + summary.fp === 0 ? null : summary.tp / (summary.tp + summary.fp);
@@ -304,7 +315,137 @@ function createMethodSummary(runs, truthFixtures, humanReviewRequired) {
   return summary;
 }
 
-function makeComparison(methods) {
+function slotKey(slot) {
+  return JSON.stringify([slot.fixtureId, slot.snapshotId, slot.repeat]);
+}
+
+function scoredSlotKey(slot) {
+  return JSON.stringify([
+    slot.fixtureId,
+    slot.snapshotId,
+    slot.repeat,
+    slot.requestedModelId,
+    slot.actualModelId,
+  ]);
+}
+
+function qualityMetrics(slots) {
+  if (slots.length === 0) {
+    return {
+      tp: null,
+      fp: null,
+      fn: null,
+      precision: null,
+      recall: null,
+      criticalMajorMisses: null,
+    };
+  }
+  const tp = slots.reduce((total, slot) => total + slot.tp, 0);
+  const fp = slots.reduce((total, slot) => total + slot.fp, 0);
+  const fn = slots.reduce((total, slot) => total + slot.fn, 0);
+  return {
+    tp,
+    fp,
+    fn,
+    precision: tp + fp === 0 ? null : tp / (tp + fp),
+    recall: tp + fn === 0 ? null : tp / (tp + fn),
+    criticalMajorMisses: slots.reduce((total, slot) => total + slot.criticalMajorMisses, 0),
+  };
+}
+
+function comparisonPlan(plannedComparisonSlots, methods) {
+  const provided = Array.isArray(plannedComparisonSlots);
+  const rawSlots = provided
+    ? plannedComparisonSlots
+    : [...methods.baseline.runRecords, ...methods.candidate.runRecords];
+  const slots = [];
+  const seen = new Set();
+  let valid = true;
+  for (const slot of rawSlots) {
+    const normalized = {
+      fixtureId: slot?.fixtureId,
+      snapshotId: slot?.snapshotId,
+      repeat: slot?.repeat,
+    };
+    if (!nonEmptyString(normalized.fixtureId) || !nonEmptyString(normalized.snapshotId) ||
+      !Number.isSafeInteger(normalized.repeat) || normalized.repeat <= 0) {
+      valid = false;
+      continue;
+    }
+    const key = slotKey(normalized);
+    if (seen.has(key)) {
+      if (provided) valid = false;
+      continue;
+    }
+    seen.add(key);
+    slots.push(normalized);
+  }
+  slots.sort((left, right) =>
+    compareText(left.fixtureId, right.fixtureId) ||
+    compareText(left.snapshotId, right.snapshotId) ||
+    left.repeat - right.repeat);
+  return { slots, provided, valid };
+}
+
+function failureCodesForRun(method, runId) {
+  return method.failures
+    .filter(failure => failure.runId === runId)
+    .map(failure => failure.code);
+}
+
+function unpairedReason(slot, otherMethod, otherScoredSlots) {
+  const sameFileSlot = otherScoredSlots.find(other => slotKey(other) === slotKey(slot));
+  if (sameFileSlot) {
+    if (sameFileSlot.requestedModelId !== slot.requestedModelId) return 'REQUESTED_MODEL_MISMATCH';
+    if (sameFileSlot.actualModelId !== slot.actualModelId) return 'ACTUAL_MODEL_MISMATCH';
+  }
+  const sameFixture = otherMethod.runRecords.filter(run => run.fixtureId === slot.fixtureId);
+  if (sameFixture.some(run => run.snapshotId === slot.snapshotId && run.repeat !== slot.repeat)) {
+    return 'REPEAT_MISMATCH';
+  }
+  if (sameFixture.some(run => run.repeat === slot.repeat && run.snapshotId !== slot.snapshotId)) {
+    return 'SNAPSHOT_ID_MISMATCH';
+  }
+  const sameIdentity = sameFixture.find(run =>
+    run.snapshotId === slot.snapshotId && run.repeat === slot.repeat);
+  if (sameIdentity?.status === 'failed' || sameIdentity?.status === 'unexecuted') {
+    return 'COUNTERPART_NOT_SCORED';
+  }
+  const codes = sameIdentity ? failureCodesForRun(otherMethod, sameIdentity.runId) : [];
+  if (codes.includes('ACTUAL_MODEL_MISMATCH')) return 'ACTUAL_MODEL_MISMATCH';
+  if (codes.includes('MODEL_RECEIPT_INCONSISTENT') || codes.includes('ACTUAL_MODEL_UNKNOWN')) {
+    return 'ACTUAL_MODEL_UNVERIFIED';
+  }
+  if (sameIdentity && sameIdentity.requestedModelId !== slot.requestedModelId) {
+    return 'REQUESTED_MODEL_MISMATCH';
+  }
+  return sameIdentity ? 'COUNTERPART_NOT_SCORED' : 'COUNTERPART_NOT_REPORTED';
+}
+
+function unpairedEntries(method, otherMethod, methodSlots, otherSlots) {
+  const otherKeys = new Set(otherSlots.map(scoredSlotKey));
+  return methodSlots
+    .filter(slot => !otherKeys.has(scoredSlotKey(slot)))
+    .map(slot => {
+      const counterpart = otherMethod.runRecords.find(run =>
+        run.fixtureId === slot.fixtureId &&
+        run.snapshotId === slot.snapshotId &&
+        run.repeat === slot.repeat);
+      return {
+        identity: {
+          fixtureId: slot.fixtureId,
+          snapshotId: slot.snapshotId,
+          repeat: slot.repeat,
+          requestedModelId: slot.requestedModelId,
+          actualModelId: slot.actualModelId,
+        },
+        reason: unpairedReason(slot, otherMethod, otherSlots),
+        failureCodes: counterpart ? failureCodesForRun(otherMethod, counterpart.runId) : [],
+      };
+    });
+}
+
+function makeComparison(methods, plannedComparisonSlots, runFailures) {
   const baselineModels = methods.baseline.modelIdentity.requestedModelIds;
   const candidateModels = methods.candidate.modelIdentity.requestedModelIds;
   const baselineModel = baselineModels.length === 1 ? baselineModels[0] : null;
@@ -312,29 +453,108 @@ function makeComparison(methods) {
   const sameRequestedModel = baselineModel && candidateModel
     ? baselineModel === candidateModel
     : baselineModel === null && candidateModel === null ? null : false;
-  const candidateSlots = new Set(methods.candidate.scoredRunSlots.map(slot => JSON.stringify([
-    slot.fixtureId,
-    slot.snapshotId,
-    slot.repeat,
-  ])));
-  const pairedRunCount = methods.baseline.scoredRunSlots.filter(slot =>
-    candidateSlots.has(JSON.stringify([slot.fixtureId, slot.snapshotId, slot.repeat]))).length;
+  const baselineSlots = methods.baseline.scoredRunSlots;
+  const candidateSlots = methods.candidate.scoredRunSlots;
+  const candidateByKey = new Map(candidateSlots.map(slot => [scoredSlotKey(slot), slot]));
+  const pairedSlots = baselineSlots.flatMap(baseline => {
+    const candidate = candidateByKey.get(scoredSlotKey(baseline));
+    if (!candidate) return [];
+    return [{
+      identity: {
+        fixtureId: baseline.fixtureId,
+        snapshotId: baseline.snapshotId,
+        repeat: baseline.repeat,
+        requestedModelId: baseline.requestedModelId,
+        actualModelId: baseline.actualModelId,
+      },
+      baseline,
+      candidate,
+    }];
+  }).sort((left, right) =>
+    compareText(left.identity.fixtureId, right.identity.fixtureId) ||
+    compareText(left.identity.snapshotId, right.identity.snapshotId) ||
+    left.identity.repeat - right.identity.repeat ||
+    compareText(left.identity.requestedModelId, right.identity.requestedModelId) ||
+    compareText(left.identity.actualModelId, right.identity.actualModelId));
+  const pairedRunCount = pairedSlots.length;
+  const baselineOnly = unpairedEntries(
+    methods.baseline, methods.candidate, baselineSlots, candidateSlots);
+  const candidateOnly = unpairedEntries(
+    methods.candidate, methods.baseline, candidateSlots, baselineSlots);
+  const plan = comparisonPlan(plannedComparisonSlots, methods);
+  const planKeys = new Set(plan.slots.map(slot => slotKey(slot)));
+  const pairedPlanKeys = new Set(pairedSlots.map(slot => slotKey(slot.identity)));
+  const everyPlannedSlotPaired = plan.provided && plan.valid &&
+    plan.slots.length > 0 &&
+    plan.slots.every(slot => pairedPlanKeys.has(slotKey(slot))) &&
+    pairedSlots.every(slot => planKeys.has(slotKey(slot.identity))) &&
+    baselineOnly.length === 0 &&
+    candidateOnly.length === 0;
   const reasons = [];
   if (sameRequestedModel === null) reasons.push('REQUESTED_MODEL_UNKNOWN');
   else if (!sameRequestedModel) reasons.push('REQUESTED_MODEL_MISMATCH');
   if (methods.baseline.scoredRuns === 0) reasons.push('BASELINE_HAS_NO_COMPARABLE_SUCCESS');
   if (methods.candidate.scoredRuns === 0) reasons.push('CANDIDATE_HAS_NO_COMPARABLE_SUCCESS');
   if (pairedRunCount === 0) reasons.push('NO_PAIRED_COMPARABLE_RUNS');
+  if (baselineOnly.length > 0) reasons.push('BASELINE_ONLY_SCORED_RUNS');
+  if (candidateOnly.length > 0) reasons.push('CANDIDATE_ONLY_SCORED_RUNS');
+  for (const reason of new Set([
+    ...baselineOnly.map(entry => entry.reason),
+    ...candidateOnly.map(entry => entry.reason),
+  ])) reasons.push(reason);
+  if (!plan.provided) reasons.push('PLANNED_SLOT_MANIFEST_UNKNOWN');
+  else if (!plan.valid) reasons.push('PLANNED_SLOT_IDENTITY_INVALID');
+  else if (!everyPlannedSlotPaired) reasons.push('PLANNED_SLOTS_NOT_FULLY_PAIRED');
   return {
     sameRequestedModel,
-    requestedModelId: sameRequestedModel === true ? baselineModel : null,
+    requestedModelId: sameRequestedModel === true
+      ? baselineModel
+      : pairedSlots.length > 0 &&
+        new Set(pairedSlots.map(slot => slot.identity.requestedModelId)).size === 1
+        ? pairedSlots[0].identity.requestedModelId
+        : null,
     pairedRunCount,
-    eligible: sameRequestedModel === true && pairedRunCount > 0,
+    plannedSlotCount: plan.slots.length,
+    plannedSlotSource: plan.provided ? 'provided' : 'observed',
+    state: pairedRunCount === 0
+      ? 'unavailable'
+      : everyPlannedSlotPaired ? 'complete' : plan.provided ? 'partial' : 'plan_unknown',
+    eligible: pairedRunCount > 0,
+    pairedSlots: pairedSlots.map(slot => ({
+      identity: slot.identity,
+      baseline: {
+        tp: slot.baseline.tp,
+        fp: slot.baseline.fp,
+        fn: slot.baseline.fn,
+        criticalMajorMisses: slot.baseline.criticalMajorMisses,
+      },
+      candidate: {
+        tp: slot.candidate.tp,
+        fp: slot.candidate.fp,
+        fn: slot.candidate.fn,
+        criticalMajorMisses: slot.candidate.criticalMajorMisses,
+      },
+    })),
+    pairedQuality: {
+      baseline: qualityMetrics(pairedSlots.map(slot => slot.baseline)),
+      candidate: qualityMetrics(pairedSlots.map(slot => slot.candidate)),
+    },
+    baselineOnlyScoredRunCount: baselineOnly.length,
+    candidateOnlyScoredRunCount: candidateOnly.length,
+    unpairedReasons: {
+      baseline: baselineOnly,
+      candidate: candidateOnly,
+      excludedRuns: {
+        baseline: methods.baseline.failures,
+        candidate: methods.candidate.failures,
+        benchmark: runFailures,
+      },
+    },
     reasons,
   };
 }
 
-export function summarizeBenchmark({ truth, runs } = {}) {
+export function summarizeBenchmark({ truth, runs, plannedComparisonSlots } = {}) {
   if (!Array.isArray(truth) || !Array.isArray(runs)) {
     throw new TypeError('BENCHMARK_TRUTH_AND_RUNS_MUST_BE_ARRAYS');
   }
@@ -416,7 +636,7 @@ export function summarizeBenchmark({ truth, runs } = {}) {
 
   return {
     methods,
-    comparison: makeComparison(methods),
+    comparison: makeComparison(methods, plannedComparisonSlots, failures),
     truthReview: {
       ownerConfirmedFixtures: validTruth.filter(item => item.reviewStatus === 'owner-confirmed').length,
       pendingOwnerConfirmationFixtures: validTruth.filter(item =>

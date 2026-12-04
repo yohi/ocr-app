@@ -18,13 +18,15 @@
 node --test .github/workflows/scripts/ocr-codegraph-benchmark.test.mjs
 ```
 
-結果: **14/14 passed**。テスト対象は集計ロジックの synthetic 入力であり、モデル出力やレビュー品質ではない。検証した契約:
+結果: **18/18 passed**。テスト対象は集計ロジックの synthetic 入力であり、モデル出力やレビュー品質ではない。検証した契約:
 
 - `TP=2, FP=1, FN=1` の Precision/Recall はそれぞれ `2/3`。
 - failed、unexecuted、429、token 欠測を失敗・UNKNOWN として残し、usage を成功 run だけから集計しない。
 - prompt bytes と token usage の欠測を区別し、欠測をゼロとして扱わない。
 - requested model と実 attempt model の不一致・不明、snapshot 不一致、重複 run/truth identity を比較成功に含めない。
-- 方式間の比較対象は一致する fixture/snapshot/repeat slot に限定し、同じ slot の重複 run は無効にする。
+- paired comparison は fixture/snapshot/repeat に加えて requested/verified actual model ID が一致する slot に限定し、同じ slot の重複 run は無効にする。
+- paired quality は両方式で採点済みの同じ slot だけから別々に算出し、method 全体の operational summary は維持する。failed / unexecuted / model不一致など片方式だけの採点は unpaired reason と failure code を残し、難しい slot の欠落を品質向上として数えない。
+- `plannedComparisonSlots` があれば予定 slot 全件の paired 完了状態を `complete` / `partial` で区別する。予定 manifest がない場合は `plan_unknown` とし、観測 run だけから全体完了を推測しない。
 - 照合不能な finding は人手確認待ちにし、その run を TP/FP/FN に混ぜない。
 - Critical/Major 見逃しは `critical`、`major`、既存 finding schema の `high` を対象にする。
 
@@ -64,11 +66,12 @@ node --test .github/workflows/scripts/ocr-codegraph-benchmark.test.mjs
 
 ## 集計と解釈のルール
 
-`.github/workflows/scripts/ocr-codegraph-benchmark.mjs` の `summarizeBenchmark({ truth, runs })` は方式別に集計する。
+`.github/workflows/scripts/ocr-codegraph-benchmark.mjs` の `summarizeBenchmark({ truth, runs, plannedComparisonSlots })` は方式別 summary と paired comparison を分けて集計する。
 
 - truth は `owner-confirmed` の fixture のみ採点に使う。snapshot identity は truth と run で完全一致が必要。
 - run の成功を同一モデル比較に含めるには、実 attempt model ID が記録され、全 attempt が requested model ID と一致しなければならない。fallback を含む別 model、および実 model 不明は除外して理由を残す。
-- Baseline/Candidate の比較 eligibility は同一の requested model に加え、両方式で採点済みの fixture/snapshot/repeat slot が共通していることを要求する。共通件数は `pairedRunCount` に出す。
+- Baseline/Candidate の paired slot は fixture/snapshot/repeat、requested model ID、検証済み actual model ID のすべてが一致するものに限る。`pairedRunCount` と `pairedSlots` に identity を出し、`pairedQuality.baseline` / `.candidate` はその共通 slot の TP/FP/FN、Precision/Recall、Critical/Major misses を別々に示す。method 全体の従来 summary は operational summary として維持する。
+- `eligible` は少なくとも一つの正確な paired slot があることを表す。全 planned slot が両方式で採点済みのときだけ `state: "complete"`。一部だけなら `partial`、予定 manifest がない場合は `plan_unknown`、pair がない場合は `unavailable` とする。片方式だけの scored run は件数と reason を示し、失敗・除外 run は `unpairedReasons.excludedRuns` に残す。
 - truth ID に紐づかない finding は推測で FP/TP にせず、人手確認待ちとする。その run は finding 全件の disposition が確定するまで採点しない。
 - failed / unexecuted / 429 run も failure に残す。usage は全 run を対象にし、いずれかの値が欠ける集計 total は `null`、判明分は `knownTotal`、欠測数は `unknownRuns` とする。
 - method ごとの `runRecords` に run ID、fixture/snapshot identity、方式/repeat、requested/actual/fallback model IDs、status、prompt bytes、tokens、cost、call/retry/429 数、elapsed time、safe failure code を保持する。
