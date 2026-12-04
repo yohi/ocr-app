@@ -311,6 +311,7 @@ export async function buildInternalReviewContext(options = {}) {
       '--no-ext-diff',
       '--no-textconv',
       '--no-color',
+      '--find-renames',
       '--unified=0',
       snapshots.mergeBaseSha,
       snapshots.headSha,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import test from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -69,6 +69,84 @@ test('buildInternalReviewContext binds an excluded rename source to the verified
     status: 'renamed',
     exclude_reason: 'policy',
   }]);
+});
+
+test('buildInternalReviewContext preserves a rename when Git diff.renames is disabled', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ocr-context-rename-detection-test-'));
+  const oldPath = 'src/before.js';
+  const newPath = 'src/after.js';
+  const runGit = async (...args) => {
+    const { stdout } = await execFile('git', args, { cwd: root, encoding: 'utf8' });
+    return stdout.trim();
+  };
+
+  try {
+    await runGit('init', '--quiet');
+    await runGit('config', 'user.name', 'OCR Rename Test');
+    await runGit('config', 'user.email', 'ocr-rename-test@localhost');
+    await mkdir(join(root, 'src'), { recursive: true });
+    const before = `${Array.from({ length: 20 }, (_, index) =>
+      `const value${index} = '${index}';`).join('\n')}\n`;
+    const after = before.replace("const value10 = '10';", "const value10 = 'changed';");
+    await writeFile(join(root, oldPath), before);
+    await runGit('add', oldPath);
+    await runGit('commit', '--quiet', '-m', 'base');
+    const mergeBaseSha = await runGit('rev-parse', 'HEAD');
+
+    await rename(join(root, oldPath), join(root, newPath));
+    await writeFile(join(root, newPath), after);
+    await runGit('add', '--all');
+    await runGit('commit', '--quiet', '-m', 'rename and edit');
+    const headSha = await runGit('rev-parse', 'HEAD');
+    await runGit('config', 'diff.renames', 'false');
+    const configDisabledDiff = await runGit(
+      'diff', '--name-status', mergeBaseSha, headSha, '--', oldPath, newPath,
+    );
+    assert.deepEqual(configDisabledDiff.split('\n').map(line => line[0]).sort(), ['A', 'D']);
+
+    const result = await buildInternalReviewContext({
+      snapshots: { baseTipSha: mergeBaseSha, mergeBaseSha, headSha },
+      selection: {
+        complete: true,
+        reviewableFiles: [{ path: newPath, status: 'renamed' }],
+        excludedFiles: [],
+      },
+      changedFiles: [{
+        path: newPath,
+        oldPath,
+        newPath,
+        status: 'renamed',
+        insertions: 1,
+        deletions: 1,
+      }],
+      ruleDigest,
+      baseRef: 'main',
+      commitSha: headSha,
+      rulePath: 'rules.json',
+      cwd: root,
+      runCommand: async (command, args, options) => {
+        if (command === 'ocr') return '{"schema_version":"1","groups":[]}';
+        const { stdout } = await execFile(command, args, {
+          cwd: options.cwd,
+          encoding: 'utf8',
+        });
+        return stdout;
+      },
+    });
+
+    assert.ok(result.internalContext.records.some(record =>
+      record.kind === 'rename' && record.oldPath === oldPath && record.newPath === newPath));
+    assert.deepEqual(
+      result.internalContext.records.filter(record => record.kind === 'add').length,
+      1,
+    );
+    assert.deepEqual(
+      result.internalContext.records.filter(record => record.kind === 'delete').length,
+      1,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('buildReviewContext prepares rules and diff for the selected files', async () => {

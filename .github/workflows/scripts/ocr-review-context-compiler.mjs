@@ -655,8 +655,10 @@ function compileReviewBatchesInternal({
       const batchFiles = new Set(batch.files);
       const batchRelations = relationEdges.filter(edge =>
         batchFiles.has(edge.from) && batchFiles.has(edge.to));
+      const batchDiffByFile = Object.fromEntries(parseReviewDiff(batch.diff).byFile);
+      const batchRecordIds = new Set(batch.recordIds);
       const batchExpectedRecords = expectedRecords.filter(record =>
-        batchFiles.has(record.path));
+        batchRecordIds.has(record.id));
       let effectiveMaxDiffChars = limits.maxDiffChars;
       let candidates = [batch];
       while (candidates.some(candidate =>
@@ -665,7 +667,7 @@ function compileReviewBatchesInternal({
         effectiveMaxDiffChars = Math.max(1, Math.floor(effectiveMaxDiffChars / 2));
         const repartitioned = groupFilesIntoBatches({
           files: batch.files,
-          diffByFile,
+          diffByFile: batchDiffByFile,
           relations: batchRelations,
           limits: {
             maxDiffChars: effectiveMaxDiffChars,
@@ -784,6 +786,10 @@ export function validateBatchPlan({
     if (batches.some(batch =>
       !Array.isArray(batch?.files) || batch.files.length > limits.maxFilesPerBatch)) {
       issues.add('BATCH_FILE_LIMIT_EXCEEDED');
+    }
+    if (batches.some(batch =>
+      typeof batch?.diff === 'string' && batch.diff.length > limits.maxDiffChars)) {
+      issues.add('BATCH_DIFF_LIMIT_EXCEEDED');
     }
     const coverage = verifyChangeCoverage({ expectedRecords, batches });
     if (!coverage.complete) issues.add('CHANGE_COVERAGE_INCOMPLETE');

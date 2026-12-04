@@ -397,6 +397,35 @@ test('batch validation enforces maxFilesPerBatch at and above the configured lim
   assert.ok(overLimit.issues.includes('BATCH_FILE_LIMIT_EXCEEDED'));
 });
 
+test('batch validation enforces maxDiffChars at and above the configured limit', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const input = {
+    context,
+    evidence: [],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 2, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  };
+  const result = compiler.compileReviewBatches(input);
+  const batch = result.batches[0];
+
+  const atLimit = compiler.validateBatchPlan({
+    ...input,
+    limits: { ...input.limits, maxDiffChars: batch.diff.length },
+    batches: result.batches,
+  });
+  assert.equal(atLimit.complete, true, 'a batch at the diff limit remains valid');
+
+  const overLimit = compiler.validateBatchPlan({
+    ...input,
+    limits: { ...input.limits, maxDiffChars: batch.diff.length - 1 },
+    batches: result.batches,
+  });
+  assert.equal(overLimit.complete, false);
+  assert.ok(overLimit.issues.includes('BATCH_DIFF_LIMIT_EXCEEDED'));
+});
+
 test('batch plan validation recomputes the same injected renderer used at compile time', {
   skip: !hasCompilerApi,
 }, () => {
@@ -795,6 +824,39 @@ test('prompt overflow only re-splits the oversized batch', {
   assert.ok(result.batches.filter(batch => batch.files.includes(bigPath)).length > 1);
   assert.equal(result.batches.filter(batch => batch.files.includes(smallPath)).length, 1);
   assert.match(result.batches.find(batch => batch.files.includes(smallPath)).diff, /context-044/);
+});
+
+test('prompt overflow only repartitions the current chunk of a file already split by diff size', {
+  skip: !hasCompilerApi,
+}, () => {
+  const path = 'src/large-hunk.js';
+  const changedLines = Array.from({ length: 20 }, (_, index) =>
+    `+${index === 0 ? 'trigger-line' : 'line'}-${index}-${'x'.repeat(16)}`);
+  const diff = [
+    `diff --git a/${path} b/${path}`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    '@@ -0,0 +1,20 @@',
+    ...changedLines,
+  ].join('\n');
+  const context = contextForDiff(diff, [path]);
+  const renderPrompt = dto =>
+    dto.diff.includes('+trigger-line') && dto.diff.length > 150
+      ? 'x'.repeat(101)
+      : 'ok';
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [],
+    limits: { maxDiffChars: 300, maxFilesPerBatch: 10, maxPromptBytes: 100 },
+    prNumber: 7,
+    renderPrompt,
+  });
+  const plannedRecordIds = result.batches.flatMap(batch => batch.recordIds);
+
+  assert.equal(result.coverage.complete, true);
+  assert.ok(result.batches.length > 2);
+  assert.equal(plannedRecordIds.length, context.internalContext.records.length);
+  assert.equal(new Set(plannedRecordIds).size, context.internalContext.records.length);
 });
 
 test('multiple hunk splits preserve every changed record exactly once', {

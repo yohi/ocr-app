@@ -82,6 +82,27 @@ test('more than 100 planned batches fails closed without invoking an adapter', a
   assert.equal(result.status, 'failed');
 });
 
+test('a batch above the configured diff limit fails before invoking an adapter', async () => {
+  const { context, batches } = compiledFixture(['src/only.js']);
+  let invoked = false;
+  const result = await runBatchedReview({
+    context,
+    batches,
+    prNumber: 123,
+    limits: {
+      maxDiffChars: batches[0].diff.length - 1,
+      maxFilesPerBatch: 1,
+    },
+    invokeBatch: async () => {
+      invoked = true;
+      return { status: 'success', coverage: 1, findings: [], message: '' };
+    },
+  });
+
+  assert.equal(invoked, false);
+  assert.equal(result.status, 'failed');
+});
+
 test('empty reviewable set is skipped without invoking any batch', async () => {
   const { context, batches } = compiledFixture([]);
   let invoked = 0;

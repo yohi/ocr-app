@@ -752,6 +752,115 @@ test('buildStructuralContext does not start init after the deadline expires duri
   }
 });
 
+test('buildStructuralContext marks unresolved impact when the deadline expires after range resolution', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-impact-expired-test-'));
+  const nodeSource = readFileSync(new URL('./fixtures/codegraph-node-1.6.7.txt', import.meta.url), 'utf8');
+  let clock = 0;
+  let impactCalls = 0;
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { headSha: 'c'.repeat(40) },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [],
+        },
+        records: [
+          { id: 'add-1', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 120, kind: 'add' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      limits: { maxTotalMs: 100 },
+      readTree: async () => [{
+        mode: '100644', type: 'blob', objectId: '1'.repeat(40), path: 'src/a.js',
+      }],
+      readBlob: async () => Buffer.from('source'),
+      now: () => clock,
+      isolationProbe: async () => ({ status: 'complete', cleanupComplete: true }),
+      runCommand: async (_cliPath, args) => {
+        if (args[0] === 'init') return { status: 'complete', stdout: '', cleanupComplete: true };
+        if (args[0] === 'node' && args.includes('--symbols-only')) {
+          return {
+            status: 'complete',
+            stdout: '- `target` (function) (value) — :3\n',
+            cleanupComplete: true,
+          };
+        }
+        if (args[0] === 'node') {
+          clock = 101;
+          return { status: 'complete', stdout: nodeSource, cleanupComplete: true };
+        }
+        if (args[0] === 'impact') impactCalls += 1;
+        return { status: 'complete', stdout: '', cleanupComplete: true };
+      },
+    });
+
+    const side = result.statusByFile['src/a.js'].bySide.head;
+    assert.equal(impactCalls, 0, 'an impact query must not start after the deadline');
+    assert.equal(side.status, 'partial');
+    assert.ok(side.unresolved.some(item =>
+      item.recordId === 'add-1' && item.reason === 'IMPACT_TIMEOUT'));
+    assert.equal(result.status, 'partial');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('buildStructuralContext stops initializing sides after probe cleanup fails', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-probe-cleanup-stop-test-'));
+  const baseSha = 'b'.repeat(40);
+  const headSha = 'c'.repeat(40);
+  const treeReads = [];
+  const probedSides = [];
+  const initializedSides = [];
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { mergeBaseSha: baseSha, headSha },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [],
+        },
+        records: [
+          { id: 'add-a', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add' },
+          { id: 'delete-a', path: 'src/a.js', oldPath: 'src/a.js', side: 'base', line: 1, kind: 'delete' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async commitSha => {
+        treeReads.push(commitSha);
+        return [{
+          mode: '100644', type: 'blob', objectId: commitSha === baseSha ? '1'.repeat(40) : '2'.repeat(40),
+          path: 'src/a.js',
+        }];
+      },
+      readBlob: async () => Buffer.from('source'),
+      isolationProbe: async ({ snapshot }) => {
+        probedSides.push(snapshot.side);
+        return snapshot.side === 'head'
+          ? { status: 'unavailable', reason: 'cleanup_failed', cleanupComplete: false }
+          : { status: 'complete', cleanupComplete: true };
+      },
+      runCommand: async (_cliPath, args, options) => {
+        if (args[0] === 'init') initializedSides.push(options.snapshot.side);
+        return { status: 'complete', stdout: '', cleanupComplete: true };
+      },
+    });
+
+    assert.deepEqual(probedSides, ['head']);
+    assert.deepEqual(treeReads, [headSha]);
+    assert.deepEqual(initializedSides, []);
+    assert.equal(result.status, 'unavailable');
+    assert.equal(result.cleanupComplete, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('buildStructuralContext excludes the old path of an excluded rename from snapshots', async () => {
   const root = await mkdtemp(join(tmpdir(), 'codegraph-excluded-rename-test-'));
   const baseSha = 'b'.repeat(40);

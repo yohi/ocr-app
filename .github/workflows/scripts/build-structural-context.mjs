@@ -1077,7 +1077,7 @@ export async function buildStructuralContext({
         fatalCleanup = true;
         state.status = 'unavailable';
         state.reason = 'cleanup_failed';
-        continue;
+        break;
       }
       if (probeResult.status !== 'complete') {
         state.status = 'unavailable';
@@ -1313,7 +1313,11 @@ export async function buildStructuralContext({
         const impactCache = new Map();
         for (const selected of sideSelected) {
           const key = `${selected.file}\0${selected.name}\0${selected.startLine}`;
-          if (impactCache.has(key) || remainingMs() <= 0) continue;
+          if (impactCache.has(key)) continue;
+          if (remainingMs() <= 0) {
+            sideUnresolved.push({ recordId: selected.recordId, reason: 'IMPACT_TIMEOUT' });
+            continue;
+          }
           impactCache.set(key, true);
           const impactOutput = await invoke([
             'impact', selected.name, '--json', '-d', '2', '-f', selected.file, '-p', '/workspace',
