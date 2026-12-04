@@ -190,7 +190,7 @@ test('a partial batch result makes total review coverage fail closed', async () 
   }), /OCR review failed|coverage/);
 });
 
-test('tampered prompt and missing host receipt stop before a successful result', async () => {
+test('tampered prompt stops before invoking the adapter', async () => {
   const batches = setup();
   let invoked = false;
   const tampered = await runBatchedReview({
@@ -204,17 +204,29 @@ test('tampered prompt and missing host receipt stop before a successful result',
   });
   assert.equal(invoked, false);
   assert.equal(tampered.status, 'failed');
+});
 
+test('successful adapter responses without attempt receipts fail after the complete plan executes', async () => {
+  const batches = setup();
+  const receipts = [];
+  let invokedBatches = 0;
   const noReceipt = await runBatchedReview({
     context,
-    batches: [batches[0]],
+    batches,
     prNumber: PR_NUMBER,
-    invokeBatch: async () => ({
-      status: 'success', coverage: 1, schema_version: '1.0', findings: [], message: '',
-    }),
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    invokeBatch: async () => {
+      invokedBatches += 1;
+      return { status: 'success', coverage: 1, schema_version: '1.0', findings: [], message: '' };
+    },
   });
+
+  assert.equal(invokedBatches, batches.length);
   assert.equal(noReceipt.status, 'failed');
   assert.equal(noReceipt.coverage, 0);
+  assert.equal(noReceipt.message, 'BATCH_REVIEW_INCOMPLETE');
+  assert.equal(receipts.length, batches.length);
+  assert.ok(receipts.every(receipt => receipt.status === 'failed'));
 });
 
 test('two batch audit chains validate in the offline fixture', () => {
