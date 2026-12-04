@@ -472,7 +472,6 @@ jobs:
             const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const { compileReviewBatches, validateBatchPlan } = await import('./self-repo/.github/workflows/scripts/ocr-review-context-compiler.mjs');
             const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
-            const { authorizePhaseAAttempt } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-attempt-gate.mjs');
             const legacyContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             const internalContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-internal-context.json`, 'utf8'));
             const context = { internalContext, legacyContext };
@@ -492,19 +491,14 @@ jobs:
               ? JSON.parse(fs.readFileSync(structuralPath, 'utf8'))
               : { available: false, cleanupComplete: true, evidenceRecords: [] };
             if (structural.cleanupComplete !== true) throw new Error('CODEGRAPH_CLEANUP_FAILED');
-            const evidenceRecords = Array.isArray(structural.evidenceRecords)
-              ? structural.evidenceRecords
-              : [];
             const compiledPlan = compileReviewBatches({
               context,
-              evidence: evidenceRecords,
               limits,
               prNumber,
             });
             const planValidation = validateBatchPlan({
               context,
               batches: compiledPlan.batches,
-              evidence: evidenceRecords,
               limits,
               prNumber,
             });
@@ -562,29 +556,15 @@ jobs:
             const result = await runBatchedReview({
               context,
               batches: compiledPlan.batches,
-              evidence: evidenceRecords,
               prNumber,
               limits,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
               invokeBatch: async (batch, index, { recordAttempt }) => {
-                const phaseAAttempt = {
-                  activation: null,
-                  repoIdentity,
-                  snapshots: internalContext.snapshots,
-                  destination: 'antigravity',
-                  sourceManifestSha256,
-                  batchId: batch.id,
-                  prompt: batch.prompt,
-                  promptBytes: batch.promptBytes,
-                  promptSha256: batch.promptSha256,
-                };
                 return runRoutingReview({
                   env: process.env,
                   context,
                   prompt: batch.prompt,
-                  phaseAAttempt,
-                  authorizePhaseAAttempt,
-                  onPhaseAAttemptReceipt: recordAttempt,
+                  onAttemptReceipt: recordAttempt,
                   cwd: 'target-repo',
                   runHost: options => runHost({
                     cwd: 'target-repo',

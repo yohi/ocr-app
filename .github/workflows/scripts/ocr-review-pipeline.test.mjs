@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { extractChangeRecords } from './ocr-diff-files.mjs';
 import { compileReviewBatches } from './ocr-review-context-compiler.mjs';
@@ -45,15 +46,15 @@ const context = {
   },
 };
 
-function setup() {
+function setup(evidence = [{
+  // This unapproved source-shaped data must be stripped before DTO creation.
+  kind: 'source',
+  location: { path: paths[0], startLine: 1, endLine: 1 },
+  source: { content: 'PRIVATE_SOURCE_EVIDENCE_MARKER' },
+}]) {
   const compiled = compileReviewBatches({
     context,
-    // This unapproved source-shaped data must be stripped before DTO creation.
-    evidence: [{
-      kind: 'source',
-      location: { path: paths[0], startLine: 1, endLine: 1 },
-      source: { content: 'PRIVATE_SOURCE_EVIDENCE_MARKER' },
-    }],
+    evidence,
     limits: resolveBatchLimits({}),
     prNumber: PR_NUMBER,
   });
@@ -162,6 +163,98 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
       status: 'success',
     });
   }
+});
+
+test('normal workflow keeps Phase A out of Legacy prompts and reaches Host without Phase A authorization', async () => {
+  const workflow = readFileSync(new URL('../ocr-engine.yml', import.meta.url), 'utf8');
+  const hostStepStart = workflow.indexOf('      - name: Run Antigravity review host');
+  const hostStepEnd = workflow.indexOf('\n      - name:', hostStepStart + 1);
+  assert.notEqual(hostStepStart, -1);
+  assert.notEqual(hostStepEnd, -1);
+  const hostStep = workflow.slice(hostStepStart, hostStepEnd);
+  assert.doesNotMatch(hostStep, /phaseAAttempt|authorizePhaseAAttempt|evidence:\s*evidenceRecords/);
+  assert.match(hostStep, /onAttemptReceipt:\s*recordAttempt/);
+
+  const batches = setup([]);
+  const capturedInputs = [];
+  const receipts = [];
+  const fakeResult = JSON.stringify({
+    schema_version: '1.0',
+    mode: 'review',
+    status: 'success',
+    coverage: 1,
+    findings: [],
+    message: '',
+  });
+  const result = await runBatchedReview({
+    context,
+    batches,
+    prNumber: PR_NUMBER,
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    invokeBatch: async (batch, _index, { recordAttempt }) => runRoutingReview({
+      env: { DECISION_ROUTING_MODE: 'off', ANTIGRAVITY_FALLBACK_MODEL: '' },
+      context,
+      prompt: batch.prompt,
+      cwd: '/tmp/review',
+      model: 'offline-mock',
+      maxRetries: 0,
+      onAttemptReceipt: recordAttempt,
+      runHost: options => runHost({
+        ...options,
+        onAttemptReceipt: options.onAttemptReceipt,
+        spawn: () => {
+          const child = mockedChild(fakeResult);
+          capturedInputs.push(child);
+          return child;
+        },
+      }),
+    }),
+  });
+
+  assert.equal(result.status, 'success');
+  assert.equal(result.coverage, 1);
+  assert.equal(capturedInputs.length, batches.length);
+  assert.equal(receipts.length, batches.length);
+  assert.ok(receipts.every(receipt => receipt.status === 'success'));
+  for (const child of capturedInputs) {
+    const prompt = JSON.parse(child.input).message.content;
+    assert.doesNotMatch(prompt, /INTERNAL_ONLY_MARKER|PRIVATE_SOURCE_EVIDENCE_MARKER/);
+  }
+});
+
+test('a denied Phase A attempt never falls through to the Legacy Host', async () => {
+  const batches = setup([]);
+  let spawnCount = 0;
+  const receipts = [];
+  const result = await runBatchedReview({
+    context,
+    batches,
+    prNumber: PR_NUMBER,
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    invokeBatch: async (batch, _index, { recordAttempt }) => runRoutingReview({
+      env: { DECISION_ROUTING_MODE: 'off', ANTIGRAVITY_FALLBACK_MODEL: 'fallback-model' },
+      context,
+      prompt: batch.prompt,
+      phaseAAttempt: phaseAAttempt(batch),
+      onPhaseAAttemptReceipt: recordAttempt,
+      cwd: '/tmp/review',
+      model: 'offline-mock',
+      maxRetries: 0,
+      runHost: options => runHost({
+        ...options,
+        spawn: () => {
+          spawnCount += 1;
+          return mockedChild('{}');
+        },
+      }),
+    }),
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(spawnCount, 0);
+  assert.equal(receipts.length, batches.length);
+  assert.ok(receipts.every(receipt =>
+    receipt.attempts.length === 1 && receipt.attempts[0].status === 'denied'));
 });
 
 test('a partial batch result makes total review coverage fail closed', async () => {

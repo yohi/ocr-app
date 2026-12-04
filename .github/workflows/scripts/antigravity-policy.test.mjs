@@ -250,11 +250,12 @@ test('trusted sandbox image failure degrades to structural fallback without stop
   assert.match(build, /exit 0/);
 });
 
-test('each compiled batch uses its prompt and keeps a one-based audit index', () => {
+test('each Legacy compiled batch uses its prompt and keeps a one-based audit index without Phase A evidence', () => {
   const host = stepRun('Run Antigravity review host');
   assert.match(host, /compileReviewBatches/);
   assert.match(host, /prompt: batch\.prompt/);
   assert.match(host, /batchIndex: index \+ 1/);
-  assert.match(host, /onPhaseAAttemptReceipt: recordAttempt/);
+  assert.match(host, /onAttemptReceipt: recordAttempt/);
+  assert.doesNotMatch(host, /phaseAAttempt|authorizePhaseAAttempt|evidence:\s*evidenceRecords/);
   assert.doesNotMatch(host, /evidenceByBatch|buildPrompt\(/);
 });

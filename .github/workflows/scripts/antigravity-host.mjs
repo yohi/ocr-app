@@ -498,6 +498,7 @@ async function runMode({
   routingMode = 'off',
   runAttemptId,
   onAttemptEvent,
+  onAttemptReceipt,
   maxRetries = parsePositiveInteger(env?.ANTIGRAVITY_MAX_RETRIES, DEFAULT_MAX_RETRIES, 5),
   retryDelayMs = DEFAULT_RETRY_DELAY_MS,
   printTimeoutMs,
@@ -553,6 +554,17 @@ async function runMode({
   };
   const fixedFailure = code => complete(failure(mode, code));
   const recordPhaseAttempt = ({ attemptIndex: index, modelId, status } = {}) => {
+    if (typeof onAttemptReceipt === 'function') {
+      try {
+        onAttemptReceipt({
+          attemptIndex: index,
+          modelId: normalizeAntigravityModel(modelId),
+          status,
+        });
+      } catch {
+        return false;
+      }
+    }
     if (phaseAAttempt === undefined) return true;
     try {
       onPhaseAAttemptReceipt({
@@ -737,7 +749,8 @@ async function runMode({
           attemptIndex: currentIndex,
           modelId: currentModel,
           status: executableNotAttested ? 'failed' : 'denied',
-        })) return complete(failure(mode, 'PHASE_A_RECEIPT_UNAVAILABLE'));
+        })) return complete(failure(mode,
+          phaseAAttempt === undefined ? 'ATTEMPT_RECEIPT_UNAVAILABLE' : 'PHASE_A_RECEIPT_UNAVAILABLE'));
         return complete(failure(mode, childResult.error.message));
       }
       if (childResult.error) {
@@ -779,7 +792,8 @@ async function runMode({
         attemptIndex: currentIndex,
         modelId: currentModel,
         status: attemptResult === 'host_validated_success' ? 'success' : 'failed',
-      })) return complete(failure(mode, 'PHASE_A_RECEIPT_UNAVAILABLE'));
+      })) return complete(failure(mode,
+        phaseAAttempt === undefined ? 'ATTEMPT_RECEIPT_UNAVAILABLE' : 'PHASE_A_RECEIPT_UNAVAILABLE'));
       if (!validatedResult || validatedResult.status === 'failed') {
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }

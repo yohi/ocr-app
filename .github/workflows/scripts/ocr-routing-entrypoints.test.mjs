@@ -242,7 +242,7 @@ function fixture(count = 1) {
   } };
 }
 
-test('production off Host entrypoint forwards the immutable prompt through the Phase A gate', async () => {
+test('production off Host entrypoint forwards the immutable Legacy prompt without Phase A authorization', async () => {
   const value = fixture();
   const env = { ...value.env, DECISION_ROUTING_MODE: 'off' };
   let hosts = 0;
@@ -259,9 +259,9 @@ test('production off Host entrypoint forwards the immutable prompt through the P
   }, env);
   assert.equal(hosts, 1, JSON.stringify(execution.logs));
   assert.equal(value.hostInputs[0].prompt, value.batch.prompt);
-  assert.equal(typeof value.hostInputs[0].authorizePhaseAAttempt, 'function');
-  assert.equal(value.hostInputs[0].phaseAAttempt.batchId, value.batch.id);
-  assert.equal(typeof value.hostInputs[0].onPhaseAAttemptReceipt, 'function');
+  assert.equal(value.hostInputs[0].authorizePhaseAAttempt, undefined);
+  assert.equal(value.hostInputs[0].phaseAAttempt, undefined);
+  assert.equal(typeof value.hostInputs[0].onAttemptReceipt, 'function');
 });
 
 test('off+enabled Host entrypoint supplies the bound flag and central certification inputs', async () => {
