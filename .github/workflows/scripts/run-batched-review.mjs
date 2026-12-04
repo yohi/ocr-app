@@ -46,6 +46,7 @@ function makeReceipt(batch, attempts, status) {
 export async function runBatchedReview({
   context,
   batches = [],
+  evidence = [],
   prNumber,
   limits,
   invokeBatch,
@@ -64,7 +65,7 @@ export async function runBatchedReview({
     return result;
   }
   if (!Array.isArray(batches) || batches.length > MAX_BATCHES ||
-    !validateBatchPlan({ context, batches, prNumber, limits }).complete) {
+    !validateBatchPlan({ context, batches, evidence, prNumber, limits }).complete) {
     const result = failure('BATCH_PLAN_INVALID');
     if (typeof writeResult === 'function') await writeResult(result);
     return result;

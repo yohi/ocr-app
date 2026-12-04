@@ -3,7 +3,10 @@ import { createHash } from 'node:crypto';
 import { extractChangeRecords, parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { groupFilesIntoBatches, verifyChangeCoverage } from './ocr-review-batches.mjs';
 import { DEFAULT_MAX_PROMPT_BYTES, validatePromptBudget } from './ocr-prompt-budget.mjs';
-import { normalizeEvidence, projectAuthorizedEvidence } from './ocr-review-evidence.mjs';
+import {
+  normalizeEvidence,
+  projectAuthorizedEvidence,
+} from './ocr-review-evidence.mjs';
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const SAFE_SYMBOL = /^[A-Za-z0-9_$#.-]{1,128}$/;
@@ -187,23 +190,34 @@ function normalizeProjectedSymbol(item) {
   };
 }
 
-function normalizeEvidenceInput(evidence) {
+function projectEvidenceSymbol(item) {
+  return {
+    kind: item.kind,
+    location: item.location,
+    symbol: { name: item.symbol?.name },
+    role: item.role,
+    certainty: item.certainty,
+  };
+}
+
+function sortAndDeduplicateProjectedEvidence(evidence) {
+  const unique = new Map();
+  for (const item of evidence) unique.set(stableJson(item), item);
+  return [...unique.values()].sort((left, right) =>
+    evidencePriority(left) - evidencePriority(right) ||
+    compareText(left.location.path, right.location.path) ||
+    left.location.startLine - right.location.startLine ||
+    left.location.endLine - right.location.endLine ||
+    compareText(left.kind, right.kind) ||
+    compareText(left.symbol.name, right.symbol.name));
+}
+
+function normalizeProjectedEvidenceInput(evidence) {
   if (!Array.isArray(evidence)) return { evidence: [], dropped: 1 };
   if (evidence.length === 0) return { evidence: [], dropped: 0 };
-  const offline = projectAuthorizedEvidence({ evidence, mode: 'offline' });
-  const authorizedItems = offline.denied.length === 0
-    ? offline.evidence.map(item => ({
-      kind: item.kind,
-      location: item.location,
-      symbol: { name: item.symbol?.name },
-      role: item.role,
-      certainty: item.certainty,
-    }))
-    : evidence;
-
   const normalized = [];
   let dropped = 0;
-  for (const item of authorizedItems) {
+  for (const item of evidence) {
     const record = normalizeProjectedSymbol(item);
     if (!record) {
       dropped += 1;
@@ -211,17 +225,37 @@ function normalizeEvidenceInput(evidence) {
     }
     normalized.push(record);
   }
-  const unique = new Map();
-  for (const item of normalized) unique.set(stableJson(item), item);
+  const uniqueEvidence = sortAndDeduplicateProjectedEvidence(normalized);
   return {
-    evidence: [...unique.values()].sort((left, right) =>
-      evidencePriority(left) - evidencePriority(right) ||
-      compareText(left.location.path, right.location.path) ||
-      left.location.startLine - right.location.startLine ||
-      left.location.endLine - right.location.endLine ||
-      compareText(left.kind, right.kind) ||
-      compareText(left.symbol.name, right.symbol.name)),
-    dropped: dropped + normalized.length - unique.size,
+    evidence: uniqueEvidence,
+    dropped: dropped + normalized.length - uniqueEvidence.length,
+  };
+}
+
+function normalizeEvidenceInput(evidence, { snapshots, legacyScope, evidenceMode = 'real' } = {}) {
+  if (!Array.isArray(evidence)) return { evidence: [], dropped: 1 };
+  if (evidence.length === 0) return { evidence: [], dropped: 0 };
+
+  if (evidenceMode === 'offline') {
+    const offline = projectAuthorizedEvidence({ evidence, mode: 'offline' });
+    if (offline.denied.length === 0) {
+      return normalizeProjectedEvidenceInput(offline.evidence.map(projectEvidenceSymbol));
+    }
+    return { evidence: [], dropped: evidence.length };
+  }
+  if (evidenceMode !== 'real') return { evidence: [], dropped: evidence.length };
+
+  const normalized = normalizeEvidence({ records: evidence, snapshots });
+  const projected = projectAuthorizedEvidence({
+    evidence: normalized.evidence,
+    legacyScope,
+    mode: 'real',
+  });
+  const safeProjection = normalizeProjectedEvidenceInput(projected.evidence);
+  return {
+    evidence: safeProjection.evidence,
+    dropped: evidence.length - normalized.evidence.length +
+      projected.denied.length + safeProjection.dropped,
   };
 }
 
@@ -256,7 +290,7 @@ function extractBatchRelations(evidence, snapshots, reviewablePaths) {
     compareText(left.from, right.from) || compareText(left.to, right.to));
 }
 
-function makeDTO({ parts, batch }) {
+function makeDTO({ parts, batch, evidence = [] }) {
   if (
     !batch ||
     !Array.isArray(batch.files) ||
@@ -290,14 +324,20 @@ function makeDTO({ parts, batch }) {
       .sort((left, right) => compareText(left.path, right.path)),
     rules: normalizeRuleGroups(rules, [...selected]),
     diff: batch.diff,
-    evidence: normalizeEvidenceInput(batch.evidence ?? []).evidence
+    evidence: normalizeProjectedEvidenceInput(evidence).evidence
       .filter(item => selected.has(item.location.path)),
   };
   return deepFreeze(dto);
 }
 
 export function buildModelReviewDTO({ context, batch } = {}) {
-  return makeDTO({ parts: getContextParts(context), batch });
+  const parts = getContextParts(context);
+  const normalizedEvidence = normalizeEvidenceInput(batch?.evidence ?? [], {
+    snapshots: parts.snapshots,
+    legacyScope: parts.legacy,
+    evidenceMode: 'real',
+  });
+  return makeDTO({ parts, batch, evidence: normalizedEvidence.evidence });
 }
 
 function validateDTO(dto) {
@@ -371,7 +411,7 @@ function validateDTO(dto) {
       rule: group.rule,
     };
   });
-  const normalizedEvidence = normalizeEvidenceInput(dto.evidence);
+  const normalizedEvidence = normalizeProjectedEvidenceInput(dto.evidence);
   if (
     normalizedEvidence.dropped !== 0 ||
     normalizedEvidence.evidence.some(item => !reviewablePaths.has(item.location.path)) ||
@@ -496,13 +536,13 @@ function renderBatchBase(context, batch, prNumber, maxPromptBytes, renderPrompt)
   return validatePromptBudget({ prompt, maxBytes: maxPromptBytes }).ok;
 }
 
-export function compileReviewBatches({
+function compileReviewBatchesInternal({
   context,
   evidence = [],
   limits: rawLimits,
   prNumber,
   renderPrompt = renderReviewPrompt,
-} = {}) {
+} = {}, evidenceMode) {
   let parts;
   let expectedRecords = [];
   try {
@@ -538,7 +578,11 @@ export function compileReviewBatches({
     });
     if (!expectedCoverage.complete) throw new Error('CHANGE_COVERAGE_INCOMPLETE');
     const diffByFile = Object.fromEntries(parsedDiff.byFile);
-    const normalizedInputEvidence = normalizeEvidenceInput(evidence);
+    const normalizedInputEvidence = normalizeEvidenceInput(evidence, {
+      snapshots: parts.snapshots,
+      legacyScope: parts.legacy,
+      evidenceMode,
+    });
     const reviewablePathSet = new Set(files);
     const allowedEvidence = normalizedInputEvidence.evidence
       .filter(item => reviewablePathSet.has(item.location.path));
@@ -591,9 +635,10 @@ export function compileReviewBatches({
       const selectedEvidence = [];
       for (const item of allowedEvidence) {
         const candidate = [...selectedEvidence, item];
-        const candidateDto = buildModelReviewDTO({
-          context,
+        const candidateDto = makeDTO({
+          parts,
           batch: { ...batch, evidence: candidate },
+          evidence: candidate,
         });
         const candidatePrompt = renderPrompt(candidateDto, prNumber);
         if (validatePromptBudget({
@@ -602,9 +647,10 @@ export function compileReviewBatches({
         }).ok) selectedEvidence.push(item);
         else budgetDropped += 1;
       }
-      const dto = buildModelReviewDTO({
-        context,
+      const dto = makeDTO({
+        parts,
         batch: { ...batch, evidence: selectedEvidence },
+        evidence: selectedEvidence,
       });
       const prompt = renderPrompt(dto, prNumber);
       const budget = validatePromptBudget({ prompt, maxBytes: limits.maxPromptBytes });
@@ -636,9 +682,19 @@ export function compileReviewBatches({
   }
 }
 
+export function compileReviewBatches(input = {}) {
+  return compileReviewBatchesInternal(input, 'real');
+}
+
+/** Offline fixture entrypoint for DTO/prompt tests; batch execution remains real-only. */
+export function compileOfflineReviewBatches(input = {}) {
+  return compileReviewBatchesInternal(input, 'offline');
+}
+
 export function validateBatchPlan({
   context,
   batches,
+  evidence = [],
   limits: rawLimits,
   prNumber,
   renderPrompt = renderReviewPrompt,
@@ -651,6 +707,11 @@ export function validateBatchPlan({
     }
     const parts = getContextParts(context);
     expectedRecords = parts.internal.records;
+    const authorizedEvidence = normalizeEvidenceInput(evidence, {
+      snapshots: parts.snapshots,
+      legacyScope: parts.legacy,
+      evidenceMode: 'real',
+    });
     const limits = normalizeLimits(rawLimits);
     if (!Array.isArray(batches) || batches.length > MAX_BATCHES) {
       return deepFreeze({
@@ -663,7 +724,8 @@ export function validateBatchPlan({
     for (let index = 0; index < batches.length; index += 1) {
       const batch = batches[index];
       try {
-        const dto = buildModelReviewDTO({ context, batch });
+        const batchEvidence = evidenceForBatch(authorizedEvidence.evidence, batch.files);
+        const dto = makeDTO({ parts, batch, evidence: batchEvidence });
         if (stableJson(dto) !== stableJson(batch.dto)) issues.add('BATCH_DTO_MISMATCH');
         if (stableJson(dto.evidence) !== stableJson(batch.evidence)) {
           issues.add('BATCH_EVIDENCE_MISMATCH');

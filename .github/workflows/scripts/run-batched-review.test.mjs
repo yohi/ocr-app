@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { extractChangeRecords } from './ocr-diff-files.mjs';
-import { compileReviewBatches } from './ocr-review-context-compiler.mjs';
+import { OFFLINE_SYNTHETIC_EVIDENCE } from './ocr-review-evidence.mjs';
+import {
+  compileOfflineReviewBatches,
+  compileReviewBatches,
+} from './ocr-review-context-compiler.mjs';
 import { runBatchedReview } from './run-batched-review.mjs';
 import { markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 
@@ -188,6 +192,32 @@ test('executes only each immutable compiled prompt and binds trusted receipts to
   })));
 });
 
+test('rejects offline synthetic evidence before invoking a batch adapter', async () => {
+  const { context } = compiledFixture(['src/mock-handler.js']);
+  const input = {
+    context,
+    evidence: OFFLINE_SYNTHETIC_EVIDENCE,
+    limits: { maxFilesPerBatch: 1 },
+    prNumber: 123,
+  };
+  const offlinePlan = compileOfflineReviewBatches(input);
+  let invoked = false;
+  const result = await runBatchedReview({
+    context,
+    batches: offlinePlan.batches,
+    evidence: OFFLINE_SYNTHETIC_EVIDENCE,
+    prNumber: 123,
+    invokeBatch: async () => {
+      invoked = true;
+      return { status: 'success', coverage: 1, findings: [], message: '' };
+    },
+  });
+
+  assert.equal(invoked, false);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'BATCH_PLAN_INVALID');
+});
+
 test('rejects a changed prompt plan before invoking any model adapter', async () => {
   const { context, batches } = compiledFixture();
   let invoked = false;
@@ -204,6 +234,48 @@ test('rejects a changed prompt plan before invoking any model adapter', async ()
   assert.equal(invoked, false);
   assert.equal(result.status, 'failed');
   assert.equal(result.coverage, 0);
+});
+
+test('rejects an evidence plan when the raw evidence supplied at execution no longer matches', async () => {
+  const { context } = compiledFixture(['src/only.js']);
+  const evidence = [{
+    provider: 'codegraph',
+    providerVersion: '1.6.7',
+    snapshot: { side: 'head', commitSha: TEST_SNAPSHOTS.headSha },
+    kind: 'symbol',
+    location: { path: 'src/only.js', startLine: 1, endLine: 1 },
+    symbol: { name: 'changed', qualifiedName: 'changed', kind: 'function', id: 'function:changed' },
+    role: 'changed',
+    relations: [],
+    certainty: 'observed',
+    source: { mode: '100644', blobId: 'c'.repeat(40) },
+  }];
+  context.legacyContext.symbols = [{
+    path: 'src/only.js',
+    startLine: 1,
+    endLine: 1,
+    name: 'changed',
+  }];
+  const compiled = compileReviewBatches({
+    context,
+    evidence,
+    prNumber: 123,
+  });
+  let invoked = false;
+  const result = await runBatchedReview({
+    context,
+    batches: compiled.batches,
+    evidence: [],
+    prNumber: 123,
+    invokeBatch: async () => {
+      invoked = true;
+      return { status: 'success', coverage: 1, findings: [], message: '' };
+    },
+  });
+
+  assert.equal(invoked, false);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'BATCH_PLAN_INVALID');
 });
 
 test('a verified empty selection skips while a plan with no batch receipt cannot succeed', async () => {

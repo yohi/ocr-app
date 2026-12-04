@@ -115,6 +115,7 @@ const hasCompilerApi = [
   'buildModelReviewDTO',
   'renderReviewPrompt',
   'compileReviewBatches',
+  'compileOfflineReviewBatches',
   'verifyChangeCoverage',
   'validateBatchPlan',
 ].every(name => typeof compiler[name] === 'function');
@@ -127,11 +128,36 @@ const allowedSymbol = (
   role = 'changed',
   certainty = 'observed',
 ) => ({
+  provider: 'codegraph',
+  providerVersion: '1.6.7',
+  snapshot: { side: 'head', commitSha: HEAD_SHA },
+  kind: 'symbol',
+  location: { path, startLine, endLine },
+  symbol: { name, qualifiedName: name, kind: 'function', id: `${path}:${name}` },
+  role,
+  relations: [],
+  certainty,
+  source: { mode: '100644', blobId: 'e'.repeat(40) },
+});
+
+function authorizeSymbols(context, evidence) {
+  context.legacyContext.symbols = evidence
+    .filter(item => item?.kind === 'symbol')
+    .map(item => ({
+      path: item.location.path,
+      startLine: item.location.startLine,
+      endLine: item.location.endLine,
+      name: item.symbol.name,
+    }));
+  return context;
+}
+
+const bareProjectedSymbol = (path, name, startLine = 1, endLine = 1) => ({
   kind: 'symbol',
   location: { path, startLine, endLine },
   symbol: { name },
-  role,
-  certainty,
+  role: 'changed',
+  certainty: 'observed',
 });
 
 test('context compiler exports the Phase A compiler and validation contracts', () => {
@@ -139,6 +165,7 @@ test('context compiler exports the Phase A compiler and validation contracts', (
     'buildModelReviewDTO',
     'renderReviewPrompt',
     'compileReviewBatches',
+    'compileOfflineReviewBatches',
     'verifyChangeCoverage',
     'validateBatchPlan',
   ]) {
@@ -150,12 +177,15 @@ test('DTO construction is an explicit per-batch allowlist', {
   skip: !hasCompilerApi,
 }, () => {
   const { context, diffA, records } = makeContext();
+  const evidenceA = allowedSymbol('src/a.js', 'changedA');
+  const evidenceB = allowedSymbol('src/b.js', 'otherBatchSymbol');
+  authorizeSymbols(context, [evidenceA, evidenceB]);
   const batch = {
     id: 'batch-a',
     files: ['src/a.js'],
     recordIds: records.filter(record => record.path === 'src/a.js').map(record => record.id),
     diff: diffA,
-    evidence: [allowedSymbol('src/a.js', 'changedA')],
+    evidence: [evidenceA],
     privateDiagnostic: 'do not serialize',
   };
   const dto = compiler.buildModelReviewDTO({ context, batch });
@@ -180,7 +210,13 @@ test('DTO construction is an explicit per-batch allowlist', {
       }],
     },
     diff: diffA,
-    evidence: [allowedSymbol('src/a.js', 'changedA')],
+    evidence: [{
+      kind: 'symbol',
+      location: { path: 'src/a.js', startLine: 1, endLine: 1 },
+      symbol: { name: 'changedA' },
+      role: 'changed',
+      certainty: 'observed',
+    }],
   });
   assert.doesNotMatch(JSON.stringify(dto), /private|src\/b\.js|old-b|new-b/);
 
@@ -189,7 +225,7 @@ test('DTO construction is an explicit per-batch allowlist', {
     batch: {
       files: ['src/a.js'],
       diff: diffA,
-      evidence: [allowedSymbol('src/b.js', 'otherBatchSymbol')],
+      evidence: [evidenceB],
     },
   });
   assert.deepEqual(crossBatchEvidence.evidence, []);
@@ -250,9 +286,12 @@ test('compileReviewBatches preserves P0 records and isolates DTOs and evidence p
   skip: !hasCompilerApi,
 }, () => {
   const { context, records } = makeContext();
+  const evidenceA = allowedSymbol('src/a.js', 'changedA');
+  const evidenceB = allowedSymbol('src/b.js', 'changedB');
+  authorizeSymbols(context, [evidenceA, evidenceB]);
   const evidence = [
-    allowedSymbol('src/a.js', 'changedA'),
-    allowedSymbol('src/b.js', 'changedB'),
+    evidenceA,
+    evidenceB,
     {
       kind: 'source',
       location: { path: 'src/a.js', startLine: 1, endLine: 1 },
@@ -299,9 +338,11 @@ test('batch plans are deterministic and reject tampered prompts, digests, and re
   skip: !hasCompilerApi,
 }, () => {
   const { context } = makeContext();
+  const evidence = allowedSymbol('src/a.js', 'changedA');
+  authorizeSymbols(context, [evidence]);
   const input = {
     context,
-    evidence: [allowedSymbol('src/a.js', 'changedA')],
+    evidence: [evidence],
     limits: { maxDiffChars: 20_000, maxFilesPerBatch: 1, maxPromptBytes: 60_000 },
     prNumber: 42,
   };
@@ -361,15 +402,17 @@ test('evidence ordering is stable, duplicate-free, and cannot add unreviewed pat
   skip: !hasCompilerApi,
 }, () => {
   const { context } = makeContext();
+  const evidence = [
+    allowedSymbol('src/b.js', 'symbolB'),
+    allowedSymbol('src/a.js', 'symbolZ'),
+    allowedSymbol('src/a.js', 'symbolA'),
+    allowedSymbol('src/a.js', 'symbolA'),
+    allowedSymbol('vendor/unreviewed.js', 'externalHelper'),
+  ];
+  authorizeSymbols(context, evidence.filter(item => item.location.path !== 'vendor/unreviewed.js'));
   const result = compiler.compileReviewBatches({
     context,
-    evidence: [
-      allowedSymbol('src/b.js', 'symbolB'),
-      allowedSymbol('src/a.js', 'symbolZ'),
-      allowedSymbol('src/a.js', 'symbolA'),
-      allowedSymbol('src/a.js', 'symbolA'),
-      allowedSymbol('vendor/unreviewed.js', 'externalHelper'),
-    ],
+    evidence,
     limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
     prNumber: 42,
   });
@@ -385,14 +428,16 @@ test('evidence is ordered by changed, related, test, then low-certainty priority
   skip: !hasCompilerApi,
 }, () => {
   const { context } = makeContext();
+  const evidence = [
+    allowedSymbol('src/a.js', 'lowCertainty', 1, 1, 'related', 'unknown'),
+    allowedSymbol('src/a.js', 'testSymbol', 1, 1, 'test', 'observed'),
+    allowedSymbol('src/a.js', 'relatedSymbol', 1, 1, 'related', 'observed'),
+    allowedSymbol('src/a.js', 'changedSymbol', 1, 1, 'changed', 'observed'),
+  ];
+  authorizeSymbols(context, evidence);
   const result = compiler.compileReviewBatches({
     context,
-    evidence: [
-      allowedSymbol('src/a.js', 'lowCertainty', 1, 1, 'related', 'unknown'),
-      allowedSymbol('src/a.js', 'testSymbol', 1, 1, 'test', 'observed'),
-      allowedSymbol('src/a.js', 'relatedSymbol', 1, 1, 'related', 'observed'),
-      allowedSymbol('src/a.js', 'changedSymbol', 1, 1, 'changed', 'observed'),
-    ],
+    evidence,
     limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
     prNumber: 42,
   });
@@ -463,7 +508,7 @@ test('offline synthetic evidence is reduced to the approved model projection', {
   const path = 'src/mock-handler.js';
   const diff = makeDiff(path, 'before', 'after');
   const context = contextForDiff(diff, [path]);
-  const result = compiler.compileReviewBatches({
+  const result = compiler.compileOfflineReviewBatches({
     context,
     evidence: OFFLINE_SYNTHETIC_EVIDENCE,
     limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
@@ -479,6 +524,135 @@ test('offline synthetic evidence is reduced to the approved model projection', {
     certainty: 'observed',
   }]);
   assert.doesNotMatch(JSON.stringify(result.batches[0].dto), /providerVersion|qualifiedName|relations|blobId|source/);
+});
+
+test('production compiler and DTO builder reject the offline fixture without the offline entrypoint', {
+  skip: !hasCompilerApi,
+}, () => {
+  const path = 'src/mock-handler.js';
+  const diff = makeDiff(path, 'before', 'after');
+  const context = contextForDiff(diff, [path]);
+  const input = {
+    context,
+    evidence: OFFLINE_SYNTHETIC_EVIDENCE,
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  };
+
+  const compiled = compiler.compileReviewBatches(input);
+  assert.deepEqual(compiled.batches[0].dto.evidence, []);
+  assert.deepEqual(compiled.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+
+  const dto = compiler.buildModelReviewDTO({
+    context,
+    batch: { files: [path], diff, evidence: OFFLINE_SYNTHETIC_EVIDENCE },
+  });
+  assert.deepEqual(dto.evidence, []);
+});
+
+test('batch plan validation rejects an offline fixture plan on the real-only path', {
+  skip: !hasCompilerApi,
+}, () => {
+  const path = 'src/mock-handler.js';
+  const diff = makeDiff(path, 'before', 'after');
+  const context = contextForDiff(diff, [path]);
+  const input = {
+    context,
+    evidence: OFFLINE_SYNTHETIC_EVIDENCE,
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  };
+  const result = compiler.compileOfflineReviewBatches(input);
+
+  assert.equal(compiler.validateBatchPlan({
+    ...input,
+    batches: result.batches,
+  }).complete, false);
+});
+
+test('real evidence is snapshot-bound and projected only when its symbol matches legacy scope', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const authorized = allowedSymbol('src/a.js', 'changedA');
+  authorizeSymbols(context, [authorized]);
+  const limits = { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 };
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [authorized],
+    limits,
+    prNumber: 42,
+  });
+
+  assert.deepEqual(result.batches[0].dto.evidence, [{
+    kind: 'symbol',
+    location: { path: 'src/a.js', startLine: 1, endLine: 1 },
+    symbol: { name: 'changedA' },
+    role: 'changed',
+    certainty: 'observed',
+  }]);
+  assert.doesNotMatch(JSON.stringify(result.batches[0].dto.evidence), /provider|snapshot|blobId|source/);
+
+  const stale = {
+    ...authorized,
+    snapshot: { side: 'base', commitSha: HEAD_SHA },
+  };
+  const staleResult = compiler.compileReviewBatches({
+    context,
+    evidence: [stale],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(staleResult.batches[0].dto.evidence, []);
+
+  const outsideScope = allowedSymbol('src/a.js', 'unapprovedSymbol');
+  const unapprovedResult = compiler.compileReviewBatches({
+    context,
+    evidence: [outsideScope],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(unapprovedResult.batches[0].dto.evidence, []);
+});
+
+test('bare projected symbols are rejected at compiler ingress', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [bareProjectedSymbol('src/a.js', 'unboundSymbol')],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  });
+
+  assert.deepEqual(result.batches[0].dto.evidence, []);
+  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+});
+
+test('batch plan validation reprojects evidence from the supplied raw records', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const evidence = allowedSymbol('src/a.js', 'changedA');
+  authorizeSymbols(context, [evidence]);
+  const input = {
+    context,
+    evidence: [evidence],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  };
+  const result = compiler.compileReviewBatches(input);
+
+  assert.equal(compiler.validateBatchPlan({
+    ...input,
+    batches: result.batches,
+  }).complete, true);
+  assert.equal(compiler.validateBatchPlan({
+    ...input,
+    evidence: [],
+    batches: result.batches,
+  }).complete, false);
 });
 
 test('a lower-context fallback from the same snapshots preserves every P0 record', {

@@ -485,15 +485,19 @@ jobs:
               ? JSON.parse(fs.readFileSync(structuralPath, 'utf8'))
               : { available: false, cleanupComplete: true, evidenceRecords: [] };
             if (structural.cleanupComplete !== true) throw new Error('CODEGRAPH_CLEANUP_FAILED');
+            const evidenceRecords = Array.isArray(structural.evidenceRecords)
+              ? structural.evidenceRecords
+              : [];
             const compiledPlan = compileReviewBatches({
               context,
-              evidence: Array.isArray(structural.evidenceRecords) ? structural.evidenceRecords : [],
+              evidence: evidenceRecords,
               limits,
               prNumber,
             });
             const planValidation = validateBatchPlan({
               context,
               batches: compiledPlan.batches,
+              evidence: evidenceRecords,
               limits,
               prNumber,
             });
@@ -548,6 +552,7 @@ jobs:
             const result = await runBatchedReview({
               context,
               batches: compiledPlan.batches,
+              evidence: evidenceRecords,
               prNumber,
               limits,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
