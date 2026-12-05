@@ -118,7 +118,6 @@ test('CodeGraph mode defaults off, skips sandbox work when disabled, and preserv
   }
   assert.match(condition('Gate model host on CodeGraph cleanup'), /phase-a-config\.outputs\.mode == 'enabled'/);
 
-  const host = step('Run Antigravity review host');
   assert.match(condition('Run Antigravity review host'), /steps\.phase-a-config\.outcome == 'success'/);
   assert.match(condition('Run Antigravity review host'), /phase-a-config\.outputs\.mode == 'off'/);
   assert.match(condition('Run Antigravity review host'), /structural-context\.outputs\.cleanup_safe == 'true'/);

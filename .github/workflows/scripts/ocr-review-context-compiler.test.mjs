@@ -799,7 +799,6 @@ test('real evidence is snapshot-bound and projected only when its symbol matches
   });
   assert.deepEqual(unchangedResult.batches[0].dto.evidence, []);
 
-  const ambiguous = { ...authorized };
   authorizeSymbols(context, [authorized]);
   context.legacyContext.symbols.push({ ...context.legacyContext.symbols[0] });
   const ambiguousResult = compiler.compileReviewBatches({
