@@ -10,7 +10,7 @@ import { runRoutingReview } from './run-routing-review.mjs';
 import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
-import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } from './ocr-public-failure.mjs';
+import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } from './ocr-public-failure.mjs';
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
@@ -65,16 +65,37 @@ function fixture(count = 1) {
     ['/run/ocr-routing/attempts.ndjson', count ? attempts.map(JSON.stringify).join('\n') + '\n' : ''],
     ['/run/ocr-routing-state.json', JSON.stringify({ review_scope_gap: false, features_incomplete: false })],
     ['/tmp/ocr-result.json', JSON.stringify({ status: count ? 'success' : 'skipped' })],
-    ['/run/ocr-review-context.json', '{}'],
+    ['/run/ocr-review-context.json', JSON.stringify({
+      base_ref: 'main',
+      commit_sha: binding.headSha,
+      reviewable_files: [{ path: 'src/a.js', status: 'modified' }],
+      excluded_files: [],
+      rules: { schema_version: '1', groups: [] },
+      diff: 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-old\n+new',
+    })],
+    ['/run/ocr-internal-context.json', JSON.stringify({
+      snapshots: { baseTipSha: 'd'.repeat(40), mergeBaseSha: 'b'.repeat(40), headSha: binding.headSha },
+    })],
+    ['/run/structural-context.json', JSON.stringify({ cleanupComplete: true, evidenceRecords: [] })],
     ['/run/ocr-routing-execution-context.json', '{}'],
     ['/run/ocr-routing/review-model-catalog.json', canonicalizeReviewModelCatalog(catalog)],
   ]);
+  const prompt = 'Review pull request #1 using only the supplied batch.';
+  const batch = {
+    id: `batch-001-${'1'.repeat(16)}`,
+    files: ['src/a.js'],
+    recordIds: ['record-a'],
+    prompt,
+    promptBytes: Buffer.byteLength(prompt, 'utf8'),
+    promptSha256: crypto.createHash('sha256').update(prompt, 'utf8').digest('hex'),
+  };
   const resultBytes = Buffer.from(files.get('/tmp/ocr-result.json'));
   const resultDirectory = fs.mkdtempSync(path.join(tmpdir(), 'ocr-entrypoint-result-'));
   temporaryDirectories.push(resultDirectory);
   const resultPath = path.join(resultDirectory, 'ocr-result.json');
   fs.writeFileSync(resultPath, resultBytes);
   const outputs = [];
+  const hostInputs = [];
   const fakeFs = { readFileSync: file => {
     if (files.has(file)) return file === '/tmp/ocr-result.json' ? Buffer.from(files.get(file)) : files.get(file);
     if (file.includes('review-model-catalog.json')) return JSON.stringify(catalog);
@@ -94,7 +115,7 @@ function fixture(count = 1) {
     policy: { repoId: 7, repo: 'owner/repo', prNumber: 1, review_scope_gap: false, features_incomplete: false,
       selectedReviewModel: selected.selected_model_id }, catalog, selectedRoute: selected, certifiedBundle: bundle,
     runTemp: '/run', resultSha256: crypto.createHash('sha256').update(resultBytes).digest('hex'), fs: fakeFs })));
-  const env = { RUNNER_TEMP: '/run', GITHUB_OUTPUT: '/out', DECISION_ROUTING_MODE: 'enforce', COMMIT_SHA: binding.headSha,
+  const env = { RUNNER_TEMP: '/run', GITHUB_OUTPUT: '/out', GITHUB_ENV: '/env', DECISION_ROUTING_MODE: 'enforce', COMMIT_SHA: binding.headSha,
     GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_REPOSITORY: 'central/repo',
     TARGET_REPO: 'owner/repo', PR_NUMBER: '1', GITHUB_TOKEN: 'target-test', CENTRAL_GITHUB_TOKEN: 'central-test',
     OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalog),
@@ -114,6 +135,27 @@ function fixture(count = 1) {
   };
   const modules = {
     'node:fs': { default: fakeFs }, 'node:crypto': crypto, 'node:path': path,
+    'antigravity-host.mjs': {
+      resolveBatchLimits: () => ({ maxDiffChars: 20_000, maxFilesPerBatch: 10 }),
+      runHost: async options => {
+        hostInputs.push(options);
+        const modelId = options.model ?? 'offline-mock';
+        const allowed = await options.authorizePhaseAAttempt({
+          ...options.phaseAAttempt,
+          mode: options.routingMode ?? 'off',
+          modelId,
+          now: '2026-12-04T00:00:00.000Z',
+        });
+        options.onPhaseAAttemptReceipt?.({
+          attemptIndex: 1,
+          modelId,
+          status: allowed ? 'success' : 'denied',
+        });
+        return allowed
+          ? { status: 'success', coverage: 1, findings: [], message: '' }
+          : { status: 'failed', coverage: 0, findings: [], message: 'PHASE_A_ATTEMPT_DENIED' };
+      },
+    },
     'node:child_process': { execFileSync: (command, args) => command === 'gh'
       ? args.includes('--jq') ? '7' : JSON.stringify({ id: 7, full_name: args[1].slice(6) }) : '' },
     'prepare-review-routing.mjs': { createRunBindingFromEnv: () => binding, readSelectedReviewRoute: () => selected },
@@ -137,15 +179,41 @@ function fixture(count = 1) {
         catalogSha256: input.OCR_REVIEW_MODEL_CATALOG_SHA256,
       }),
     },
-    'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
+    'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
+      parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
     'ocr-structural-context.mjs': { buildBatchEvidence },
     'evaluate-routing-publish.mjs': { evaluatePublishEligibility },
     'update-check-run.mjs': checkRun,
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,
+      createAttemptRecorder: () => ({ seal() {} }),
       writeRoutingAudit: ({ record }) => files.set('/run/ocr-routing/final.json', JSON.stringify(record)),
       validateRoutingDecisionRecord, validateRoutingAudit },
+    'ocr-review-context-compiler.mjs': {
+      compileReviewBatches: () => ({ batches: [batch], coverage: { complete: true } }),
+      validateBatchPlan: () => ({ complete: true }),
+    },
+    'run-batched-review.mjs': {
+      runBatchedReview: async ({ batches, invokeBatch, onExecutionReceipt, writeResult }) => {
+        let result;
+        for (let index = 0; index < batches.length; index += 1) {
+          const current = batches[index];
+          result = await invokeBatch(current, index, { recordAttempt() {} });
+          onExecutionReceipt({
+            batchId: current.id,
+            recordIds: [...current.recordIds],
+            promptSha256: current.promptSha256,
+            attempts: [],
+            status: result?.status === 'success' ? 'success' : 'failed',
+          });
+        }
+        result ??= { status: 'skipped', coverage: 0, findings: [], message: 'REVIEW_SKIPPED_NO_REVIEWABLE_FILES' };
+        await writeResult(result);
+        return result;
+      },
+    },
+    'ocr-phase-a-attempt-gate.mjs': { authorizePhaseAAttempt: async () => false },
     'publish-routing-review.mjs': { publishRoutingReview: async input => {
       const runTemp = fs.mkdtempSync(path.join(tmpdir(), 'workflow-publisher-'));
       try {
@@ -167,24 +235,33 @@ function fixture(count = 1) {
       return 1;
     } },
   };
-  return { env, files, outputs, calls, modules, imports: async source => {
+  return { env, files, outputs, calls, hostInputs, batch, modules, imports: async source => {
     const module = modules[source] ?? modules[source.split('/').at(-1)];
     assert.ok(module, `unexpected import: ${source}`);
     return module;
   } };
 }
 
-test('production off Host entrypoint runs without loading the routing catalog or preparation module', async () => {
+test('production off Host entrypoint forwards the immutable Legacy prompt without Phase A authorization', async () => {
   const value = fixture();
   const env = { ...value.env, DECISION_ROUTING_MODE: 'off' };
   let hosts = 0;
   value.modules['run-routing-review.mjs'] = { runRoutingReview };
-  value.modules['antigravity-host.mjs'] = { runHost: async () => { hosts++; return { status: 'success' }; } };
-  await execute('Run Antigravity review host', async source => {
+  const runHost = value.modules['antigravity-host.mjs'].runHost;
+  value.modules['antigravity-host.mjs'].runHost = async options => {
+    hosts += 1;
+    return runHost(options);
+  };
+  const execution = await execute('Run Antigravity review host', async source => {
     assert.ok(!source.endsWith('prepare-review-routing.mjs'), 'off must not import preparation dependencies');
+    assert.ok(!source.endsWith('review-model-catalog-source.mjs'), 'off must not load routing authorization catalog');
     return value.imports(source);
   }, env);
-  assert.equal(hosts, 1);
+  assert.equal(hosts, 1, JSON.stringify(execution.logs));
+  assert.equal(value.hostInputs[0].prompt, value.batch.prompt);
+  assert.equal(value.hostInputs[0].authorizePhaseAAttempt, undefined);
+  assert.equal(value.hostInputs[0].phaseAAttempt, undefined);
+  assert.equal(typeof value.hostInputs[0].onAttemptReceipt, 'function');
 });
 
 test('off+enabled Host entrypoint supplies the bound flag and central certification inputs', async () => {
@@ -192,7 +269,7 @@ test('off+enabled Host entrypoint supplies the bound flag and central certificat
   const env = { ...value.env, DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true', GITHUB_REPOSITORY: 'central/repo' };
   let input;
   value.modules['run-routing-review.mjs'] = { runRoutingReview: async options => { input = options; return { status: 'success' }; } };
-  value.modules['antigravity-host.mjs'] = { runHost: async () => ({ status: 'success' }) };
+  value.modules['antigravity-host.mjs'].runHost = async () => ({ status: 'success' });
 
   await execute('Run Antigravity review host', value.imports, env);
 
@@ -247,7 +324,7 @@ test('production shadow Host entrypoint reauthorizes absent routes with complete
   value.modules['run-routing-review.mjs'] = { runRoutingReview: input => runRoutingReview({ ...input,
     fetchCurrentAuthorization: value.modules['routing-authorization.mjs'].fetchCurrentRoutingAuthorization,
     evaluateStartup: () => ({ authorized: true }) }) };
-  value.modules['antigravity-host.mjs'] = { runHost: async () => { hosts++; return { status: 'success' }; } };
+  value.modules['antigravity-host.mjs'].runHost = async () => { hosts++; return { status: 'success' }; };
   await execute('Run Antigravity review host', value.imports, { ...value.env, DECISION_ROUTING_MODE: 'shadow' });
   assert.deepEqual(value.calls, ['authority']);
   assert.equal(hosts, 1);
@@ -586,7 +663,7 @@ for (const [name, reason] of [
       const value = fixture();
       const marker = 'PR_BODY_SECRET_SENTINEL';
       const fail = () => { throw Object.assign(new Error(`/private/${marker}`), { code: marker }); };
-      value.modules['antigravity-host.mjs'] = { runHost: fail };
+      value.modules['antigravity-host.mjs'].runHost = fail;
       value.modules['run-routing-review.mjs'] = { runRoutingReview: fail };
       const preparation = value.modules['prepare-review-routing.mjs'];
       preparation.prepareRoutingStep = async () => {
@@ -619,13 +696,19 @@ for (const [name, reason] of [
     });
   }
 
-  test(`${name} retains shadow exception behavior`, async () => {
+  test(`${name} contains shadow failures at the intended boundary`, async () => {
     const value = fixture();
     value.modules['node:fs'].default.readFileSync = () => { throw new Error('shadow diagnostic'); };
-    value.modules['antigravity-host.mjs'] = {};
     value.modules['run-routing-review.mjs'] = {};
     value.modules['prepare-review-routing.mjs'].prepareRoutingStep = async () => { throw new Error('shadow diagnostic'); };
-    await assert.rejects(execute(name, value.imports, { ...value.env, DECISION_ROUTING_MODE: 'shadow' }), /shadow diagnostic/);
+    const execution = execute(name, value.imports, { ...value.env, DECISION_ROUTING_MODE: 'shadow' });
+    if (name === 'Run Antigravity review host') {
+      const result = await execution;
+      assert.equal(result.exitCode, 1);
+      assert.deepEqual(result.logs, ['REVIEW_EXECUTION_FAILED']);
+    } else {
+      await assert.rejects(execution, /shadow diagnostic/);
+    }
   });
 
   test(`${name} contains dependency import errors in enforce mode`, async () => {
@@ -649,7 +732,6 @@ for (const name of ['Run Antigravity review host', 'Finalize routing audit']) {
   for (const command of ['git', 'gh']) {
     test(`${name} captures enforce ${command} stderr before handling command failure`, async () => {
       const value = fixture();
-      value.modules['antigravity-host.mjs'] = {};
       value.modules['run-routing-review.mjs'] = {};
       let options;
       value.modules['routing-authorization.mjs'].hashRoutingSourceManifest = ({ listTrackedPaths }) => {

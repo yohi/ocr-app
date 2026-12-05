@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -76,6 +77,25 @@ const validReview = {
   message: 'Review completed.',
 };
 
+function phaseAAttemptFor(prompt) {
+  return {
+    activation: null,
+    repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
+    snapshots: {
+      baseTipSha: 'd'.repeat(40),
+      mergeBaseSha: 'b'.repeat(40),
+      headSha: 'a'.repeat(40),
+    },
+    mode: 'review',
+    destination: 'antigravity',
+    sourceManifestSha256: 'c'.repeat(64),
+    batchId: 'batch-001-0123456789abcdef',
+    prompt,
+    promptBytes: Buffer.byteLength(prompt, 'utf8'),
+    promptSha256: createHash('sha256').update(prompt, 'utf8').digest('hex'),
+  };
+}
+
 test('runHost invokes agy and returns a validated review result', async () => {
   const result = await runHost({
     prompt: 'Review the trusted diff.',
@@ -118,6 +138,92 @@ test('runHost sends large prompts through stdin instead of command arguments', a
     event: 'user',
     message: { content: prompt },
   });
+});
+
+test('Phase A review fails closed when its per-attempt gate is absent, false, or throws', async () => {
+  const prompt = '{"untrusted":"</ocr_review_context> & 界"}';
+  const phaseAAttempt = phaseAAttemptFor(prompt);
+  for (const authorizePhaseAAttempt of [
+    undefined,
+    async () => false,
+    async () => { throw new Error('authority unavailable'); },
+  ]) {
+    let spawns = 0;
+    const result = await runHost({
+      prompt,
+      cwd: '/tmp/trusted',
+      phaseAAttempt,
+      onPhaseAAttemptReceipt: () => {},
+      ...(authorizePhaseAAttempt ? { authorizePhaseAAttempt } : {}),
+      spawn: () => {
+        spawns += 1;
+        return childFor(JSON.stringify(validReview));
+      },
+    });
+    assert.equal(result.status, 'failed');
+    assert.equal(spawns, 0);
+  }
+});
+
+test('Phase A revalidates the actual model and writes the exact byte-checked prompt to stdin', async () => {
+  const prompt = '{"escaped":"</ocr_review_context> & 界"}';
+  const phaseAAttempt = phaseAAttemptFor(prompt);
+  const authorizationCalls = [];
+  let child;
+  const result = await runHost({
+    prompt,
+    cwd: '/tmp/trusted',
+    model: 'offline-mock',
+    phaseAAttempt,
+    onPhaseAAttemptReceipt: () => {},
+    authorizePhaseAAttempt: async attempt => {
+      authorizationCalls.push(attempt);
+      return true;
+    },
+    maxRetries: 0,
+    spawn: () => {
+      child = childFor(JSON.stringify(validReview));
+      return child;
+    },
+  });
+
+  assert.deepEqual(result, validReview);
+  assert.equal(authorizationCalls.length, 1);
+  assert.equal(authorizationCalls[0].batchId, phaseAAttempt.batchId);
+  assert.equal(authorizationCalls[0].modelId, 'offline-mock');
+  assert.equal(authorizationCalls[0].destination, 'antigravity');
+  assert.equal(authorizationCalls[0].prompt, prompt);
+  assert.equal(authorizationCalls[0].promptBytes, Buffer.byteLength(prompt, 'utf8'));
+  assert.equal(authorizationCalls[0].promptSha256, phaseAAttempt.promptSha256);
+  assert.equal(JSON.parse(child.input).message.content, prompt);
+});
+
+test('Phase A does not reuse a prior attempt approval for a fallback model', async () => {
+  const prompt = '{"review":"fixed"}';
+  const phaseAAttempt = phaseAAttemptFor(prompt);
+  const authorizedModels = [];
+  let spawns = 0;
+  const result = await runHost({
+    prompt,
+    cwd: '/tmp/trusted',
+    model: 'primary-model',
+    fallbackModel: 'fallback-model',
+    maxRetries: 0,
+    phaseAAttempt,
+    onPhaseAAttemptReceipt: () => {},
+    authorizePhaseAAttempt: async ({ modelId }) => {
+      authorizedModels.push(modelId);
+      return modelId === 'primary-model';
+    },
+    spawn: () => {
+      spawns += 1;
+      return childFor(undefined, { exitCode: 1, stderr: '503 service unavailable' });
+    },
+  });
+
+  assert.deepEqual(authorizedModels, ['primary-model', 'fallback-model']);
+  assert.equal(spawns, 1);
+  assert.equal(result.status, 'failed');
 });
 
 test('runHost forwards live stderr progress without changing the JSON result', async () => {
@@ -882,6 +988,48 @@ test('enforce without an attested executable fails without spawning', async () =
   assert.equal(result.schema_version, '1.0');
   assert.equal(result.message, 'ROUTING_EXECUTABLE_NOT_ATTESTED');
   assert.deepEqual(events.map(event => event.event), ['attempt_started', 'attempt_completed', 'host_completed']);
+  assert.equal(events[1].result, 'spawn_failed');
+});
+
+test('Phase A records an executable attestation failure before stopping the route', async () => {
+  const prompt = 'Review the trusted diff.';
+  const receipts = [];
+  const events = [];
+  const executable = attestedExecutable();
+  let spawnCount = 0;
+  const result = await runHost({
+    prompt,
+    cwd: '/tmp/trusted',
+    routingMode: 'enforce',
+    model: 'cert-primary',
+    fallbackModels: [],
+    modelCatalog: certifiedCatalog,
+    ...executable,
+    readCliIdentity: () => ({
+      resolvedPath: '/different/agy',
+      binarySha256: executable.executableIdentity.binarySha256,
+    }),
+    phaseAAttempt: phaseAAttemptFor(prompt),
+    authorizePhaseAAttempt: async () => true,
+    onPhaseAAttemptReceipt: receipt => receipts.push(receipt),
+    onAttemptEvent: event => events.push(event),
+    spawn: () => {
+      spawnCount += 1;
+      return childFor(JSON.stringify(validReview));
+    },
+  });
+
+  assert.equal(spawnCount, 0);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'ROUTING_EXECUTABLE_NOT_ATTESTED');
+  assert.deepEqual(receipts, [{
+    attemptIndex: 1,
+    modelId: 'cert-primary',
+    status: 'failed',
+  }]);
+  assert.deepEqual(events.map(event => event.event), [
+    'attempt_started', 'attempt_completed', 'host_completed',
+  ]);
   assert.equal(events[1].result, 'spawn_failed');
 });
 
