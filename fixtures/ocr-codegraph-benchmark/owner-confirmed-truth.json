@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "task": "CODEGRAPH_PHASE_A_LOCAL_OLLAMA_LIVE_BENCHMARK",
+  "scope": "benchmark-scoring-only; this record is not model-execution authorization",
+  "fixtureManifestDigest": "ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d",
+  "fixtureTruthDigests": [
+    {
+      "fixtureId": "synthetic-long-function-v1",
+      "truthDigest": "6788ee48383f19ddc90e7b829a467c3f1a7ed7173b0cbad01ed8aeb78e6fe871"
+    },
+    {
+      "fixtureId": "synthetic-deletion-v1",
+      "truthDigest": "360654b56466053ac0b4d959e7348347b9aae65eb48618b14d324e0ebf9f3c87"
+    },
+    {
+      "fixtureId": "synthetic-rename-v1",
+      "truthDigest": "82acaaf45a6dd03a5b58bd028222ede51d07a741e6cb9e3aba237785f8f1d568"
+    },
+    {
+      "fixtureId": "synthetic-unchanged-caller-v1",
+      "truthDigest": "56914743bf2ae80a95bfeaf87b1c7f2106ebfb02306765e2b08a6ce5c81b4cf3"
+    },
+    {
+      "fixtureId": "synthetic-same-file-split-v1",
+      "truthDigest": "a785c5067c68cbe593399bb41d2885cfd3aa8bc39879162185d7cbf5e898cba5"
+    },
+    {
+      "fixtureId": "synthetic-normal-control-v1",
+      "truthDigest": "1548433b1f57f1ea25072d5843f6e9e38cb0088dcf28ffe5fbe9613e55b0d732"
+    },
+    {
+      "fixtureId": "synthetic-authorization-regression-v1",
+      "truthDigest": "0c1cdaa01b1e5396ded6175121c1ebd9c7c2534e80d265d61421388d08342a2f"
+    },
+    {
+      "fixtureId": "synthetic-related-test-contract-v1",
+      "truthDigest": "979f46f9a2359d8aa34468ea8581fd2b3aac02e87da059690de6f06f03b2808a"
+    }
+  ],
+  "ownerApproval": {
+    "basis": "Human Owner authorization in CODEGRAPH_PHASE_A_LOCAL_OLLAMA_LIVE_BENCHMARK task instruction",
+    "truthReapprovalRequired": false
+  }
+}

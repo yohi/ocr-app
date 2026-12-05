@@ -201,8 +201,55 @@ export async function prepareSyntheticFixtures({ destination } = {}) {
     pinnedManifest.manifestDigest !== generated.manifestDigest ||
     JSON.stringify(pinnedManifest.manifest) !== JSON.stringify(generated.manifest)
   ) throw new Error('SYNTHETIC_FIXTURE_MANIFEST_MISMATCH');
-  preparedFixtureSets.set(generated.fixtures, generated.manifestDigest);
+  preparedFixtureSets.set(generated.fixtures, {
+    manifestDigest: generated.manifestDigest,
+    truthDigests: new Map(generated.manifest.fixtures.map(item => [item.fixtureId, item.truthDigest])),
+  });
   return generated;
+}
+
+export function applyOwnerConfirmedTruth({ fixtures, fixtureManifestDigest, approval } = {}) {
+  const prepared = preparedFixtureSets.get(fixtures);
+  const keys = approval && typeof approval === 'object' ? Object.keys(approval).sort() : [];
+  const truthDigests = Array.isArray(approval?.fixtureTruthDigests)
+    ? approval.fixtureTruthDigests
+    : [];
+  const approvalIds = new Set();
+  let valid = Boolean(
+    prepared &&
+    prepared.manifestDigest === fixtureManifestDigest &&
+    approval?.schemaVersion === 1 &&
+    approval?.task === 'CODEGRAPH_PHASE_A_LOCAL_OLLAMA_LIVE_BENCHMARK' &&
+    approval?.scope === 'benchmark-scoring-only; this record is not model-execution authorization' &&
+    approval?.fixtureManifestDigest === fixtureManifestDigest &&
+    fixtures.length === 8 &&
+    keys.join(',') === 'fixtureManifestDigest,fixtureTruthDigests,ownerApproval,schemaVersion,scope,task' &&
+    approval?.ownerApproval &&
+    Object.keys(approval.ownerApproval).sort().join(',') === 'basis,truthReapprovalRequired' &&
+    approval.ownerApproval.basis === 'Human Owner authorization in CODEGRAPH_PHASE_A_LOCAL_OLLAMA_LIVE_BENCHMARK task instruction' &&
+    approval.ownerApproval.truthReapprovalRequired === false &&
+    truthDigests.length === 8,
+  );
+  for (const item of truthDigests) {
+    if (
+      !item ||
+      Object.keys(item).sort().join(',') !== 'fixtureId,truthDigest' ||
+      typeof item.fixtureId !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(item.truthDigest ?? '') ||
+      approvalIds.has(item.fixtureId) ||
+      prepared?.truthDigests.get(item.fixtureId) !== item.truthDigest
+    ) valid = false;
+    else approvalIds.add(item.fixtureId);
+  }
+  if (!valid || fixtures.some(fixture => !approvalIds.has(fixture.fixtureId))) {
+    throw new Error('BENCHMARK_TRUTH_APPROVAL_INVALID');
+  }
+  const approvedFixtures = Object.freeze(fixtures.map(fixture => Object.freeze({
+    ...fixture,
+    truth: deepFreeze({ ...fixture.truth, reviewStatus: 'owner-confirmed' }),
+  })));
+  preparedFixtureSets.set(approvedFixtures, prepared);
+  return approvedFixtures;
 }
 
 export function verifyBenchmarkAuthorization() {
@@ -323,7 +370,7 @@ export async function runControlledBenchmark({
 } = {}) {
   if (
     !Array.isArray(fixtures) ||
-    preparedFixtureSets.get(fixtures) !== fixtureManifestDigest ||
+    preparedFixtureSets.get(fixtures)?.manifestDigest !== fixtureManifestDigest ||
     !/^[0-9a-f]{64}$/.test(fixtureManifestDigest ?? '') ||
     typeof modelId !== 'string' ||
     modelId !== 'NOT_APPROVED' ||

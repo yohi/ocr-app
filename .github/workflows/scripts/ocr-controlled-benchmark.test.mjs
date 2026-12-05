@@ -263,3 +263,236 @@ test('controlled runner uses mock adapters only and retains planned failed and u
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('owner-confirmed truth is projected without changing fixture truth or manifest identity', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ocr-benchmark-owner-truth-'));
+  try {
+    const prepared = await prepareSyntheticFixtures({ destination: root });
+    const { applyOwnerConfirmedTruth } = await import('./ocr-controlled-benchmark.mjs');
+    assert.equal(typeof applyOwnerConfirmedTruth, 'function');
+    const approval = JSON.parse(await readFile(
+      new URL('../../../fixtures/ocr-codegraph-benchmark/owner-confirmed-truth.json', import.meta.url),
+      'utf8',
+    ));
+
+    const approved = applyOwnerConfirmedTruth({
+      fixtures: prepared.fixtures,
+      fixtureManifestDigest: prepared.manifestDigest,
+      approval,
+    });
+
+    assert.equal(prepared.manifestDigest, 'ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d');
+    assert.equal(approved.length, 8);
+    assert.ok(approved.every(fixture => fixture.truth.reviewStatus === 'owner-confirmed'));
+    assert.ok(prepared.fixtures.every(fixture => fixture.truth.reviewStatus === 'pending-owner-confirmation'));
+    assert.deepEqual(
+      approved.map(fixture => fixture.truth.findings),
+      prepared.fixtures.map(fixture => fixture.truth.findings),
+    );
+    const result = await runControlledBenchmark({
+      fixtures: approved,
+      fixtureManifestDigest: prepared.manifestDigest,
+      modelId: 'NOT_APPROVED',
+      adapter: createMockBenchmarkAdapter(),
+      repeats: 1,
+    });
+    assert.equal(result.summary.methods.baseline.truthReview.ownerConfirmedFixtures, 8);
+    assert.equal(result.summary.methods.candidate.truthReview.ownerConfirmedFixtures, 8);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('owner-confirmed truth rejects a changed or incomplete fixture identity', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ocr-benchmark-owner-truth-invalid-'));
+  try {
+    const prepared = await prepareSyntheticFixtures({ destination: root });
+    const { applyOwnerConfirmedTruth } = await import('./ocr-controlled-benchmark.mjs');
+    assert.equal(typeof applyOwnerConfirmedTruth, 'function');
+
+    assert.throws(() => applyOwnerConfirmedTruth({
+      fixtures: prepared.fixtures,
+      fixtureManifestDigest: prepared.manifestDigest,
+      approval: {
+        schemaVersion: 1,
+        task: 'CODEGRAPH_PHASE_A_LOCAL_OLLAMA_LIVE_BENCHMARK',
+        fixtureManifestDigest: '0'.repeat(64),
+        fixtureTruthDigests: [],
+      },
+    }), /BENCHMARK_TRUTH_APPROVAL_INVALID/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('local Ollama adapter binds the pinned identity and enforces one bounded structured call', async () => {
+  const { createOllamaBenchmarkAdapter } = await import('./ocr-benchmark-ollama.mjs');
+  assert.equal(typeof createOllamaBenchmarkAdapter, 'function');
+
+  const calls = [];
+  const adapter = createOllamaBenchmarkAdapter({
+    transport: {
+      endpoint: 'http://127.0.0.1:11434',
+      modelDigest: async () => 'c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb',
+      countInputTokens: async () => 23,
+      chat: async request => {
+        calls.push(request);
+        return {
+          model: 'gemma4:e4b',
+          done: true,
+          message: {
+            role: 'assistant',
+            content: JSON.stringify({
+              schema_version: '1.0',
+              mode: 'review',
+              status: 'success',
+              coverage: 1,
+              findings: [],
+              message: '',
+            }),
+          },
+          prompt_eval_count: 23,
+          eval_count: 7,
+          total_duration: 1000000,
+          load_duration: 100,
+          prompt_eval_duration: 200,
+          eval_duration: 300,
+        };
+      },
+    },
+  });
+
+  const result = await adapter.review({
+    prompt: 'Review only this synthetic patch.',
+    allowedPaths: ['src/example.js'],
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'gemma4:e4b');
+  assert.equal(calls[0].stream, false);
+  assert.equal(calls[0].think, false);
+  assert.equal(calls[0].options.num_predict, 4000);
+  assert.ok(calls[0].format);
+  assert.equal(result.actualModelId, 'gemma4:e4b');
+  assert.equal(result.modelDigest, 'c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb');
+  assert.equal(result.inputTokens, 23);
+  assert.equal(result.outputTokens, 7);
+  assert.equal(result.retries, 0);
+  assert.equal(result.findings.length, 0);
+});
+
+test('local Ollama adapter rejects non-loopback destinations and oversized input before calling', async () => {
+  const { createOllamaBenchmarkAdapter } = await import('./ocr-benchmark-ollama.mjs');
+  assert.equal(typeof createOllamaBenchmarkAdapter, 'function');
+  let calls = 0;
+  const transport = {
+    endpoint: 'http://127.0.0.1:11434',
+    isolated: true,
+    modelDigest: async () => 'c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb',
+    countInputTokens: async () => 12,
+    chat: async () => { calls += 1; throw new Error('unexpected model call'); },
+  };
+  const adapter = createOllamaBenchmarkAdapter({ transport });
+  await assert.rejects(
+    adapter.review({ prompt: 'x'.repeat(60_001), allowedPaths: ['src/example.js'] }),
+    /BENCHMARK_PROMPT_BYTE_BUDGET_EXCEEDED/,
+  );
+  assert.equal(calls, 0);
+
+  assert.throws(() => createOllamaBenchmarkAdapter({
+    transport: { ...transport, endpoint: 'http://ollama.example:11434' },
+  }), /BENCHMARK_OLLAMA_DESTINATION_INVALID/);
+});
+
+test('local Ollama adapter requires exact full-request token counting before any call', async () => {
+  const { createOllamaBenchmarkAdapter } = await import('./ocr-benchmark-ollama.mjs');
+  let calls = 0;
+  let countedRequest;
+  const adapter = createOllamaBenchmarkAdapter({
+    transport: {
+      endpoint: 'http://127.0.0.1:11434',
+      isolated: true,
+      modelDigest: async () => 'c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb',
+      countInputTokens: async request => {
+        countedRequest = request;
+        return 16_001;
+      },
+      chat: async () => { calls += 1; },
+    },
+  });
+
+  await assert.rejects(
+    adapter.review({ prompt: 'short prompt', allowedPaths: ['src/example.js'] }),
+    /BENCHMARK_INPUT_TOKEN_BUDGET_EXCEEDED/,
+  );
+  assert.equal(calls, 0);
+  assert.equal(countedRequest.messages.length, 2);
+  assert.ok(countedRequest.messages[0].content.includes('Review synthetic source changes only.'));
+  assert.ok(countedRequest.format);
+});
+
+test('local Ollama adapter does not retry transport failures and rejects model digest drift', async () => {
+  const { createOllamaBenchmarkAdapter } = await import('./ocr-benchmark-ollama.mjs');
+  assert.equal(typeof createOllamaBenchmarkAdapter, 'function');
+  let calls = 0;
+  const adapter = createOllamaBenchmarkAdapter({
+    transport: {
+      endpoint: 'http://127.0.0.1:11434',
+      isolated: true,
+      modelDigest: async () => 'c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb',
+      countInputTokens: async () => 12,
+      chat: async () => {
+        calls += 1;
+        throw new Error('transport failure');
+      },
+    },
+  });
+
+  await assert.rejects(
+    adapter.review({ prompt: 'bounded prompt', allowedPaths: ['src/example.js'] }),
+    /transport failure/,
+  );
+  assert.equal(calls, 1);
+
+  let identityChecks = 0;
+  calls = 0;
+  const changedModelAdapter = createOllamaBenchmarkAdapter({
+    transport: {
+      endpoint: 'http://127.0.0.1:11434',
+      isolated: true,
+      modelDigest: async () => {
+        identityChecks += 1;
+        return identityChecks === 1
+          ? 'c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb'
+          : '0'.repeat(64);
+      },
+      countInputTokens: async () => 12,
+      chat: async () => {
+        calls += 1;
+        return {
+          model: 'gemma4:e4b',
+          done: true,
+          message: {
+            role: 'assistant',
+            content: JSON.stringify({
+              schema_version: '1.0',
+              mode: 'review',
+              status: 'success',
+              coverage: 1,
+              findings: [],
+              message: '',
+            }),
+          },
+          prompt_eval_count: 10,
+          eval_count: 2,
+        };
+      },
+    },
+  });
+  await assert.rejects(
+    changedModelAdapter.review({ prompt: 'bounded prompt', allowedPaths: ['src/example.js'] }),
+    /BENCHMARK_MODEL_IDENTITY_MISMATCH/,
+  );
+  assert.equal(calls, 1);
+  assert.equal(identityChecks, 2);
+});

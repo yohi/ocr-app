@@ -897,7 +897,7 @@ test('unmatchable findings wait for human adjudication and suppress that run sco
 
 test('the eight synthetic fixtures expose reviewable proposed truth without claiming Owner confirmation', () => {
   const fixtures = readdirSync(fixturesDirectory)
-    .filter(name => name.endsWith('.json'))
+    .filter(name => /^\d{2}-.+\.json$/.test(name))
     .sort()
     .map(name => JSON.parse(readFileSync(path.join(fixturesDirectory, name), 'utf8')));
   const scenarios = new Set(fixtures.map(fixture => fixture.scenario));
@@ -946,7 +946,7 @@ test('a fixture requiring related context is invalid when that context is empty'
 
 test('the proposed fixture pack is directly consumable but stays unscored until Owner confirmation', async () => {
   const fixtures = readdirSync(fixturesDirectory)
-    .filter(name => name.endsWith('.json'))
+    .filter(name => /^\d{2}-.+\.json$/.test(name))
     .sort()
     .map(name => JSON.parse(readFileSync(path.join(fixturesDirectory, name), 'utf8')));
   const result = await summarizeBenchmark({ truth: fixtures, runs: [] });
