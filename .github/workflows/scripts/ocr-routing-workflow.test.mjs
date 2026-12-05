@@ -97,7 +97,9 @@ test('Legacy engine consumes a validated compiler plan without Phase A evidence 
   assert.match(host, /batches: compiledPlan\.batches/);
   assert.match(host, /prompt: batch\.prompt/);
   assert.match(host, /onAttemptReceipt: recordAttempt/);
-  assert.doesNotMatch(host, /phaseAAttempt|authorizePhaseAAttempt|onPhaseAAttemptReceipt|evidence:\s*evidenceRecords/);
+  assert.match(host, /const phaseAAttempt = phaseACompilation\.actualMode === 'codegraph'/);
+  assert.match(host, /\.\.\.\(phaseAAttempt\s*\?\s*\{\s*phaseAAttempt,\s*onPhaseAAttemptReceipt: recordAttempt\s*\}/);
+  assert.match(host, /:\s*\{\s*onAttemptReceipt: recordAttempt\s*\}/);
   assert.doesNotMatch(host, /Single-batch fallback|fallbackBatches|evidenceByBatch|buildPrompt\(/);
   assert.match(host, /REVIEW_EXECUTION_FAILED/);
 });
@@ -120,6 +122,40 @@ test('CodeGraph mode defaults off, skips sandbox work when disabled, and preserv
   assert.match(condition('Run Antigravity review host'), /steps\.phase-a-config\.outcome == 'success'/);
   assert.match(condition('Run Antigravity review host'), /phase-a-config\.outputs\.mode == 'off'/);
   assert.match(condition('Run Antigravity review host'), /structural-context\.outputs\.cleanup_safe == 'true'/);
+});
+
+test('workflow compiles only the Phase A helper projection and binds each evidence prompt to its batch', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /preparePhaseACompilation/);
+  assert.match(host, /requestedMode:\s*process\.env\.OCR_CODEGRAPH_PHASE_A_MODE/);
+  assert.match(host, /routingMode:\s*mode/);
+  assert.match(host, /routingAuthorized:\s*process\.env\.ROUTING_START_AUTHORIZED === 'true'/);
+  assert.match(host, /evidence:\s*phaseACompilation\.evidence/);
+  assert.match(host, /phaseACompilation\.actualMode === 'codegraph'/);
+  assert.match(host, /batchId:\s*batch\.id/);
+  assert.match(host, /prompt:\s*batch\.prompt/);
+  assert.match(host, /promptSha256:\s*batch\.promptSha256/);
+  assert.doesNotMatch(host, /evidence:\s*structural\.evidenceRecords/);
+});
+
+test('workflow downgrades only ordinary analysis unavailability and emits bounded Phase A telemetry', () => {
+  const host = step('Run Antigravity review host');
+  const build = step('Build trusted CodeGraph sandbox image');
+  const structural = step('Prepare CodeGraph structural context');
+  assert.match(build, /id: codegraph-image/);
+  assert.match(structural, /steps\.codegraph-image\.outputs\.available == 'true'/);
+  assert.match(condition('Gate model host on CodeGraph cleanup'), /steps\.codegraph-image\.outputs\.available == 'true'/);
+  assert.match(condition('Run Antigravity review host'), /steps\.codegraph-image\.outputs\.available != 'true'/);
+  assert.match(host, /OCR_CODEGRAPH_IMAGE_REASON/);
+  assert.match(host, /OCR_PHASE_A/);
+  assert.match(host, /accepted=/);
+  assert.match(host, /dropped=/);
+  assert.match(host, /prompt_bytes=/);
+  assert.match(host, /elapsed_ms=/);
+  assert.match(host, /compiledPlan\.diagnostics/);
+  assert.match(host, /accepted=\$\{acceptedEvidenceCount\}/);
+  assert.match(host, /dropped=\$\{droppedEvidenceCount\}/);
+  assert.doesNotMatch(host, /console\.(?:log|error)\([^)]*(?:batch\.prompt\b|evidenceRecords|source\.content)/i);
 });
 
 test('Host step logs the model used by every attempt', () => {
