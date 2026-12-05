@@ -100,6 +100,7 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
   const batches = setup();
   const capturedInputs = [];
   const receipts = [];
+  const routingResults = [];
   const fakeResult = JSON.stringify({
     schema_version: '1.0',
     mode: 'review',
@@ -108,39 +109,124 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
     findings: [],
     message: '',
   });
+  const expectedBinding = {
+    workflowRunId: '123',
+    runAttempt: 1,
+    headSha: snapshots.headSha,
+    mode: 'enforce',
+    decisionLlmEnabled: false,
+  };
+  const decision = {
+    schema_version: '1',
+    effective_mode: 'enforce',
+    decision_llm_enabled: false,
+    head_sha: snapshots.headSha,
+    workflow_run_id: '123',
+    run_attempt: 1,
+    classification_status: 'unclassified_code',
+    risk_floor: 'deep',
+    reviewable_file_count: paths.length,
+    proposed_strategy: 'deep',
+    selected_strategy: 'deep',
+    route_source: 'deterministic_fallback',
+    decision_status: 'unavailable',
+    egress_status: 'denied',
+    observer_status: 'not_started',
+    decision_latency_ms: null,
+    decision_api_cost: null,
+    policy_version: 'v1',
+    feature_schema_version: '3',
+    decision_state_version: '1',
+    model_catalog_version: 'v1',
+  };
   const result = await runBatchedReview({
     context,
     batches,
     prNumber: PR_NUMBER,
     onExecutionReceipt: receipt => receipts.push(receipt),
-    invokeBatch: async (batch, _index, { recordAttempt }) => runRoutingReview({
-      env: { DECISION_ROUTING_MODE: 'off', ANTIGRAVITY_FALLBACK_MODEL: '' },
+    invokeBatch: async (batch, _index, { recordAttempt }) => {
+      const phaseGateResults = [];
+      const routed = await runRoutingReview({
+      env: {
+        DECISION_ROUTING_MODE: 'enforce',
+        OCR_CODEGRAPH_PHASE_A_MODE: 'enabled',
+        RUNNER_TEMP: '/tmp/run',
+      },
       context,
       prompt: batch.prompt,
       phaseAAttempt: phaseAAttempt(batch),
-      authorizePhaseAAttempt: async attempt => {
-        assert.equal(attempt.batchId, batch.id);
-        assert.equal(attempt.prompt, batch.prompt);
-        assert.equal(attempt.promptBytes, batch.promptBytes);
-        assert.equal(attempt.promptSha256, batch.promptSha256);
-        return true;
-      },
       onPhaseAAttemptReceipt: recordAttempt,
       cwd: '/tmp/review',
-      model: 'offline-mock',
       maxRetries: 0,
+      expectedBinding,
+      repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
+      readRoute: async () => ({
+        selected_model_id: 'certified-primary',
+        selected_strategy: 'deep',
+        fallback_models: ['certified-fallback'],
+        reviewable_file_count: paths.length,
+        status: 'prepared',
+      }),
+      readDecision: async () => decision,
+      readExecutionContext: async () => ({
+        binding: expectedBinding,
+        repo_identity: { repoId: 1, fullName: 'owner/repo', headSha: snapshots.headSha },
+      }),
+      revalidateExecutionContext: async () => ({
+        certifiedBundle: {
+          catalog: {},
+          evidence: { certification_refs: [], cli_available_models: ['certified-primary', 'certified-fallback'] },
+        },
+      }),
+      fetchCurrentAuthorization: async () => ({ registry: {}, operationalDossiers: {} }),
+      evaluateStartup: () => ({ authorized: true }),
+      resolveModels: () => ({
+        primaryModelId: 'certified-primary',
+        allowedFallbackModels: ['certified-fallback'],
+      }),
+      readInstalledCliIdentity: async () => ({
+        binarySha256: '0'.repeat(64),
+        resolvedPath: '/attested/bin/agy',
+      }),
+      trustedInputs: {
+        sourceManifestSha256: 'c'.repeat(64),
+        catalog: {
+          models: [
+            { model_id: 'certified-primary', certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: ['certified-fallback'] },
+            { model_id: 'certified-fallback', certification_status: 'certified', capability_tier: 'deep' },
+          ],
+        },
+      },
+      createRecorder: async () => ({
+        onAttemptEvent: () => {},
+        runAttemptId: 'a'.repeat(32),
+        seal: () => {},
+      }),
       runHost: options => runHost({
         ...options,
+        authorizePhaseAAttempt: async candidate => {
+          const allowed = await options.authorizePhaseAAttempt(candidate);
+          phaseGateResults.push({ allowed, candidate });
+          return allowed;
+        },
         spawn: () => {
           const child = mockedChild(fakeResult);
           capturedInputs.push(child);
           return child;
         },
       }),
-    }),
+      });
+      routingResults.push({ routed, phaseGateResults });
+      return routed;
+    },
   });
 
-  assert.equal(result.status, 'success');
+  assert.equal(result.status, 'success', JSON.stringify({ result, routingResults }));
+  assert.equal(routingResults.length, batches.length);
+  assert.ok(routingResults.every(({ routed, phaseGateResults }) =>
+    routed.status === 'success' &&
+    phaseGateResults.length === 1 &&
+    phaseGateResults[0].allowed));
   assert.equal(result.coverage, 1);
   assert.equal(validateReviewResult({
     expectedReviewableFiles: paths.length,
@@ -159,7 +245,7 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
       batchId: batch.id,
       recordIds: batch.recordIds,
       promptSha256: batch.promptSha256,
-      attempts: [{ attemptIndex: 1, modelId: 'offline-mock', status: 'success' }],
+      attempts: [{ attemptIndex: 1, modelId: 'certified-primary', status: 'success' }],
       status: 'success',
     });
   }

@@ -4,7 +4,8 @@ import { readInstalledCliIdentity as defaultReadInstalledCliIdentity } from './l
 import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from './routing-execution-context.mjs';
 import { assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
 import { validateRoutingDecisionRecord } from './ocr-routing-audit.mjs';
-import { authorizePhaseAAttempt as denyPhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
+import { authorizePhaseAAttempt as authorizePhaseAAttemptThroughRoute } from './ocr-phase-a-attempt-gate.mjs';
+import { resolvePhaseAMode } from './ocr-phase-a-config.mjs';
 import { terminalModelDenialReason, probeTerminalModelAvailability, writeTerminalAuthorization } from './terminal-model-authorization.mjs';
 import { normalizeAntigravityModel } from './antigravity-host.mjs';
 
@@ -50,7 +51,7 @@ export async function runRoutingReview({
   repoIdentity,
   expectedBinding,
   phaseAAttempt,
-  authorizePhaseAAttempt = denyPhaseAAttempt,
+  authorizePhaseAAttempt: _untrustedPhaseAAuthorizer,
   onPhaseAAttemptReceipt,
   now = () => new Date().toISOString(),
   ...hostOptions
@@ -69,7 +70,7 @@ export async function runRoutingReview({
     prompt,
     onProgress,
     ...(phaseAAttempt !== undefined
-      ? { phaseAAttempt, authorizePhaseAAttempt, onPhaseAAttemptReceipt }
+      ? { phaseAAttempt, onPhaseAAttemptReceipt }
       : {}),
   };
   if (mode === 'off' && !globalOptIn) return host(legacy);
@@ -171,7 +172,32 @@ export async function runRoutingReview({
       }
     };
     const runAuthorizedHost = async options => {
-      const result = await host({ ...options, authorizeBeforeSpawn });
+      let phaseRouteAuthorizationDenied = false;
+      const authorizePhaseAAttempt = phaseAAttempt === undefined
+        ? undefined
+        : candidate => authorizePhaseAAttemptThroughRoute(candidate, {
+          requestedMode: resolvePhaseAMode(env?.OCR_CODEGRAPH_PHASE_A_MODE).mode,
+          routeMode: mode,
+          expectedBinding,
+          repoIdentity,
+          snapshots: phaseAAttempt.snapshots,
+          sourceManifestSha256: trustedInputs?.sourceManifestSha256,
+          phaseAAttempt,
+          route,
+          authorizeBeforeSpawn: async modelId => {
+            const authorized = await authorizeBeforeSpawn(modelId);
+            if (!authorized) phaseRouteAuthorizationDenied = true;
+            return authorized;
+          },
+        });
+      let result = await host({
+        ...options,
+        authorizeBeforeSpawn,
+        ...(authorizePhaseAAttempt ? { authorizePhaseAAttempt } : {}),
+      });
+      if (phaseRouteAuthorizationDenied && result?.message === 'PHASE_A_ATTEMPT_DENIED') {
+        result = { ...result, message: 'ROUTING_ACTIVATION_DENIED' };
+      }
       if (result?.status === 'failed' && ['ROUTING_ACTIVATION_DENIED', 'ROUTING_AUTHORITY_UNAVAILABLE'].includes(result.message)) {
         if (writeOutput) await writeOutput('ROUTE_GUARD_FAILED=true');
       }
