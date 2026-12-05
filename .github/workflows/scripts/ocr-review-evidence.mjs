@@ -464,13 +464,52 @@ function makeDeniedEvidence(item, reason) {
   return { kind, reason };
 }
 
-function matchesLegacySymbol(item, legacyScope) {
-  return Array.isArray(legacyScope?.symbols) && legacyScope.symbols.some(symbol =>
+function containsSymbolToken(content, name) {
+  return typeof content === 'string' &&
+    content.split(/[^A-Za-z0-9_$#.-]+/).includes(name);
+}
+
+function matchesLegacySymbol(item, {
+  legacyScope,
+  verifiedSelection,
+  changeRecords,
+  snapshots,
+} = {}) {
+  if (
+    !Array.isArray(changeRecords) ||
+    verifiedSelection?.complete !== true ||
+    !Array.isArray(verifiedSelection.reviewableFiles) ||
+    !Array.isArray(verifiedSelection.excludedFiles) ||
+    !verifiedSelection.reviewableFiles.some(file => file?.path === item.location.path) ||
+    verifiedSelection.excludedFiles.some(file => file?.path === item.location.path) ||
+    !Array.isArray(legacyScope?.reviewable_files) ||
+    !Array.isArray(legacyScope?.excluded_files) ||
+    !legacyScope.reviewable_files.some(file => file?.path === item.location.path) ||
+    legacyScope.excluded_files.some(file => file?.path === item.location.path)
+  ) return false;
+  const expectedSha = item.snapshot.side === 'head'
+    ? snapshots?.headSha
+    : snapshots?.mergeBaseSha;
+  if (item.snapshot.commitSha.toLowerCase() !== String(expectedSha ?? '').toLowerCase()) return false;
+
+  const matchingSymbols = legacyScope.symbols?.filter(symbol =>
     symbol &&
+    (symbol.side === undefined || symbol.side === item.snapshot.side) &&
     symbol.path === item.location.path &&
     symbol.startLine === item.location.startLine &&
     symbol.endLine === item.location.endLine &&
-    symbol.name === item.symbol.name);
+    symbol.name === item.symbol.name) ?? [];
+  if (matchingSymbols.length !== 1) return false;
+
+  return changeRecords.some(record =>
+    record &&
+    record.side === item.snapshot.side &&
+    record.path === item.location.path &&
+    ['add', 'delete'].includes(record.kind) &&
+    Number.isSafeInteger(record.line) &&
+    record.line >= item.location.startLine &&
+    record.line <= item.location.endLine &&
+    containsSymbolToken(record.content, item.symbol.name));
 }
 
 function isNormalizedSymbol(item) {
@@ -501,7 +540,14 @@ function isNormalizedSymbol(item) {
   return true;
 }
 
-export function projectAuthorizedEvidence({ evidence, legacyScope, mode } = {}) {
+export function projectAuthorizedEvidence({
+  evidence,
+  legacyScope,
+  verifiedSelection,
+  changeRecords,
+  snapshots,
+  mode,
+} = {}) {
   const items = Array.isArray(evidence) ? evidence : [];
   if (mode === 'offline') {
     let matches = false;
@@ -532,7 +578,12 @@ export function projectAuthorizedEvidence({ evidence, legacyScope, mode } = {}) 
   for (const item of items) {
     if (
       isNormalizedSymbol(item) &&
-      matchesLegacySymbol(item, legacyScope)
+      matchesLegacySymbol(item, {
+        legacyScope,
+        verifiedSelection,
+        changeRecords,
+        snapshots,
+      })
     ) {
       projected.push({
         kind: 'symbol',

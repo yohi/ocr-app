@@ -32,7 +32,7 @@ function makeContext() {
   const diffA = makeDiff('src/a.js', 'old-a', 'new-a');
   const diffB = makeDiff('src/b.js', 'old-b', 'new-b');
   const fallbackDiff = `${diffA}\n${diffB}`;
-  const records = extractChangeRecords({ diff: fallbackDiff, snapshots }).records;
+  const records = [...extractChangeRecords({ diff: fallbackDiff, snapshots }).records];
   const reviewableFiles = [
     { path: 'src/a.js', status: 'modified' },
     { path: 'src/b.js', status: 'modified' },
@@ -89,7 +89,7 @@ function makeContext() {
 }
 
 function contextForDiff(diff, paths) {
-  const records = extractChangeRecords({ diff, snapshots }).records;
+  const records = [...extractChangeRecords({ diff, snapshots }).records];
   const reviewableFiles = paths.map(path => ({ path, status: 'modified' }));
   const rules = { schema_version: '1', groups: [] };
   return {
@@ -142,14 +142,46 @@ const allowedSymbol = (
 });
 
 function authorizeSymbols(context, evidence) {
-  context.legacyContext.symbols = evidence
+  const symbols = evidence
     .filter(item => item?.kind === 'symbol')
     .map(item => ({
+      side: item.snapshot.side,
       path: item.location.path,
       startLine: item.location.startLine,
       endLine: item.location.endLine,
       name: item.symbol.name,
     }));
+  context.legacyContext.symbols = [
+    ...new Map(symbols.map(symbol => [
+      `${symbol.side}\0${symbol.path}\0${symbol.startLine}\0${symbol.endLine}\0${symbol.name}`,
+      symbol,
+    ])).values(),
+  ];
+  const namesByPath = new Map();
+  for (const item of evidence) {
+    if (item?.kind !== 'symbol') continue;
+    const names = namesByPath.get(item.location.path) ?? [];
+    if (!names.includes(item.symbol.name)) names.push(item.symbol.name);
+    namesByPath.set(item.location.path, names);
+  }
+  const updateDiff = diff => diff.split(/(?=^diff --git )/m).map(section => {
+    const path = [...namesByPath.keys()].find(candidate =>
+      section.startsWith(`diff --git a/${candidate} b/${candidate}\n`));
+    if (!path) return section;
+    return section.replace(/^\+(?!\+).+$/m, `+${namesByPath.get(path).join(' ')}`);
+  }).join('');
+  const updatedDiff = updateDiff(context.legacyContext.diff);
+  context.legacyContext.diff = updatedDiff;
+  context.internalContext.fallbackDiff = updatedDiff;
+  const updatedRecords = extractChangeRecords({
+    diff: updatedDiff,
+    snapshots: context.internalContext.snapshots,
+  }).records;
+  context.internalContext.records.splice(
+    0,
+    context.internalContext.records.length,
+    ...updatedRecords,
+  );
   return context;
 }
 
@@ -715,7 +747,8 @@ test('batch plan validation rejects an offline fixture plan on the real-only pat
 test('real evidence is snapshot-bound and projected only when its symbol matches legacy scope', {
   skip: !hasCompilerApi,
 }, () => {
-  const { context } = makeContext();
+  const diff = makeDiff('src/a.js', 'oldA', 'function changedA() {}');
+  const context = contextForDiff(diff, ['src/a.js']);
   const authorized = allowedSymbol('src/a.js', 'changedA');
   authorizeSymbols(context, [authorized]);
   const limits = { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 };
@@ -755,6 +788,42 @@ test('real evidence is snapshot-bound and projected only when its symbol matches
     prNumber: 42,
   });
   assert.deepEqual(unapprovedResult.batches[0].dto.evidence, []);
+
+  const unchangedLine = allowedSymbol('src/a.js', 'changedA', 3, 3);
+  authorizeSymbols(context, [unchangedLine]);
+  const unchangedResult = compiler.compileReviewBatches({
+    context,
+    evidence: [unchangedLine],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(unchangedResult.batches[0].dto.evidence, []);
+
+  const ambiguous = { ...authorized };
+  authorizeSymbols(context, [authorized]);
+  context.legacyContext.symbols.push({ ...context.legacyContext.symbols[0] });
+  const ambiguousResult = compiler.compileReviewBatches({
+    context,
+    evidence: [authorized],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(ambiguousResult.batches[0].dto.evidence, []);
+
+  const excluded = allowedSymbol('src/excluded.js', 'changedA');
+  context.internalContext.verifiedSelection.excludedFiles.push({
+    path: 'src/excluded.js',
+    status: 'modified',
+    exclude_reason: 'policy',
+  });
+  authorizeSymbols(context, [excluded]);
+  const excludedResult = compiler.compileReviewBatches({
+    context,
+    evidence: [excluded],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(excludedResult.batches[0].dto.evidence, []);
 });
 
 test('bare projected symbols are rejected at compiler ingress', {

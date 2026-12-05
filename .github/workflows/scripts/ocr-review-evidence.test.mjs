@@ -74,6 +74,25 @@ function makeRelationRecord(overrides = {}) {
   });
 }
 
+const changedScope = {
+  reviewable_files: [{ path: 'src/changed.js', status: 'modified' }],
+  excluded_files: [],
+  symbols: [{
+    side: 'head',
+    path: 'src/changed.js',
+    startLine: 4,
+    endLine: 8,
+    name: 'update',
+  }],
+};
+const changedRecords = [{
+  path: 'src/changed.js',
+  side: 'head',
+  line: 5,
+  kind: 'add',
+  content: '  update(value)',
+}];
+
 test('ocr-review-evidence exposes the Phase A evidence and egress interfaces', () => {
   for (const name of [
     'normalizeEvidence',
@@ -448,13 +467,13 @@ test('real evidence projection omits unapproved source and relation metadata', {
   const result = evidenceModule.projectAuthorizedEvidence({
     evidence: normalized.evidence,
     mode: 'real',
-    legacyScope: {
-      symbols: [{
-        path: 'src/changed.js',
-        startLine: 4,
-        endLine: 8,
-        name: 'update',
-      }],
+    snapshots,
+    changeRecords: changedRecords,
+    legacyScope: changedScope,
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: changedScope.reviewable_files,
+      excludedFiles: [],
     },
   });
 
@@ -468,6 +487,93 @@ test('real evidence projection omits unapproved source and relation metadata', {
   assert.equal(result.denied.length, 2);
   assert.ok(result.denied.every(item => item.reason === 'ADDITIONAL_EGRESS_NOT_APPROVED'));
   assert.doesNotMatch(JSON.stringify(result), /blobId|caller|line one|instruction/);
+});
+
+test('real evidence projection requires an exact changed-line binding within the verified scope', {
+  skip: !hasEvidenceApi,
+}, () => {
+  const normalized = evidenceModule.normalizeEvidence({ records: [makeRecord()], snapshots });
+  const verifiedSelection = {
+    complete: true,
+    reviewableFiles: changedScope.reviewable_files,
+    excludedFiles: [],
+  };
+  const cases = [
+    {
+      name: 'unreviewed path',
+      evidence: makeRecord({ location: { path: 'src/unreviewed.js', startLine: 4, endLine: 8 } }),
+      scope: changedScope,
+      records: changedRecords,
+    },
+    {
+      name: 'excluded path',
+      evidence: makeRecord(),
+      scope: { ...changedScope, excluded_files: [{ path: 'src/changed.js' }] },
+      records: changedRecords,
+    },
+    {
+      name: 'unchanged line',
+      evidence: makeRecord({ location: { path: 'src/changed.js', startLine: 9, endLine: 10 } }),
+      scope: changedScope,
+      records: changedRecords,
+    },
+    {
+      name: 'mismatched snapshot',
+      evidence: makeRecord({ snapshot: { side: 'head', commitSha: 'f'.repeat(40) } }),
+      scope: changedScope,
+      records: changedRecords,
+    },
+    {
+      name: 'ambiguous symbol scope',
+      evidence: makeRecord(),
+      scope: { ...changedScope, symbols: [...changedScope.symbols, ...changedScope.symbols] },
+      records: changedRecords,
+    },
+    {
+      name: 'symbol name is not present as a changed-line token',
+      evidence: makeRecord(),
+      scope: changedScope,
+      records: [{ ...changedRecords[0], content: '  updater(value)' }],
+    },
+  ];
+
+  for (const item of cases) {
+    const result = evidenceModule.projectAuthorizedEvidence({
+      evidence: normalized.evidence.map(record => ({
+        ...record,
+        ...(item.evidence.location?.path ? { location: item.evidence.location } : {}),
+        ...(item.evidence.snapshot ? { snapshot: item.evidence.snapshot } : {}),
+      })),
+      mode: 'real',
+      snapshots,
+      changeRecords: item.records,
+      legacyScope: item.scope,
+      verifiedSelection,
+    });
+    assert.deepEqual(result.evidence, [], item.name);
+    assert.equal(result.denied.length, 1, item.name);
+    assert.equal(result.denied[0].reason, 'ADDITIONAL_EGRESS_NOT_APPROVED', item.name);
+  }
+});
+
+test('real evidence projection cannot widen the canonical verified selection from Legacy scope', {
+  skip: !hasEvidenceApi,
+}, () => {
+  const normalized = evidenceModule.normalizeEvidence({ records: [makeRecord()], snapshots });
+  const result = evidenceModule.projectAuthorizedEvidence({
+    evidence: normalized.evidence,
+    mode: 'real',
+    snapshots,
+    changeRecords: changedRecords,
+    legacyScope: changedScope,
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: [],
+      excludedFiles: [{ path: 'src/changed.js', status: 'modified', exclude_reason: 'policy' }],
+    },
+  });
+  assert.deepEqual(result.evidence, []);
+  assert.equal(result.denied[0].reason, 'ADDITIONAL_EGRESS_NOT_APPROVED');
 });
 
 test('real evidence projection rejects unnormalized symbols and unapproved metadata', {

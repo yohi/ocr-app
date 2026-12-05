@@ -232,7 +232,13 @@ function normalizeProjectedEvidenceInput(evidence) {
   };
 }
 
-function normalizeEvidenceInput(evidence, { snapshots, legacyScope, evidenceMode = 'real' } = {}) {
+function normalizeEvidenceInput(evidence, {
+  snapshots,
+  legacyScope,
+  verifiedSelection,
+  changeRecords,
+  evidenceMode = 'real',
+} = {}) {
   if (!Array.isArray(evidence)) return { evidence: [], dropped: 1 };
   if (evidence.length === 0) return { evidence: [], dropped: 0 };
 
@@ -262,6 +268,9 @@ function normalizeEvidenceInput(evidence, { snapshots, legacyScope, evidenceMode
   const projected = projectAuthorizedEvidence({
     evidence: normalized.evidence,
     legacyScope,
+    verifiedSelection,
+    changeRecords,
+    snapshots,
     mode: 'real',
   });
   const safeProjection = normalizeProjectedEvidenceInput(projected.evidence);
@@ -375,6 +384,12 @@ export function buildModelReviewDTO({ context, batch } = {}) {
   const normalizedEvidence = normalizeEvidenceInput(batch?.evidence ?? [], {
     snapshots: parts.snapshots,
     legacyScope: parts.legacy,
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: parts.reviewableFiles,
+      excludedFiles: parts.excludedFiles,
+    },
+    changeRecords: parts.internal.records,
     evidenceMode: 'real',
   });
   return makeDTO({ parts, batch, evidence: normalizedEvidence.evidence });
@@ -633,6 +648,12 @@ function compileReviewBatchesInternal({
     const normalizedInputEvidence = normalizeEvidenceInput(evidence, {
       snapshots: parts.snapshots,
       legacyScope: parts.legacy,
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles: parts.reviewableFiles,
+        excludedFiles: parts.excludedFiles,
+      },
+      changeRecords: parts.internal.records,
       evidenceMode,
     });
     const reviewablePathSet = new Set(files);
@@ -801,6 +822,12 @@ export function validateBatchPlan({
     const authorizedEvidence = normalizeEvidenceInput(evidence, {
       snapshots: parts.snapshots,
       legacyScope: parts.legacy,
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles: parts.reviewableFiles,
+        excludedFiles: parts.excludedFiles,
+      },
+      changeRecords: parts.internal.records,
       evidenceMode: 'real',
     });
     const limits = normalizeLimits(rawLimits);
