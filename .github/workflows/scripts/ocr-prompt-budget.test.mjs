@@ -32,3 +32,18 @@ test('prompt at the exact limit passes and one over fails', () => {
   assert.equal(over.ok, false);
   assert.equal(over.reason, 'PROMPT_TOO_LARGE');
 });
+
+test('default 60,000-byte cap handles CJK and escaped JSON at exact boundaries', () => {
+  const exactCjk = '界'.repeat(20_000);
+  const overCjk = `${exactCjk}界`;
+  assert.equal(Buffer.byteLength(exactCjk, 'utf8'), DEFAULT_MAX_PROMPT_BYTES);
+  assert.equal(validatePromptBudget({ prompt: exactCjk }).ok, true);
+  assert.equal(validatePromptBudget({ prompt: overCjk }).ok, false);
+
+  const serialized = JSON.stringify({ diff: '<tag>\n"quoted"\t\\path' });
+  const exactJson = `${serialized}${'x'.repeat(DEFAULT_MAX_PROMPT_BYTES - Buffer.byteLength(serialized, 'utf8'))}`;
+  const overJson = `${exactJson}x`;
+  assert.equal(validatePromptBudget({ prompt: exactJson }).bytes, DEFAULT_MAX_PROMPT_BYTES);
+  assert.equal(validatePromptBudget({ prompt: exactJson }).ok, true);
+  assert.equal(validatePromptBudget({ prompt: overJson }).ok, false);
+});

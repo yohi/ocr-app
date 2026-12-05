@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { terminalModelDenialReason, terminalRevocationRef, probeTerminalModelAvailability,
   writeTerminalAuthorization, readTerminalAuthorization, independentTerminalForRoute } from './terminal-model-authorization.mjs';
 import * as terminalAuthorization from './terminal-model-authorization.mjs';
@@ -15,6 +16,41 @@ const binding = { workflowRunId: '123', runAttempt: 1, headSha: 'b'.repeat(40), 
 const route = { workflow_run_id: binding.workflowRunId, run_attempt: binding.runAttempt, head_sha: binding.headSha,
   effective_mode: 'off', decision_llm_enabled: true, terminal_model_id: model };
 const repoIdentity = { repo_id: 42, full_name: 'owner/repo' };
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function pinnedTerminalEvidence() {
+  const inventory = Buffer.from(JSON.stringify({
+    schema_version: '1', cli_version: '1.5.8', cli_binary_sha256: cliIdentity.binarySha256,
+    models: [model], observed_at: '2026-01-01T00:00:00.000Z', expires_at: '2027-01-01T00:00:00.000Z',
+  }));
+  const inventorySha256 = digest(inventory);
+  const certification = Buffer.from(JSON.stringify({
+    schema_version: '1', model_id: model, capability_tier: 'deep', catalog_version: 'catalog-v1',
+    issued_at: '2026-01-01T00:00:00.000Z', expires_at: '2027-01-01T00:00:00.000Z',
+    capability_evidence_sha256: 'c'.repeat(64), cli_evidence_sha256: inventorySha256,
+  }));
+  const certificationSha256 = digest(certification);
+  const evidenceFiles = new Map([
+    ['routing-evidence/inventory.json', inventory],
+    ['routing-evidence/certification.json', certification],
+  ]);
+  return {
+    catalog: { models: [{
+      model_id: model, capability_tier: 'deep', catalog_version: 'catalog-v1',
+      certification_status: 'certified', certification_reference: `sha256:${certificationSha256}`,
+    }] },
+    evidence: {
+      cli_available_models: [model], inventorySha256, cliBinarySha256: cliIdentity.binarySha256,
+      index: {
+        schema_version: '1',
+        certifications: [{ path: 'routing-evidence/certification.json', sha256: certificationSha256, approval_ref: 'CERT-1' }],
+        cli_inventory: { path: 'routing-evidence/inventory.json', sha256: inventorySha256, approval_ref: 'CLI-1' },
+      },
+      revokedRefs: [],
+      readEvidence: path => evidenceFiles.get(path),
+    },
+  };
+}
 
 test('uncertified terminal is independent, but explicit denial and unsafe IDs are not', () => {
   assert.equal(terminalModelDenialReason({ model, catalog, evidence }), null);
@@ -120,5 +156,21 @@ test('attempted terminal proof is kept only when any batch used it and revalidat
       attempts: [{ model, batch_index: 1, event: 'attempt_started' }], catalog,
       evidence: { ...evidence, revokedRefs: [terminalRevocationRef(model)] } }),
     { message: 'ROUTING_ACTIVATION_DENIED' });
+  } finally { rmSync(runTemp, { recursive: true, force: true }); }
+});
+
+test('attempted pinned terminal model does not require independent-terminal proof', () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-pinned-terminal-attempt-'));
+  const proofPath = join(runTemp, 'ocr-routing', 'terminal-authorization.json');
+  const pinned = pinnedTerminalEvidence();
+  const pinnedRoute = { ...route, selected_model_id: model, fallback_models: [] };
+  try {
+    mkdirSync(join(runTemp, 'ocr-routing'));
+    assert.equal(terminalAuthorization.readAttemptedTerminalAuthorization({
+      attempts: [{ model, batch_index: 1, event: 'attempt_started' }],
+      runTemp, binding, route: pinnedRoute, model, cliIdentity, repoIdentity,
+      ownerConfigurationExplicitlyConfigured: true, ...pinned,
+    }), null);
+    assert.equal(existsSync(proofPath), false);
   } finally { rmSync(runTemp, { recursive: true, force: true }); }
 });

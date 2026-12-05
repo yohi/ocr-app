@@ -4,6 +4,7 @@ import { readInstalledCliIdentity as defaultReadInstalledCliIdentity } from './l
 import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from './routing-execution-context.mjs';
 import { assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
 import { validateRoutingDecisionRecord } from './ocr-routing-audit.mjs';
+import { authorizePhaseAAttempt as denyPhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
 import { terminalModelDenialReason, probeTerminalModelAvailability, writeTerminalAuthorization } from './terminal-model-authorization.mjs';
 import { normalizeAntigravityModel } from './antigravity-host.mjs';
 
@@ -48,6 +49,9 @@ export async function runRoutingReview({
   trustedInputs,
   repoIdentity,
   expectedBinding,
+  phaseAAttempt,
+  authorizePhaseAAttempt = denyPhaseAAttempt,
+  onPhaseAAttemptReceipt,
   now = () => new Date().toISOString(),
   ...hostOptions
 }) {
@@ -56,7 +60,18 @@ export async function runRoutingReview({
   const globalOptIn = mode === 'off' && decisionLlmEnabled && hostOptions.mode !== 'thread';
   const appliedRoute = mode === 'enforce' || globalOptIn;
   const host = hostOptions.mode === 'thread' ? runThreadHost : runHost;
-  const legacy = { ...hostOptions, env, prompt, onProgress };
+  if (phaseAAttempt !== undefined && hostOptions.mode === 'thread') {
+    return failedResult('thread', 'PHASE_A_REVIEW_MODE_INVALID');
+  }
+  const legacy = {
+    ...hostOptions,
+    env,
+    prompt,
+    onProgress,
+    ...(phaseAAttempt !== undefined
+      ? { phaseAAttempt, authorizePhaseAAttempt, onPhaseAAttemptReceipt }
+      : {}),
+  };
   if (mode === 'off' && !globalOptIn) return host(legacy);
 
   try {

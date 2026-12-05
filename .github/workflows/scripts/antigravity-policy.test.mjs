@@ -71,7 +71,7 @@ test('pinned OCR package pattern accepts valid SemVer and rejects malformed vers
   assert.doesNotMatch('@alibaba-group/open-code-review@1.2.3-alpha.01', pinnedOcrPackagePattern);
 });
 
-test('workflow prepares trusted review context before the context-only host', () => {
+test('workflow compiles the trusted review context before invoking the context-only host', () => {
   const contextStep = stepRun('Prepare trusted review context');
   const validationStep = stepRun('Validate review result');
   const reviewStep = stepRun('Run Antigravity review host');
@@ -80,9 +80,10 @@ test('workflow prepares trusted review context before the context-only host', ()
   assert.match(validationStep, /RUNNER_TEMP.*ocr-review-context\.json/);
   assert.match(workflow, /OCR_PREVIEW_PATH: \$\{\{ runner\.temp \}\}\/ocr-preview\.json/);
   assert.match(workflow, /OCR_CONTEXT_PATH: \$\{\{ runner\.temp \}\}\/ocr-review-context\.json/);
-  assert.match(reviewStep, /ocr_review_context/);
-  assert.match(reviewStep, /Do not call tools, execute commands, read files, access URLs/);
-  assert.match(reviewStep, /evidence-backed/);
+  assert.match(reviewStep, /compileReviewBatches/);
+  assert.match(reviewStep, /validateBatchPlan/);
+  assert.match(reviewStep, /prompt: batch\.prompt/);
+  assert.doesNotMatch(reviewStep, /buildPrompt\(|ocr_review_context/);
   assert.doesNotMatch(reviewStep, /\/open-code-review-delegate/);
   assert.doesNotMatch(workflow, /Install trusted delegate skill/);
 });
@@ -167,14 +168,14 @@ test('workflow uses the trusted Markdown rule for selection and delegation', () 
   assert.match(workflow, /ocr delegate preview --format json/);
   assert.match(workflow, /OCR_RULE_PATH: \.\.\/self-repo\/\.github\/workflows\/config\/markdown-review-rules\.json/);
   assert.match(workflow, /prepare-ocr-review-context\.mjs/);
-  assert.match(workflow, /untrusted PR data/);
-  assert.match(workflow, /evidence-backed failures/);
+  assert.match(stepRun('Run Antigravity review host'), /compileReviewBatches/);
+  assert.match(stepRun('Run Antigravity review host'), /validateBatchPlan/);
 });
 
 test('workflow previews the checked out target repository and validates its result', () => {
   assert.match(workflow, /- name: Validate deterministic review selection\n[\s\S]*?working-directory: target-repo/);
   assert.match(workflow, /ocr delegate preview --format json/);
-  assert.match(workflow, /--rule \.\.\/self-repo\/\.github\/workflows\/config\/markdown-review-rules\.json/);
+  assert.match(workflow, /--rule "\$OCR_RULE_PATH"/);
   assert.match(workflow, /validate-ocr-result\.mjs/);
   assert.match(workflow, /- name: Validate review result/);
   assert.match(workflow, /OCR_EXPECTED_REVIEWABLE_FILES/);
@@ -214,7 +215,9 @@ test('enforce host call suppresses progress and check failure detail', () => {
 
 test('structural context is built by trusted workflow before the review host', () => {
   assert.match(workflow, /Prepare CodeGraph structural context/);
-  assert.match(workflow, /codegraph init/);
+  assert.match(workflow, /Build trusted CodeGraph sandbox image/);
+  assert.match(workflow, /docker build --pull=false/);
+  assert.doesNotMatch(workflow, /^\s*codegraph init target-repo/m);
   assert.match(workflow, /runBatchedReview/);
   assert.ok(workflow.indexOf('Prepare CodeGraph structural context') < workflow.indexOf('Run Antigravity review host'));
   const settingsMatch = workflow.match(/const settings = (\{[\s\S]*?\n\s*\});\n\s*fs\.writeFileSync/);
@@ -224,20 +227,35 @@ test('structural context is built by trusted workflow before the review host', (
   ]);
 });
 
-test('codegraph is installed from the pinned lockfile and degraded context is visible', () => {
+test('codegraph runs only from a trusted pinned sandbox image and degraded context is visible', () => {
+  const build = stepRun('Build trusted CodeGraph sandbox image');
   const step = stepRun('Prepare CodeGraph structural context');
-  assert.match(step, /npm ci --ignore-scripts --prefix self-repo\/\.github\/workflows/);
-  assert.match(step, /node_modules\/\.bin/);
+  const dockerfile = fs.readFileSync(new URL('../scripts/codegraph-sandbox.Dockerfile', import.meta.url), 'utf8');
+  assert.match(build, /docker build --pull=false[\s\\]*--file scripts\/codegraph-sandbox\.Dockerfile/);
+  assert.match(build, /docker image inspect/);
+  assert.match(dockerfile, /npm ci --ignore-scripts/);
+  assert.match(workflow, /OCR_INTERNAL_CONTEXT_PATH: \$\{\{ runner\.temp \}\}\/ocr-internal-context\.json/);
+  assert.match(workflow, /OCR_CODEGRAPH_IMAGE_ID: \$\{\{ env\.OCR_CODEGRAPH_IMAGE_ID \}\}/);
+  assert.doesNotMatch(step, /npm ci|codegraph init target-repo/);
   assert.match(step, /STRUCTURAL_CONTEXT_UNAVAILABLE/);
   const packageJson = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(packageJson.devDependencies['@colbymchenry/codegraph'], '1.6.7');
 });
 
-test('each batch receives its own structural evidence and a one-based batch index', () => {
+test('trusted sandbox image failure degrades to structural fallback without stopping review', () => {
+  const build = stepRun('Build trusted CodeGraph sandbox image');
+  assert.match(build, /if ! docker build --pull=false/);
+  assert.match(build, /STRUCTURAL_CONTEXT_UNAVAILABLE=true/);
+  assert.match(build, /available=false/);
+  assert.match(build, /exit 0/);
+});
+
+test('each Legacy compiled batch uses its prompt and keeps a one-based audit index without Phase A evidence', () => {
   const host = stepRun('Run Antigravity review host');
-  assert.match(host, /buildPrompt\(batchContext, batch\.evidence\)/);
-  assert.match(host, /evidenceByBatch: batches\.map/);
-  assert.match(host, /batchIndex: batch\.index \+ 1/);
-  assert.match(host, /validatePromptBudget\(\{ prompt, maxBytes: maxPromptBytes \}\)/);
-  assert.match(host, /CODEGRAPH_EVIDENCE_BUDGET_EXCEEDED/);
+  assert.match(host, /compileReviewBatches/);
+  assert.match(host, /prompt: batch\.prompt/);
+  assert.match(host, /batchIndex: index \+ 1/);
+  assert.match(host, /onAttemptReceipt: recordAttempt/);
+  assert.doesNotMatch(host, /phaseAAttempt|authorizePhaseAAttempt|evidence:\s*evidenceRecords/);
+  assert.doesNotMatch(host, /evidenceByBatch|buildPrompt\(/);
 });

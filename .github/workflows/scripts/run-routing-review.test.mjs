@@ -137,6 +137,25 @@ function hostChild() {
   return child;
 }
 
+function phaseAAttempt(prompt = 'verified Phase A prompt') {
+  return {
+    activation: null,
+    repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
+    snapshots: {
+      baseTipSha: 'd'.repeat(40),
+      mergeBaseSha: 'b'.repeat(40),
+      headSha: 'a'.repeat(40),
+    },
+    mode: 'review',
+    destination: 'antigravity',
+    sourceManifestSha256: 'c'.repeat(64),
+    batchId: 'batch-001-0123456789abcdef',
+    prompt,
+    promptBytes: Buffer.byteLength(prompt, 'utf8'),
+    promptSha256: createHash('sha256').update(prompt, 'utf8').digest('hex'),
+  };
+}
+
 test('Given revoked fresh authority, When invoked, Then Host is not called and denial is fixed', async () => {
   const fixture = input({
     revalidateExecutionContext: async () => { throw Object.assign(new Error('ROUTING_ACTIVATION_DENIED'), { code: 'ROUTING_ACTIVATION_DENIED' }); },
@@ -144,6 +163,97 @@ test('Given revoked fresh authority, When invoked, Then Host is not called and d
   const result = await runRoutingReview(fixture.args);
   assert.deepStrictEqual(result, { schema_version: '1.0', mode: 'review', status: 'failed', coverage: 0, findings: [], message: 'ROUTING_ACTIVATION_DENIED' });
   assert.equal(fixture.calls.length, 0);
+});
+
+test('Phase A denial blocks Host spawn in off, global opt-in, shadow, and enforce, including route-less shadow', async () => {
+  for (const scenario of [
+    { mode: 'off', decisionLlmEnabled: false, route: true },
+    { mode: 'off', decisionLlmEnabled: true, route: true },
+    { mode: 'shadow', decisionLlmEnabled: false, route: true },
+    { mode: 'shadow', decisionLlmEnabled: false, route: false },
+    { mode: 'enforce', decisionLlmEnabled: false, route: true },
+  ]) {
+    const authorizationCalls = [];
+    let spawns = 0;
+    const fixture = input({
+      env: {
+        DECISION_ROUTING_MODE: scenario.mode,
+        DECISION_LLM_ENABLED: String(scenario.decisionLlmEnabled),
+        RUNNER_TEMP: '/tmp/run',
+        TARGET_REPO_PATH: '/tmp/target-repo',
+        OCR_LLM_MODEL: 'certified-primary',
+      },
+      prompt: 'verified Phase A prompt',
+      cwd: '/tmp/trusted',
+      readRoute: async () => scenario.route
+        ? ({ selected_model_id: 'certified-primary', selected_strategy: 'deep',
+          fallback_models: ['certified-fallback'],
+          ...(scenario.decisionLlmEnabled ? { terminal_model_id: 'certified-primary' } : {}),
+          reviewable_file_count: 2, status: 'prepared' })
+        : null,
+      phaseAAttempt: phaseAAttempt(),
+      authorizePhaseAAttempt: async authorization => {
+        authorizationCalls.push(authorization);
+        return false;
+      },
+      onPhaseAAttemptReceipt: () => {},
+      runHost,
+      spawn: () => {
+        spawns += 1;
+        return hostChild();
+      },
+      maxRetries: 0,
+    });
+
+    const result = await runRoutingReview(fixture.args);
+    assert.equal(result.status, 'failed', JSON.stringify(scenario));
+    assert.equal(spawns, 0, JSON.stringify(scenario));
+    assert.equal(authorizationCalls.length, 1, `${JSON.stringify(scenario)}: ${result.message}`);
+    assert.equal(authorizationCalls[0].batchId, 'batch-001-0123456789abcdef');
+    assert.equal(authorizationCalls[0].prompt, 'verified Phase A prompt');
+  }
+});
+
+test('Phase A approval cannot bypass a revoked existing routing guard', async () => {
+  let startupChecks = 0;
+  let spawns = 0;
+  const fixture = input({
+    env: { DECISION_ROUTING_MODE: 'enforce' },
+    prompt: 'verified Phase A prompt',
+    cwd: '/tmp/trusted',
+    phaseAAttempt: phaseAAttempt(),
+    authorizePhaseAAttempt: async () => true,
+    onPhaseAAttemptReceipt: () => {},
+    evaluateStartup: () => ({ authorized: ++startupChecks === 1 }),
+    runHost,
+    spawn: () => {
+      spawns += 1;
+      return hostChild();
+    },
+    maxRetries: 0,
+  });
+
+  const result = await runRoutingReview(fixture.args);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED');
+  assert.equal(startupChecks, 2);
+  assert.equal(spawns, 0);
+});
+
+test('Phase A context is rejected instead of being forwarded to the legacy thread host', async () => {
+  let threadCalls = 0;
+  const fixture = input({
+    mode: 'thread',
+    phaseAAttempt: phaseAAttempt(),
+    runThreadHost: async () => {
+      threadCalls += 1;
+      return { status: 'success' };
+    },
+  });
+  const result = await runRoutingReview(fixture.args);
+  assert.equal(threadCalls, 0);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'PHASE_A_REVIEW_MODE_INVALID');
 });
 
 test('Given authorized enforce route, When invoked, Then exact certified model and audit options reach Host', async () => {

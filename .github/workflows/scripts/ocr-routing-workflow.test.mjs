@@ -83,10 +83,23 @@ test('off mode retains legacy Host and skips routing steps', () => {
     > host.indexOf('const routingEnabled = mode !=='));
   assert.match(host, /if \(routingEnabled\) throw error/);
   assert.match(host, /trustedInputs = !routingEnabled \? \{\} : \{/);
-  assert.match(host, /repoIdentity = !routingEnabled \? null/);
+  assert.match(host, /const repoIdentity = \{ repo_id: targetRepo\.id, full_name: targetRepo\.full_name \};/);
   assert.match(host, /authorityParams: !routingEnabled \? undefined/);
   assert.match(host, /runHost: options => runHost\(\{[\s\S]*?cwd: 'target-repo',[\s\S]*?\.\.\.options,[\s\S]*?modelCatalog: options\.modelCatalog \?\? catalog,/);
   assert.match(host, /onProgress: chunk => process\.stderr\.write\(chunk\)/);
+});
+
+test('Legacy engine consumes a validated compiler plan without Phase A evidence or authorization', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /ocr-internal-context\.json/);
+  assert.match(host, /compileReviewBatches/);
+  assert.match(host, /validateBatchPlan/);
+  assert.match(host, /batches: compiledPlan\.batches/);
+  assert.match(host, /prompt: batch\.prompt/);
+  assert.match(host, /onAttemptReceipt: recordAttempt/);
+  assert.doesNotMatch(host, /phaseAAttempt|authorizePhaseAAttempt|onPhaseAAttemptReceipt|evidence:\s*evidenceRecords/);
+  assert.doesNotMatch(host, /Single-batch fallback|fallbackBatches|evidenceByBatch|buildPrompt\(/);
+  assert.match(host, /REVIEW_EXECUTION_FAILED/);
 });
 
 test('Host step logs the model used by every attempt', () => {
@@ -199,6 +212,12 @@ test('independent terminal proof requires an explicitly configured owner model a
   assert.match(step('Finalize routing audit'), /auditBundle\s*=\s*\{\s*\.\.\.auditBundle,\s*terminalAuthorization:\s*proof\s*\}/);
   assert.match(step('Reauthorize routing audit upload'), /auditBundle\s*=\s*\{\s*\.\.\.auditBundle,\s*terminalAuthorization:\s*proof\s*\}/);
   assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/terminal-authorization\.json/);
+});
+
+test('global-opt-in finalization skips terminal proof loading when no model was needed', () => {
+  const finalizer = step('Finalize routing audit');
+  assert.match(finalizer, /needsModel:\s*\(runBinding\.mode === 'enforce' \|\| globalOptIn\) && decision\.reviewable_file_count > 0/);
+  assert.match(finalizer, /if\s*\(globalOptIn && trustedInputs\.needsModel\)\s*\{/);
 });
 
 test('enforce routing gate revalidates context and startup authorization before eligibility', () => {
@@ -351,4 +370,24 @@ test('certified CLI installer verifies both digests and refuses malformed or mis
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('workflow fixes B/M/H and the trusted rule digest before preview, then validates selection before context', () => {
+  const identity = step('Resolve immutable review snapshots');
+  const preview = step('Validate deterministic review selection');
+  const context = step('Prepare trusted review context');
+  const identityIndex = workflow.indexOf('- name: Resolve immutable review snapshots');
+  const previewIndex = workflow.indexOf('- name: Validate deterministic review selection');
+  const contextIndex = workflow.indexOf('- name: Prepare trusted review context');
+
+  assert.ok(identityIndex >= 0, 'immutable snapshot resolution step must exist');
+  assert.ok(identityIndex < previewIndex && previewIndex < contextIndex);
+  assert.match(identity, /resolveReviewSnapshots/);
+  assert.match(identity, /ruleDigest/);
+  assert.match(preview, /--from "\$BASE_TIP_SHA"/);
+  assert.match(preview, /--to "\$HEAD_SHA"/);
+  assert.match(preview, /readChangedFiles/);
+  assert.match(preview, /validateBoundPreview/);
+  assert.match(context, /OCR_SNAPSHOTS_PATH/);
+  assert.match(context, /OCR_SELECTION_PATH/);
 });

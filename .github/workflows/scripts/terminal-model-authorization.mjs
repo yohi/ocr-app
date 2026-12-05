@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
 import { parseAgyModelsEnvelope } from './agy-google-ai-pro-model-probe.mjs';
 import { assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
+import { isPinnedTerminalModelApproved } from './pinned-model-certification.mjs';
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const SHA = /^[a-f0-9]{64}$/;
@@ -110,7 +111,14 @@ export function readAttemptedTerminalAuthorization({ attempts, runTemp, route, .
     throw new Error('ROUTING_ACTIVATION_DENIED');
   }
   const attempted = attempts.some(event => event?.model === route.terminal_model_id);
-  if (!attempted) {
+  const evidence = input.evidence;
+  const pinnedEvidence = evidence && {
+    ...evidence,
+    cliAvailableModels: evidence.cliAvailableModels ?? evidence.cli_available_models,
+  };
+  const requiresIndependentProof = attempted &&
+    !isPinnedTerminalModelApproved(input.catalog, route.terminal_model_id, pinnedEvidence);
+  if (!requiresIndependentProof) {
     try { unlinkSync(join(runTemp, 'ocr-routing', filename)); }
     catch (error) {
       if (error?.code !== 'ENOENT') throw new Error('ROUTING_ACTIVATION_DENIED');

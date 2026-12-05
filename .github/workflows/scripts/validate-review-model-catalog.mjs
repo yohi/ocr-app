@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
-import { validatePinnedModelCertification } from './pinned-model-certification.mjs';
+import { isPinnedTerminalModelApproved, validatePinnedModelCertification } from './pinned-model-certification.mjs';
+
+export { isPinnedTerminalModelApproved };
 
 const schema = JSON.parse(readFileSync(new URL('../config/review-model-catalog.schema.json', import.meta.url), 'utf8'));
 const validateSchema = new Ajv2020({ allErrors: true }).compile(schema);
@@ -145,17 +147,6 @@ export function resolvePinnedModels(catalog, strategy, evidence) {
   } catch {
     fail('review_model_unavailable');
   }
-}
-
-// Off+Decision may use an explicit OCR_LLM_MODEL after the routed attempts.
-// This check supplements the resolved route; it cannot grant unpinned or revoked access.
-export function isPinnedTerminalModelApproved(catalog, modelId, evidence) {
-  if (typeof modelId !== 'string' || !Array.isArray(catalog?.models)) return false;
-  const models = catalog.models.filter(model => model?.model_id === modelId);
-  if (models.length !== 1 || models[0].certification_status !== 'certified') return false;
-  const available = evidence?.cliAvailableModels;
-  return Array.isArray(available) && available.includes(modelId)
-    && validatePinnedModelCertification({ model: models[0], evidence }) !== null;
 }
 
 export function resolveCertifiedModels(catalog, strategy, evidence) {

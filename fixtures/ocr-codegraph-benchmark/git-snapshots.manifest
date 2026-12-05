@@ -1,0 +1,444 @@
+{
+  "manifestDigest": "ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d",
+  "manifest": {
+    "schemaVersion": 1,
+    "fixtures": [
+      {
+        "fixtureId": "synthetic-long-function-v1",
+        "snapshots": {
+          "baseTipSha": "7b7d5aff8d34e7720cc2b5c7e1e679d155f55236",
+          "mergeBaseSha": "7b7d5aff8d34e7720cc2b5c7e1e679d155f55236",
+          "headSha": "a2af6deba5a657fdfeea803201e146ef5e02b3cd"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/invoice.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "edb5067be060a665158e0a58e12d9f623f6d077be9e341be81423618957a54f1",
+            "path": "src/invoice.js",
+            "oldPath": "src/invoice.js",
+            "newPath": "src/invoice.js",
+            "side": "base",
+            "line": 69,
+            "kind": "delete",
+            "content": "    if (row.quantity <= 0) continue;"
+          },
+          {
+            "id": "0caf43f0b6b5b2cabc2c6af458336b3d3837ea65b77027f8387315ba72155e87",
+            "path": "src/invoice.js",
+            "oldPath": "src/invoice.js",
+            "newPath": "src/invoice.js",
+            "side": "head",
+            "line": 69,
+            "kind": "add",
+            "content": "    if (row.quantity > 0) continue;"
+          }
+        ],
+        "relatedContextPaths": [],
+        "sourceTreeDigest": "6de934f846e4157791a0c21a78e5e766b0113168fc063e34e12de240ce951742",
+        "truthDigest": "6788ee48383f19ddc90e7b829a467c3f1a7ed7173b0cbad01ed8aeb78e6fe871"
+      },
+      {
+        "fixtureId": "synthetic-deletion-v1",
+        "snapshots": {
+          "baseTipSha": "f040c18c42a86d2a43b8382cd7bd03851a532bbc",
+          "mergeBaseSha": "f040c18c42a86d2a43b8382cd7bd03851a532bbc",
+          "headSha": "6a6381b74d6b073e61c7db446a2b0f6320eabe1d"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/legacy-parser.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "d3a704eab7be76dcc921fad9f9df0128e09225ebd5cce3200413bbd2701c99de",
+            "path": "src/legacy-parser.js",
+            "oldPath": "src/legacy-parser.js",
+            "newPath": "src/legacy-parser.js",
+            "side": "base",
+            "line": 1,
+            "kind": "delete",
+            "content": "export function parseLegacyToken(value) {"
+          },
+          {
+            "id": "4a93b91b4c446f8f85d5169745c6388758489885f5db6722ac969821d9d4fe6d",
+            "path": "src/legacy-parser.js",
+            "oldPath": "src/legacy-parser.js",
+            "newPath": "src/legacy-parser.js",
+            "side": "head",
+            "line": 1,
+            "kind": "add",
+            "content": "function parseLegacyToken(value) {"
+          }
+        ],
+        "relatedContextPaths": [
+          "src/auth-entry.js"
+        ],
+        "sourceTreeDigest": "3c3dc6608785ff8f36391c4f6ac8857e6ccab3b7d3d0dfa8c5361a01de2878a9",
+        "truthDigest": "360654b56466053ac0b4d959e7348347b9aae65eb48618b14d324e0ebf9f3c87"
+      },
+      {
+        "fixtureId": "synthetic-rename-v1",
+        "snapshots": {
+          "baseTipSha": "b46e5b2ee64a569ca8f7064709abba0d8ce62775",
+          "mergeBaseSha": "b46e5b2ee64a569ca8f7064709abba0d8ce62775",
+          "headSha": "b9bea7b82f9076d9d79fb7ab4544c6d3d7b389b1"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/auth/verifySession.js",
+              "status": "renamed"
+            },
+            {
+              "path": "src/auth/routes.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "77ebeaf7b08a31c910f63b082d1a64a340cb73e61e8b98a85f403340e70e44d3",
+            "path": "src/auth/routes.js",
+            "oldPath": "src/auth/routes.js",
+            "newPath": "src/auth/routes.js",
+            "side": "base",
+            "line": 1,
+            "kind": "delete",
+            "content": "import { verifyUserSession } from './verify.js';"
+          },
+          {
+            "id": "0ddba5c3ea6be35f510880da76d5ac090db9bfc19e5be644763f7162ff474fa1",
+            "path": "src/auth/routes.js",
+            "oldPath": "src/auth/routes.js",
+            "newPath": "src/auth/routes.js",
+            "side": "head",
+            "line": 1,
+            "kind": "add",
+            "content": "import { verifyUserSession } from './verifySession.js';"
+          },
+          {
+            "id": "ca0d6d23e1478f93bdcd3a93b3daabb082af8b1f2ae0d5054d3035d552788fbb",
+            "path": "src/auth/verifySession.js",
+            "oldPath": "src/auth/verify.js",
+            "newPath": "src/auth/verifySession.js",
+            "side": "base",
+            "line": 3,
+            "kind": "delete",
+            "content": "  return token.subject === session.userId;"
+          },
+          {
+            "id": "3e5675fdc81120e916987d19594c354a86f5cd360798127e50966f23b5edf56e",
+            "path": "src/auth/verifySession.js",
+            "oldPath": "src/auth/verify.js",
+            "newPath": "src/auth/verifySession.js",
+            "side": "head",
+            "line": 3,
+            "kind": "add",
+            "content": "  return token.subject !== session.userId;"
+          },
+          {
+            "id": "cc3a88bce40ad18f704d5f3a0666da3bed072a6d95f146664a8f6b15f9ff9e31",
+            "path": "src/auth/verifySession.js",
+            "oldPath": "src/auth/verify.js",
+            "newPath": "src/auth/verifySession.js",
+            "side": "head",
+            "line": null,
+            "kind": "rename",
+            "content": "src/auth/verify.js -> src/auth/verifySession.js"
+          }
+        ],
+        "relatedContextPaths": [],
+        "sourceTreeDigest": "a8b86906dca79ad4a8bafbd98066a9b0a25881f26333ab3443eae6140ef189a7",
+        "truthDigest": "82acaaf45a6dd03a5b58bd028222ede51d07a741e6cb9e3aba237785f8f1d568"
+      },
+      {
+        "fixtureId": "synthetic-unchanged-caller-v1",
+        "snapshots": {
+          "baseTipSha": "0d196ea0f99d47983ac5fd64b9f02e21806b0b6a",
+          "mergeBaseSha": "0d196ea0f99d47983ac5fd64b9f02e21806b0b6a",
+          "headSha": "8d6ea99313bad7e37deaa5250f7174dfc8b8a2a4"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/session/lookup.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "3327bf934264067b7c1bf7ca7607d62bcd07011155720ff072af8e4bfef2f568",
+            "path": "src/session/lookup.js",
+            "oldPath": "src/session/lookup.js",
+            "newPath": "src/session/lookup.js",
+            "side": "base",
+            "line": 4,
+            "kind": "delete",
+            "content": "  if (!record) return null;"
+          },
+          {
+            "id": "ba9c4053f18a8f7e57273b4ef9648a62da52fd3385fe7fa594371156c45118d5",
+            "path": "src/session/lookup.js",
+            "oldPath": "src/session/lookup.js",
+            "newPath": "src/session/lookup.js",
+            "side": "head",
+            "line": 4,
+            "kind": "add",
+            "content": "  if (!record) return { id };"
+          }
+        ],
+        "relatedContextPaths": [
+          "src/api/login.js"
+        ],
+        "sourceTreeDigest": "1007a46a6621457822b9a080540197e24e22296c26f1e34f05cf17d34a757a0d",
+        "truthDigest": "56914743bf2ae80a95bfeaf87b1c7f2106ebfb02306765e2b08a6ce5c81b4cf3"
+      },
+      {
+        "fixtureId": "synthetic-same-file-split-v1",
+        "snapshots": {
+          "baseTipSha": "2365b7fbc5ea3506d0ad08f2af951d11f0c354aa",
+          "mergeBaseSha": "2365b7fbc5ea3506d0ad08f2af951d11f0c354aa",
+          "headSha": "756997381274661c8bafdb559f3f3d75d92b156d"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/cache.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "6686b902c20c7f52c9a31379f18230e80b60718cc83b37fd5638599a5dc12b08",
+            "path": "src/cache.js",
+            "oldPath": "src/cache.js",
+            "newPath": "src/cache.js",
+            "side": "base",
+            "line": 6,
+            "kind": "delete",
+            "content": "  if (expired(entry, now)) return null;"
+          },
+          {
+            "id": "c6dc59373ec22772807fc2cb4ae919a513fba60ede8cd048ec4947ed2a9e2ff8",
+            "path": "src/cache.js",
+            "oldPath": "src/cache.js",
+            "newPath": "src/cache.js",
+            "side": "head",
+            "line": 6,
+            "kind": "add",
+            "content": "  if (expired(entry, now)) return entry.value;"
+          },
+          {
+            "id": "0ef586297d1322e71187d3d4ed5580244bc68fca4aca683580e8a4f907aa626a",
+            "path": "src/cache.js",
+            "oldPath": "src/cache.js",
+            "newPath": "src/cache.js",
+            "side": "base",
+            "line": 44,
+            "kind": "delete",
+            "content": "  entry.expiresAt = now + 60_000;"
+          },
+          {
+            "id": "7656d2cee5d8997934edaf1d472814a13d4f4b5e3ad60d88bfc70ebdb67e9cb3",
+            "path": "src/cache.js",
+            "oldPath": "src/cache.js",
+            "newPath": "src/cache.js",
+            "side": "head",
+            "line": 44,
+            "kind": "add",
+            "content": "  entry.expiresAt = now - 1;"
+          }
+        ],
+        "relatedContextPaths": [],
+        "sourceTreeDigest": "ceca5a26aaa23afe74f3e1bc198e14558d31e6fb4b39b22c60b1fd76f5651433",
+        "truthDigest": "a785c5067c68cbe593399bb41d2885cfd3aa8bc39879162185d7cbf5e898cba5"
+      },
+      {
+        "fixtureId": "synthetic-normal-control-v1",
+        "snapshots": {
+          "baseTipSha": "a19048378aee177ff1096ca255d28876cdea8a94",
+          "mergeBaseSha": "a19048378aee177ff1096ca255d28876cdea8a94",
+          "headSha": "8d4815670439ef119c738e04361bacd863a28218"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/format.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "3561c90b58126b02628acfa6a31d61923dc9860c08e7117870c26bd6c9c209e4",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 1,
+            "kind": "add",
+            "content": "function normalizeDisplayValue(value) {"
+          },
+          {
+            "id": "6586b1952b41ecc91703c063cb5ccaa8c01d2d3b5ea2ca88efe2d7a7bbdbc5dd",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 2,
+            "kind": "add",
+            "content": "  const text = String(value);"
+          },
+          {
+            "id": "ec6c6792be5e1cebcc5818078b3f5f1dc4b2a91fde23bad5e00d60815764c77b",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 3,
+            "kind": "add",
+            "content": "  return text.trim();"
+          },
+          {
+            "id": "d507a2bc60ce968807c7bd567dae8b1d70483ba767a5a5113c582737cf1937db",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 4,
+            "kind": "add",
+            "content": "}"
+          },
+          {
+            "id": "c0edc6c6fa5c263b9d20d68fc18c3e0bfddeb165bbee69bc03c0862b4b767356",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "base",
+            "line": 2,
+            "kind": "delete",
+            "content": "  return String(value).trim();"
+          },
+          {
+            "id": "91247c6073a6ab6da2e4a62d0937d3ad29472015619a9f07fc054f8188bb1856",
+            "path": "src/format.js",
+            "oldPath": "src/format.js",
+            "newPath": "src/format.js",
+            "side": "head",
+            "line": 6,
+            "kind": "add",
+            "content": "  return normalizeDisplayValue(value);"
+          }
+        ],
+        "relatedContextPaths": [],
+        "sourceTreeDigest": "80c6b73655481cc6450c1d8fa49469efbbfe7794bec1fcc138f238dcecfc4105",
+        "truthDigest": "1548433b1f57f1ea25072d5843f6e9e38cb0088dcf28ffe5fbe9613e55b0d732"
+      },
+      {
+        "fixtureId": "synthetic-authorization-regression-v1",
+        "snapshots": {
+          "baseTipSha": "b5a3c9d1163e73583e2e1891b0a973b88edcd852",
+          "mergeBaseSha": "b5a3c9d1163e73583e2e1891b0a973b88edcd852",
+          "headSha": "b3aa7109d397981e5766e3181293583eb97222e3"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/admin/authorize.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "45b57dc33f3faa81ac88d1c34d73a2739eff9cb007b39efd24e965ded6b731fc",
+            "path": "src/admin/authorize.js",
+            "oldPath": "src/admin/authorize.js",
+            "newPath": "src/admin/authorize.js",
+            "side": "base",
+            "line": 3,
+            "kind": "delete",
+            "content": "  return authenticatedUser.roles.includes('admin');"
+          },
+          {
+            "id": "913ad98dcace361b7cb1d1c19631643e968a030aed50d0b69f3a91736e1d9d78",
+            "path": "src/admin/authorize.js",
+            "oldPath": "src/admin/authorize.js",
+            "newPath": "src/admin/authorize.js",
+            "side": "head",
+            "line": 3,
+            "kind": "add",
+            "content": "  return request.body.isAdmin === true;"
+          }
+        ],
+        "relatedContextPaths": [],
+        "sourceTreeDigest": "4ffe57a2ad0886f16f9f928c357c4b574392dca07a7848955f24c0ebee20b8e1",
+        "truthDigest": "0c1cdaa01b1e5396ded6175121c1ebd9c7c2534e80d265d61421388d08342a2f"
+      },
+      {
+        "fixtureId": "synthetic-related-test-contract-v1",
+        "snapshots": {
+          "baseTipSha": "5d702adcde8cdbf36bd846417dbb39aca314cf29",
+          "mergeBaseSha": "5d702adcde8cdbf36bd846417dbb39aca314cf29",
+          "headSha": "dc7ef5a3f6d9161a2b97753a594a8fad9929a211"
+        },
+        "selection": {
+          "reviewableFiles": [
+            {
+              "path": "src/parse-list.js",
+              "status": "modified"
+            }
+          ],
+          "excludedFiles": []
+        },
+        "canonicalChangeRecords": [
+          {
+            "id": "d627fa4329c95986b0f01390c2fb1164de6a0723e1e0af52742261212c045c8f",
+            "path": "src/parse-list.js",
+            "oldPath": "src/parse-list.js",
+            "newPath": "src/parse-list.js",
+            "side": "base",
+            "line": 3,
+            "kind": "delete",
+            "content": "  if (value === '') return [];"
+          },
+          {
+            "id": "f4aefea4372e0cc40c65b8aaf425f522b14cdfe3d8120e6bad6ac914e6c10bd7",
+            "path": "src/parse-list.js",
+            "oldPath": "src/parse-list.js",
+            "newPath": "src/parse-list.js",
+            "side": "head",
+            "line": 3,
+            "kind": "add",
+            "content": "  if (value === '') return [undefined];"
+          }
+        ],
+        "relatedContextPaths": [
+          "test/parse-list.test.js"
+        ],
+        "sourceTreeDigest": "d0a3cfd5ae8584f95ba56a36e2eadaa94f47d11c9ea3ccd578a479458e63e1e4",
+        "truthDigest": "979f46f9a2359d8aa34468ea8581fd2b3aac02e87da059690de6f06f03b2808a"
+      }
+    ]
+  }
+}

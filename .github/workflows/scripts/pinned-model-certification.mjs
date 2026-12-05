@@ -103,3 +103,14 @@ export function validatePinnedModelCertification({ model, evidence } = {}) {
     return null;
   }
 }
+
+// Off+Decision terminal models supplement the resolved route only when the
+// pinned catalog, certification evidence, and exact CLI inventory approve them.
+export function isPinnedTerminalModelApproved(catalog, modelId, evidence) {
+  if (typeof modelId !== 'string' || !Array.isArray(catalog?.models)) return false;
+  const models = catalog.models.filter(model => model?.model_id === modelId);
+  if (models.length !== 1 || models[0].certification_status !== 'certified') return false;
+  const available = evidence?.cliAvailableModels;
+  return Array.isArray(available) && available.includes(modelId)
+    && validatePinnedModelCertification({ model: models[0], evidence }) !== null;
+}

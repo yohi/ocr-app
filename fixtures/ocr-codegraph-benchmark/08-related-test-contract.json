@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "synthetic-related-test-contract-v1",
+  "snapshotId": "synthetic-related-test-contract-v1@base-to-head",
+  "scenario": "related-test-contract",
+  "title": "Changed empty-input behavior contradicts the related test contract",
+  "reviewStatus": "pending-owner-confirmation",
+  "reviewableFiles": [
+    {
+      "path": "src/parse-list.js",
+      "status": "modified"
+    }
+  ],
+  "syntheticChange": {
+    "path": "src/parse-list.js",
+    "relatedTest": "test/parse-list.test.js asserts an empty input returns an empty list."
+  },
+  "relatedContext": [
+    {
+      "path": "test/parse-list.test.js",
+      "status": "unchanged",
+      "content": "import assert from 'node:assert/strict';\nimport { parseList } from '../src/parse-list.js';\nassert.deepEqual(parseList(''), []);\n"
+    }
+  ],
+  "findings": [
+    {
+      "id": "TEST-001",
+      "anchor": {
+        "path": "src/parse-list.js",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "evidence": "The changed empty-input branch returns a one-element array containing undefined, contradicting the unchanged test contract.",
+      "severity": "medium"
+    }
+  ],
+  "ownerNotes": "Confirm that the related test represents the intended contract and is not itself stale.",
+  "context": "The implementation changes an empty-input result while an unchanged test asserts the established empty-list contract.",
+  "sources": {
+    "base": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/parse-list.js": "export function parseList(value) {\n  if (typeof value !== 'string') throw new TypeError('value must be a string');\n  if (value === '') return [];\n  return value.split(',').map(item => item.trim()).filter(Boolean);\n}\n",
+      "test/parse-list.test.js": "import assert from 'node:assert/strict';\nimport { parseList } from '../src/parse-list.js';\nassert.deepEqual(parseList(''), []);\n"
+    },
+    "head": {
+      "package.json": "{\"type\":\"module\"}\n",
+      "src/parse-list.js": "export function parseList(value) {\n  if (typeof value !== 'string') throw new TypeError('value must be a string');\n  if (value === '') return [undefined];\n  return value.split(',').map(item => item.trim()).filter(Boolean);\n}\n",
+      "test/parse-list.test.js": "import assert from 'node:assert/strict';\nimport { parseList } from '../src/parse-list.js';\nassert.deepEqual(parseList(''), []);\n"
+    }
+  }
+}

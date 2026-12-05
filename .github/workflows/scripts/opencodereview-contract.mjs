@@ -19,6 +19,25 @@ function validFileRecord(file, { excluded = false } = {}) {
     (!excluded || isNonEmptyString(file.exclude_reason));
 }
 
+const SNAPSHOT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
+const RULE_DIGEST_PATTERN = /^[0-9a-f]{64}$/i;
+const CHANGE_STATUSES = new Set(['added', 'deleted', 'modified', 'renamed', 'copied', 'type_changed']);
+const compareText = (left, right) => left < right ? -1 : left > right ? 1 : 0;
+
+function isSafeRelativePath(value) {
+  return isNonEmptyString(value) &&
+    !value.includes('\0') &&
+    !value.startsWith('/') &&
+    !value.startsWith('\\') &&
+    !value.split(/[\\/]+/).includes('..');
+}
+
+function isValidSnapshotSet(snapshots) {
+  return isRecord(snapshots) &&
+    ['baseTipSha', 'mergeBaseSha', 'headSha'].every(key =>
+      typeof snapshots[key] === 'string' && SNAPSHOT_SHA_PATTERN.test(snapshots[key]));
+}
+
 export function validateOpenCodeReviewPreview(preview) {
   if (
     !isRecord(preview) ||
@@ -58,6 +77,127 @@ export function validateOpenCodeReviewPreview(preview) {
   }
 
   return preview;
+}
+
+export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDigest } = {}) {
+  const issues = new Set();
+  const reviewableFiles = [];
+  const excludedFiles = [];
+
+  if (!isValidSnapshotSet(snapshots)) issues.add('SNAPSHOT_IDENTITY_INVALID');
+  if (typeof ruleDigest !== 'string' || !RULE_DIGEST_PATTERN.test(ruleDigest)) {
+    issues.add('RULE_DIGEST_INVALID');
+  }
+
+  let validatedPreview;
+  try {
+    validatedPreview = validateOpenCodeReviewPreview(preview);
+  } catch {
+    issues.add('PREVIEW_INVALID');
+  }
+
+  if (validatedPreview && isValidSnapshotSet(snapshots)) {
+    if (
+      validatedPreview.from.toLowerCase() !== snapshots.baseTipSha.toLowerCase() ||
+      validatedPreview.to.toLowerCase() !== snapshots.headSha.toLowerCase() ||
+      validatedPreview.merge_base.toLowerCase() !== snapshots.mergeBaseSha.toLowerCase()
+    ) {
+      issues.add('PREVIEW_IDENTITY_MISMATCH');
+    }
+  }
+
+  if (!Array.isArray(changedFiles)) {
+    issues.add('CHANGE_LEDGER_INVALID');
+  } else {
+    const changedByPath = new Map();
+    for (const file of changedFiles) {
+      if (
+        !isRecord(file) ||
+        !isSafeRelativePath(file.path) ||
+        !CHANGE_STATUSES.has(file.status) ||
+        !isCount(file.insertions) ||
+        !isCount(file.deletions) ||
+        (file.binary !== undefined && typeof file.binary !== 'boolean') ||
+        (file.binary === true && (file.insertions !== 0 || file.deletions !== 0)) ||
+        (file.oldPath !== null && !isSafeRelativePath(file.oldPath)) ||
+        (file.newPath !== null && !isSafeRelativePath(file.newPath))
+      ) {
+        issues.add('CHANGE_LEDGER_INVALID');
+        continue;
+      }
+      const pathBindingValid = file.status === 'added'
+        ? file.oldPath === null && file.newPath === file.path
+        : file.status === 'deleted'
+          ? file.oldPath === file.path && file.newPath === null
+          : file.status === 'renamed' || file.status === 'copied'
+            ? isSafeRelativePath(file.oldPath) && file.newPath === file.path
+            : file.oldPath === file.path && file.newPath === file.path;
+      if (!pathBindingValid || changedByPath.has(file.path)) {
+        issues.add('CHANGE_LEDGER_INVALID');
+        continue;
+      }
+      changedByPath.set(file.path, file);
+    }
+
+    if (validatedPreview) {
+      if (
+        validatedPreview.total_files !== changedFiles.length ||
+        validatedPreview.total_insertions !== changedFiles.reduce((total, file) =>
+          total + (isCount(file?.insertions) ? file.insertions : 0), 0) ||
+        validatedPreview.total_deletions !== changedFiles.reduce((total, file) =>
+          total + (isCount(file?.deletions) ? file.deletions : 0), 0)
+      ) {
+        issues.add('PREVIEW_COUNT_MISMATCH');
+      }
+
+      const seenPaths = new Set();
+      const previewFiles = [
+        ...validatedPreview.reviewable_files.map(file => ({ ...file, excluded: false })),
+        ...validatedPreview.excluded_files.map(file => ({ ...file, excluded: true })),
+      ];
+      for (const file of previewFiles) {
+        if (seenPaths.has(file.path)) {
+          issues.add('PREVIEW_DUPLICATE_PATH');
+          continue;
+        }
+        seenPaths.add(file.path);
+        const changed = changedByPath.get(file.path);
+        const statusMatches = changed?.binary === true
+          ? file.excluded &&
+            file.status === 'binary' &&
+            file.exclude_reason === 'binary'
+          : changed?.status === file.status;
+        if (changed?.binary === true && !file.excluded) {
+          issues.add('BINARY_FILE_REVIEWABLE');
+        }
+        if (
+          !changed ||
+          !statusMatches ||
+          changed.insertions !== file.insertions ||
+          changed.deletions !== file.deletions
+        ) {
+          issues.add('PREVIEW_FILE_SET_MISMATCH');
+        }
+        if (file.excluded) {
+          excludedFiles.push({
+            path: file.path,
+            status: file.status,
+            exclude_reason: file.exclude_reason,
+          });
+        } else if (changed?.binary !== true) {
+          reviewableFiles.push({ path: file.path, status: file.status });
+        }
+      }
+      if (seenPaths.size !== changedByPath.size) issues.add('PREVIEW_FILE_SET_MISMATCH');
+    }
+  }
+
+  return Object.freeze({
+    reviewableFiles: Object.freeze(reviewableFiles.map(file => Object.freeze(file))),
+    excludedFiles: Object.freeze(excludedFiles.map(file => Object.freeze(file))),
+    complete: issues.size === 0,
+    issues: Object.freeze([...issues].sort(compareText)),
+  });
 }
 
 export function validateOpenCodeReviewRules(rules) {
