@@ -19,6 +19,7 @@ jobs:
     env:
       DECISION_ROUTING_MODE: ${{ vars.DECISION_ROUTING_MODE || 'off' }}
       DECISION_LLM_ENABLED: ${{ vars.DECISION_LLM_ENABLED || 'false' }}
+      OCR_CODEGRAPH_PHASE_A_MODE: ${{ vars.OCR_CODEGRAPH_PHASE_A_MODE || 'off' }}
       OCR_REVIEW_MODEL_CATALOG_JSON: ${{ vars.OCR_REVIEW_MODEL_CATALOG_JSON || '' }}
       OCR_REVIEW_MODEL_CATALOG_SHA256: ${{ vars.OCR_REVIEW_MODEL_CATALOG_SHA256 || '' }}
       # One configured terminal model, captured in the run-bound route before execution.
@@ -349,8 +350,25 @@ jobs:
         run: |
           mkdir -p target-repo/.opencodereview
 
-      - name: Build trusted CodeGraph sandbox image
+      - name: Resolve CodeGraph Phase A mode
+        id: phase-a-config
         if: steps.target.outputs.internal == 'true'
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs';
+          import { resolvePhaseAMode } from './self-repo/.github/workflows/scripts/ocr-phase-a-config.mjs';
+          const result = resolvePhaseAMode(process.env.OCR_CODEGRAPH_PHASE_A_MODE);
+          if (!result.valid) {
+            console.error(result.reason);
+            process.exitCode = 1;
+          } else {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `mode=${result.mode}\n`);
+            console.log(`OCR_CODEGRAPH_PHASE_A_MODE=${result.mode}`);
+          }
+          EOF
+
+      - name: Build trusted CodeGraph sandbox image
+        if: steps.target.outputs.internal == 'true' && steps.phase-a-config.outputs.mode == 'enabled'
         working-directory: self-repo/.github/workflows
         run: |
           set -euo pipefail
@@ -379,7 +397,7 @@ jobs:
 
       - name: Prepare CodeGraph structural context
         id: structural-context
-        if: steps.target.outputs.internal == 'true'
+        if: steps.target.outputs.internal == 'true' && steps.phase-a-config.outputs.mode == 'enabled'
         env:
           OCR_INTERNAL_CONTEXT_PATH: ${{ runner.temp }}/ocr-internal-context.json
           OCR_STRUCTURAL_PATH: ${{ runner.temp }}/structural-context.json
@@ -394,7 +412,7 @@ jobs:
           fi
 
       - name: Gate model host on CodeGraph cleanup
-        if: steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe != 'true'
+        if: steps.target.outputs.internal == 'true' && steps.phase-a-config.outputs.mode == 'enabled' && steps.structural-context.outputs.cleanup_safe != 'true'
         run: |
           echo 'CODEGRAPH_CLEANUP_FAILED' >&2
           exit 1
@@ -431,8 +449,9 @@ jobs:
 
       - name: Run Antigravity review host
         id: host-review
-        if: ${{ !cancelled() && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
+        if: ${{ !cancelled() && steps.phase-a-config.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && (steps.phase-a-config.outputs.mode == 'off' || steps.structural-context.outputs.cleanup_safe == 'true') && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
         env:
+          OCR_CODEGRAPH_PHASE_A_MODE: ${{ steps.phase-a-config.outputs.mode }}
           COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
           BASE_REF: ${{ github.event.client_payload.base_ref }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number }}

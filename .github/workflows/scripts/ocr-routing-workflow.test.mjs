@@ -102,6 +102,26 @@ test('Legacy engine consumes a validated compiler plan without Phase A evidence 
   assert.match(host, /REVIEW_EXECUTION_FAILED/);
 });
 
+test('CodeGraph mode defaults off, skips sandbox work when disabled, and preserves the Legacy host path', () => {
+  const jobHeader = workflow.split('    steps:')[0];
+  assert.match(jobHeader, /OCR_CODEGRAPH_PHASE_A_MODE:\s*\$\{\{\s*vars\.OCR_CODEGRAPH_PHASE_A_MODE\s*\|\|\s*'off'\s*\}\}/);
+
+  const resolve = step('Resolve CodeGraph Phase A mode');
+  assert.match(resolve, /resolvePhaseAMode/);
+  assert.match(resolve, /console\.error\(result\.reason\)/);
+  assert.match(resolve, /GITHUB_OUTPUT/);
+
+  for (const name of ['Build trusted CodeGraph sandbox image', 'Prepare CodeGraph structural context']) {
+    assert.match(condition(name), /steps\.phase-a-config\.outputs\.mode == 'enabled'/);
+  }
+  assert.match(condition('Gate model host on CodeGraph cleanup'), /phase-a-config\.outputs\.mode == 'enabled'/);
+
+  const host = step('Run Antigravity review host');
+  assert.match(condition('Run Antigravity review host'), /steps\.phase-a-config\.outcome == 'success'/);
+  assert.match(condition('Run Antigravity review host'), /phase-a-config\.outputs\.mode == 'off'/);
+  assert.match(condition('Run Antigravity review host'), /structural-context\.outputs\.cleanup_safe == 'true'/);
+});
+
 test('Host step logs the model used by every attempt', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /parseModelAttemptDiagnostic, parseAgyErrorDiagnostic/);
