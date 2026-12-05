@@ -27,6 +27,16 @@ function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
+export function compareCodePoints(left, right) {
+  const leftPoints = Array.from(left, character => character.codePointAt(0));
+  const rightPoints = Array.from(right, character => character.codePointAt(0));
+  const sharedLength = Math.min(leftPoints.length, rightPoints.length);
+  for (let index = 0; index < sharedLength; index += 1) {
+    if (leftPoints[index] !== rightPoints[index]) return leftPoints[index] - rightPoints[index];
+  }
+  return leftPoints.length - rightPoints.length;
+}
+
 function deepFreeze(value) {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
   for (const child of Object.values(value)) deepFreeze(child);
@@ -51,7 +61,7 @@ async function git(cwd, args, extraEnv = {}) {
 function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
   if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map(key =>
+    return `{${Object.keys(value).sort(compareCodePoints).map(key =>
       `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
   }
   return JSON.stringify(value);
@@ -62,7 +72,7 @@ function validateSourceTree(tree) {
     throw new Error('SYNTHETIC_SOURCE_TREE_INVALID');
   }
   const files = {};
-  for (const path of Object.keys(tree).sort()) {
+  for (const path of Object.keys(tree).sort(compareCodePoints)) {
     const content = tree[path];
     if (!SAFE_PATH(path) || typeof content !== 'string' || content.length === 0) {
       throw new Error('SYNTHETIC_SOURCE_TREE_INVALID');
@@ -152,9 +162,9 @@ export async function buildSyntheticFixtureSet({ destination } = {}) {
     fixture.relatedContextPaths = Object.freeze(Object.keys(fixture.sourceTrees.base)
       .filter(path => /\.(?:[cm]?js|jsx|tsx?)$/.test(path) &&
         fixture.sourceTrees.base[path] === fixture.sourceTrees.head[path])
-      .sort());
+      .sort(compareCodePoints));
     fixture.changedPaths = Object.freeze(
-      [...new Set(fixture.canonicalChangeRecords.map(record => record.path))].sort(),
+      [...new Set(fixture.canonicalChangeRecords.map(record => record.path))].sort(compareCodePoints),
     );
     fixture.sourceTreeDigest = sha256(stableJson(fixture.sourceTrees));
     Object.freeze(fixture.snapshots);

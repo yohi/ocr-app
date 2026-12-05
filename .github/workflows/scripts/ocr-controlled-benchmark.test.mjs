@@ -8,6 +8,7 @@ import {
   prepareSyntheticFixtures,
   runControlledBenchmark,
   createMockBenchmarkAdapter,
+  compareCodePoints,
   verifyBenchmarkAuthorization,
 } from './ocr-controlled-benchmark.mjs';
 
@@ -19,6 +20,17 @@ async function loadSourceTree(sourceTree, destination) {
   }
   return path => import(new URL(`file://${join(destination, path)}`).href);
 }
+
+test('canonical string ordering compares Unicode code points independently of locale', () => {
+  const values = ['\u{1d11e}', '\ue000', '\u00e9', 'e\u0301', 'e'];
+  assert.deepEqual([...values].sort(compareCodePoints), [
+    'e',
+    'e\u0301',
+    '\u00e9',
+    '\ue000',
+    '\u{1d11e}',
+  ]);
+});
 
 test('synthetic source trees satisfy Base contracts and exhibit only their intended Head regressions', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ocr-benchmark-contracts-'));
