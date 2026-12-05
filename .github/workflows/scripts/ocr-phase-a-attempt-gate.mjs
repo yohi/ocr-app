@@ -3,7 +3,15 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
 const BATCH_PATTERN = /^batch-\d{3}-[0-9a-f]{16}$/i;
 
 function sameRepo(left, right) {
-  return left?.repo_id === right?.repo_id && left?.full_name === right?.full_name;
+  return isValidRepoIdentity(left) && isValidRepoIdentity(right) &&
+    left.repo_id === right.repo_id &&
+    left.full_name === right.full_name;
+}
+
+function isValidRepoIdentity(value) {
+  return Number.isSafeInteger(value?.repo_id) && value.repo_id > 0 &&
+    typeof value?.full_name === 'string' &&
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value.full_name);
 }
 
 function sameSnapshots(left, right) {
@@ -53,6 +61,12 @@ export async function authorizePhaseAAttempt(candidate, {
     ![route?.selected_model_id, ...(route?.fallback_models ?? [])].includes(candidate.modelId) ||
     candidate.batchId !== phaseAAttempt.batchId ||
     !BATCH_PATTERN.test(candidate.batchId ?? '') ||
+    typeof candidate.prompt !== 'string' ||
+    candidate.prompt.length === 0 ||
+    !Number.isSafeInteger(candidate.promptBytes) ||
+    candidate.promptBytes <= 0 ||
+    candidate.promptBytes > 60_000 ||
+    !SHA256_PATTERN.test(candidate.promptSha256 ?? '') ||
     candidate.prompt !== phaseAAttempt.prompt ||
     candidate.promptBytes !== phaseAAttempt.promptBytes ||
     candidate.promptSha256 !== phaseAAttempt.promptSha256

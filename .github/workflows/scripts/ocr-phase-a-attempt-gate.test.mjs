@@ -81,3 +81,57 @@ test('Phase A accepts only a prompt-bound model on the enabled enforce route', a
     { ...binding, expectedBinding: { ...binding.expectedBinding, headSha: 'f'.repeat(40) }, authorizeBeforeSpawn },
   ), false);
 });
+
+test('Phase A fails closed when the repository identity is absent', async () => {
+  const attempt = { ...validAttempt, mode: 'enforce' };
+  const binding = {
+    requestedMode: 'enabled',
+    routeMode: 'enforce',
+    expectedBinding: { mode: 'enforce', headSha: validAttempt.snapshots.headSha },
+    repoIdentity: validAttempt.repoIdentity,
+    snapshots: validAttempt.snapshots,
+    sourceManifestSha256: validAttempt.sourceManifestSha256,
+    phaseAAttempt: attempt,
+    route: { selected_model_id: 'review-model', fallback_models: ['fallback-model'] },
+  };
+  const authorizeBeforeSpawn = async modelId => modelId === 'review-model';
+
+  for (const repoIdentity of [undefined, {}, 'owner/repo']) {
+    assert.equal(await authorizePhaseAAttempt(
+      { ...attempt, repoIdentity },
+      { ...binding, repoIdentity, phaseAAttempt: { ...attempt, repoIdentity }, authorizeBeforeSpawn },
+    ), false, `repoIdentity=${String(repoIdentity)} must stay denied`);
+  }
+});
+
+test('Phase A fails closed when the prompt binding fields are absent or malformed', async () => {
+  const attempt = { ...validAttempt, mode: 'enforce' };
+  const binding = {
+    requestedMode: 'enabled',
+    routeMode: 'enforce',
+    expectedBinding: { mode: 'enforce', headSha: validAttempt.snapshots.headSha },
+    repoIdentity: validAttempt.repoIdentity,
+    snapshots: validAttempt.snapshots,
+    sourceManifestSha256: validAttempt.sourceManifestSha256,
+    phaseAAttempt: attempt,
+    route: { selected_model_id: 'review-model', fallback_models: ['fallback-model'] },
+  };
+  const authorizeBeforeSpawn = async modelId => modelId === 'review-model';
+
+  const variants = [
+    ['prompt', undefined],
+    ['promptBytes', undefined],
+    ['promptSha256', undefined],
+    ['prompt', ''],
+    ['promptBytes', 0],
+    ['promptBytes', 60_001],
+    ['promptSha256', 'z'.repeat(64)],
+  ];
+  for (const [key, value] of variants) {
+    const broken = { ...attempt, [key]: value };
+    assert.equal(await authorizePhaseAAttempt(
+      broken,
+      { ...binding, phaseAAttempt: broken, authorizeBeforeSpawn },
+    ), false, `${key}=${String(value)} must stay denied`);
+  }
+});

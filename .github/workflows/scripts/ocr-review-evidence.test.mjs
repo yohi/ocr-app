@@ -530,6 +530,15 @@ test('real evidence projection requires an exact changed-line binding within the
       records: changedRecords,
     },
     {
+      name: 'non-array symbol scope',
+      evidence: makeRecord(),
+      scope: {
+        ...changedScope,
+        symbols: { side: 'head', path: 'src/changed.js', startLine: 4, endLine: 8, name: 'update' },
+      },
+      records: changedRecords,
+    },
+    {
       name: 'symbol name is not present as a changed-line token',
       evidence: makeRecord(),
       scope: changedScope,

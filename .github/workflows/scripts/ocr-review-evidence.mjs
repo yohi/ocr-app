@@ -484,6 +484,7 @@ function matchesLegacySymbol(item, {
     verifiedSelection.excludedFiles.some(file => file?.path === item.location.path) ||
     !Array.isArray(legacyScope?.reviewable_files) ||
     !Array.isArray(legacyScope?.excluded_files) ||
+    !Array.isArray(legacyScope?.symbols) ||
     !legacyScope.reviewable_files.some(file => file?.path === item.location.path) ||
     legacyScope.excluded_files.some(file => file?.path === item.location.path)
   ) return false;
@@ -492,13 +493,13 @@ function matchesLegacySymbol(item, {
     : snapshots?.mergeBaseSha;
   if (item.snapshot.commitSha.toLowerCase() !== String(expectedSha ?? '').toLowerCase()) return false;
 
-  const matchingSymbols = legacyScope.symbols?.filter(symbol =>
+  const matchingSymbols = legacyScope.symbols.filter(symbol =>
     symbol &&
     (symbol.side === undefined || symbol.side === item.snapshot.side) &&
     symbol.path === item.location.path &&
     symbol.startLine === item.location.startLine &&
     symbol.endLine === item.location.endLine &&
-    symbol.name === item.symbol.name) ?? [];
+    symbol.name === item.symbol.name);
   if (matchingSymbols.length !== 1) return false;
 
   return changeRecords.some(record =>

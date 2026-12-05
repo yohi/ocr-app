@@ -578,7 +578,8 @@ jobs:
             }
             const promptBytes = compiledPlan.batches.reduce((sum, batch) =>
               sum + (Number.isSafeInteger(batch.promptBytes) ? batch.promptBytes : 0), 0);
-            const phaseAReason = /^[a-z0-9_]{1,64}$/.test(phaseACompilation.reason)
+            const phaseAReason = typeof phaseACompilation.reason === 'string' &&
+              /^[a-z0-9_]{1,64}$/.test(phaseACompilation.reason)
               ? phaseACompilation.reason
               : 'unknown';
             console.error([

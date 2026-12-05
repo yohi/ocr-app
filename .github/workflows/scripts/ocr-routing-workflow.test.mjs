@@ -135,6 +135,7 @@ test('workflow compiles only the Phase A helper projection and binds each eviden
   assert.match(host, /batchId:\s*batch\.id/);
   assert.match(host, /prompt:\s*batch\.prompt/);
   assert.match(host, /promptSha256:\s*batch\.promptSha256/);
+  assert.match(host, /typeof phaseACompilation\.reason === 'string'/);
   assert.doesNotMatch(host, /evidence:\s*structural\.evidenceRecords/);
 });
 
