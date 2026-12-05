@@ -1,14 +1,14 @@
 # CodeGraph Review Intelligence — Benchmark Evidence
 
-- 記録日: 2026-12-05
+- 記録日: 2026-12-06
 - 範囲: offline 集計契約、Legacy/Phase A 経路分離、synthetic prompt 準備、Docker隔離可否確認
-- 状態: **実モデル比較は未実行。品質改善の実証結果ではない。**
+- 状態: **ローカルPoC完了（制約あり）。診断信号は正、正式比較は不成立。追加実行・Phase Bは停止。**
 
 ## 結果の要約
 
-実モデルの送信許可、対象モデル、追加データ送信範囲、予算、Phase A の信頼できる Owner verifier がこの作業では確認できないため、Baseline/Candidate の実行は行っていない。PR source の追加取得、モデル送信、production activation、結果公開も行っていない。
+固定 synthetic fixture と prompt pack を用い、隔離されたローカル Ollama で Baseline/Candidate を各8回、合計16回実行した。これはこのPoCに限定した明示的な実行であり、通常のPhase A認可、production egress、実PR sourceの追加取得、production activationを許可するものではない。結果は診断目的に限り、ベンチマーク基盤・tokenizer・汎用frameworkの開発、および追加の推論・benchmarkは終了した。
 
-品質指標は未測定であり、TP/FP/FN がゼロという意味ではない。以下の truth は Owner が確認・修正するための提案で、まだ人間確認済み truth として使えない。JSON fixture の `snapshotId` は synthetic fixture identity であり、Git commit SHA ではない。controlled runner は別途生成・固定した Git snapshot SHA をrun identityに使う。
+PoCの手動adjudicationは `status: failed, coverage: 0` の応答も含むため、production-valid review successの品質指標ではない。正式aggregatorが採点可能としたのは正常対照の1 paired slotだけで、formal Precision/Recallは `null`。PoCの診断値を品質改善の実証や採用根拠として扱わない。JSON fixture の `snapshotId` は synthetic fixture identity であり、Git commit SHA ではない。controlled runner は別途生成・固定した Git snapshot SHA をrun identityに使う。
 
 ## Offline validation
 
@@ -53,7 +53,7 @@ node --test .github/workflows/scripts/ocr-codegraph-benchmark.test.mjs
 
 このrunnerはprivate mock adapterだけを受け付け、実モデル呼び出しは実装されていない。自己申告JSON等からOwner承認を信頼する経路もなく、trusted Owner authorityが未接続のため `verifyBenchmarkAuthorization()` は常に拒否する。mockの成功応答も `unexecuted` として扱い、品質採点に使わない。Truth/findings/Owner注釈はcontext・promptに含めず、既存集計器のpaired comparisonへ渡すrun identityとplanned slotsのみを生成する。
 
-offline runnerのテストは完全なsource tree、Base/Headの構文とfixture契約、synthetic Git identity再現、manifest照合、Truth隔離、mock-only制約、失敗run保持を確認する。これらはモデル品質の検証ではない。実モデル、追加送信、費用、品質は引き続き未測定である。
+offline runnerのテストは完全なsource tree、Base/Headの構文とfixture契約、synthetic Git identity再現、manifest照合、Truth隔離、mock-only制約、失敗run保持を確認する。これらはモデル品質の検証ではない。以下のPoC実行前の時点では実モデル品質は未測定だった。
 
 ### Readiness finalization (2026-12-05)
 
@@ -65,7 +65,7 @@ offline runnerのテストは完全なsource tree、Base/Headの構文とfixture
 
 ローカルDocker daemonはrootlessで、標準runnerが渡すhost supplemental GID `1000` はcontainer内mount permissionに対応しなかった。そのため今回の手動controlled analysisでは、rootless user namespace上でhostユーザーのprimary groupに対応するcontainer GID `0` のみを追加してprobeとCodeGraphを実行した。containerは引き続きUID/GID `65532:65532`、capability全drop、read-only rootfs/source、`no-new-privileges`、network none、memory/CPU/PID制限を維持した。rootful runner環境で同じgid mappingが使えることは `NOT_VERIFIED`。通常runnerのこの環境での再現性も未確認であり、ローカルmapping回避はProduction設定へ追加していない。
 
-最終的なoffline prompt comparison は **READY_WITH_LIMITATION**。Deletion fixture の `src/legacy-token.js` は既存の意図的なsensitive-path filterに該当し、snapshotから除外されていた。synthetic module/importの両方を中立名 `legacy-parser.js` に変更し、security filter自体は変更せず再実行した。8/8 fixtureで実CodeGraph symbol evidenceがCandidate promptへ投影され、8/8でBaseline/Candidate prompt bytesとSHA-256が異なる。change-record coverageとcleanupは全fixtureでcomplete/pass。Structural statusは7件 `complete`、renameは`partial`（renameに伴うimport/declaration行に `NO_OVERLAPPING_SYMBOL` / `NON_LINE_RECORD` が残る）。したがって全fixtureで同等の完全structural evidenceがあるとは主張しない。正常対照を含めCandidate contextが変化すること自体は品質向上の証明ではない。TruthはすべてOwner確認待ちで、モデル品質評価・実モデルbenchmarkは **NOT_RUN** のまま。
+最終的なoffline prompt comparison は **READY_WITH_LIMITATION**。Deletion fixture の `src/legacy-token.js` は既存の意図的なsensitive-path filterに該当し、snapshotから除外されていた。synthetic module/importの両方を中立名 `legacy-parser.js` に変更し、security filter自体は変更せず再実行した。8/8 fixtureで実CodeGraph symbol evidenceがCandidate promptへ投影され、8/8でBaseline/Candidate prompt bytesとSHA-256が異なる。change-record coverageとcleanupは全fixtureでcomplete/pass。Structural statusは7件 `complete`、renameは`partial`（renameに伴うimport/declaration行に `NO_OVERLAPPING_SYMBOL` / `NON_LINE_RECORD` が残る）。したがって全fixtureで同等の完全structural evidenceがあるとは主張しない。正常対照を含めCandidate contextが変化すること自体は品質向上の証明ではない。元のfixture Truthは `pending-owner-confirmation` のまま保持し、PoCの手動診断には別のscoring-only Owner-confirmed projectionを使用した。offline comparison自体はモデル品質評価ではなく、品質推定は下記PoC制約の範囲に限る。
 
 | Fixture | B / M / H (Git SHA) | Structural / cleanup | Internal / projected symbols | Batches / records / coverage | Baseline → Candidate bytes (Δ) | Baseline SHA-256 → Candidate SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -78,9 +78,9 @@ offline runnerのテストは完全なsource tree、Base/Headの構文とfixture
 | `synthetic-authorization-regression-v1` | `b5a3c9d1163e73583e2e1891b0a973b88edcd852` / same / `b3aa7109d397981e5766e3181293583eb97222e3` | complete / PASS | 4 / 1 (`canManage`) | 1 / 2 / complete | 1908 → 2066 (+158) | `e8f341efd0c1ede97f26edc17274866427ee234bd182989d0ac0ad3455768619` → `3beb332d91cbe2cfb538825053d7c9e6afa4dc8dae31d7af8be8e8a12b6e7c61` |
 | `synthetic-related-test-contract-v1` | `5d702adcde8cdbf36bd846417dbb39aca314cf29` / same / `dc7ef5a3f6d9161a2b97753a594a8fad9929a211` | complete / PASS | 6 / 1 (`parseList`) | 1 / 2 / complete | 1726 → 1879 (+153) | `bbea92240a78852f5f49338a86a7abcb3e486a3bca0b5674bf630cbd41056094` → `f94b82a5135ae13c88f6b0b99dbb7543a719c5310c580373c7fe125e07803ad6` |
 
-全fixtureのchange-record coverageはcomplete、Candidateは各1 batch。Baseline/Candidate prompt bytes合計は45,202 bytes（1 repeat、16 prompt）。最大promptは8,041 bytesで、Compilerの既定上限60,000 bytes以内。2 repeatsなら90,404 bytes（今回のpromptをそのまま再利用した場合）。全fixtureでBaseline/Candidateのprompt digestは異なる。tokenizer/model未選定のためtoken見積りは `NOT_RUN`。将来2 repeatsを計画する場合は最大32 review requests（Baseline 16 / Candidate 16、今回各Candidate 1 batch）だが、これは承認済み実行枠ではない。実model callsは0、cost/token usageはUNKNOWN。
+全fixtureのchange-record coverageはcomplete、Candidateは各1 batch。Baseline/Candidate prompt bytes合計は45,202 bytes（1 repeat、16 prompt）。最大promptは8,041 bytesで、Compilerの既定上限60,000 bytes以内。2 repeatsなら90,404 bytes（今回のpromptをそのまま再利用した場合）。全fixtureでBaseline/Candidateのprompt digestは異なる。これは下記PoCで実使用されたprompt packの事前offline測定であり、2 repeats/32 requestsは実行枠・承認ではない。
 
-Before any model execution, a trusted verifier must validate an Owner decision containing at least:
+The following is the minimum authorization contract for any future execution outside the explicitly bounded local PoC recorded below (including production or additional source transmission). It is not a claim that the local PoC satisfied this contract and does not authorize further runs. A trusted verifier must validate an Owner decision containing at least:
 
 ```yaml
 fixture_ids: [explicit list]
@@ -97,24 +97,26 @@ trusted_authorization_source: PENDING_OWNER_INPUT
 stop_conditions: PENDING_OWNER_INPUT
 ```
 
-None of these values is approved by this offline work. The existing Phase A verifier remains deny-fixed; no generic approval registry or production egress permission was added.
+These are future-authorization fields, not approval claims for this work. The existing Phase A verifier remains deny-fixed; no generic approval registry or production egress permission was added.
 
-## 提案する実モデル比較（未実行）
+## 完了したローカルPoC（診断専用、2026-12-06）
 
-提案規模は **8 fixture × 2方式（Baseline/Candidate）× 2 repeat = 最大32 review run**。各 run 内の batch/model call 数は別に記録する。Reference model は任意で、今回の計画には含めない。
+固定8 fixture × 2方式 × 1 repeat の16回を逐次実行した。モデルは `gemma4:e4b`（digest `c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb`）、prompt pack SHA-256 `5dd39b00a7e8e57f7273b46bf60ca49ec06b076f5101f21d1010bf5aa4349080`、fixture manifest digest `ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d`。16/16 callsを完了し、retry/fallbackなし。合計17,230 tokens、最大prompt 8,041 bytes。Docker networkは `none`、外部接続probeは `ENETUNREACH`、model storeはread-only、Truthはinference containerにmountしていない。
 
-| 項目 | 今回の記録 |
-| --- | --- |
-| Baseline / Candidate | 1 repeat の16 runをplanned、すべて `unexecuted`。2 repeat時の最大32 runは未実行 |
-| 実行を止めた理由 | `PHASE_A_MODEL_ACTIVATION_NOT_APPROVED`。trusted Owner verifier、実行用 model ID、送信範囲、budget の承認を確認できない |
-| requested model ID | 未選定・未承認 |
-| actual attempted model IDs / fallback model IDs | `[]` / `[]`（attempt 自体なし） |
-| fixture/snapshot identity | 上表のsynthetic fixture IDと固定Git B/M/H SHA |
-| prompt bytes / input tokens / output tokens | Baseline/Candidate prompt bytesは上のoffline表で生成・記録。token usageはUNKNOWN（モデル実行なし） |
-| model calls / retries / 429 | `0 / 0 / 0`（未実行のため） |
-| elapsed time / actual model cost | UNKNOWN / `0 USD`（model call なし） |
-| 32 run 実行時の想定費用 | UNKNOWN（model 未選定・未承認） |
-| TP / FP / FN、Precision / Recall、重大見逃し | 未測定。ゼロとして報告しない |
+### 結果と解釈
+
+| 手動診断（failed応答も含む。正式品質指標ではない） | TP | FP | FN | Precision | Recall | Critical misses | Critical/Major/High misses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 6 | 1 | 2 | 85.7% | 75.0% | 0 | 2 |
+| Candidate | 7 | 0 | 1 | 100% | 87.5% | 0 | 1 |
+
+- 16応答中14件は `status: failed, coverage: 0`、正常対照2件のみ `status: success, coverage: 1`。失敗応答のfindingsを上表で診断的にadjudicateしたが、これらは正式成功レビューとして数えない。
+- strict aggregatorは正常対照の1 paired slotだけを採点し、両方式ともTP/FP/FNは0、Precision/Recallは `null`。比較状態は `partial` で、8予定slot中1 slotのみ。正式比較は不成立。
+- Candidateの診断差分は主に `LONG-001` の検出による。両方式とも `SPLIT-002` を見逃し、renameの構造Evidenceもpartialだった。
+- Baselineは7,444 input / 912 output tokens、210.053秒。Candidateは7,913 / 961 tokens、148.040秒。実行順序とmodel loading/cache等の影響を分離できず、CodeGraph解析時間も含まないため、速度比較に使えない。
+- 元の結果JSONは変更せず、SHA-256を記録する。comparison summary: `0cb53b01b56f5461cbf37fb53cb5567aaec3c72fafb02adcb34c077b2890dc6a`。per-call results: `6169f76f46439512a86180f4a3f75e86997b1445a19ad44100c6ac81dbac32c9`。prompt pack: `5dd39b00a7e8e57f7273b46bf60ca49ec06b076f5101f21d1010bf5aa4349080`。保存先は `/tmp/opencode/ocr-codegraph-benchmark-poc-rootless-2026-12-06/`。
+
+このPoCは **COMPLETED_WITH_LIMITATIONS** として終了する。追加の推論、再benchmark、tokenizer選定、ベンチマーク基盤の一般化は行わない。Phase B Issue #156、merge、release、production activationは引き続きHOLD。
 
 ## 集計と解釈のルール
 
@@ -131,6 +133,6 @@ None of these values is approved by this offline work. The existing Phase A veri
 
 ## 次の判断
 
-Owner が truth を確認した後、同じ安価な model ID、同じ固定 fixture/snapshot、同じ repeat 数・ルールで実行する。実モデル有効化、追加 source 送信、対象 model、budget はそれぞれ別途承認・検証が必要で、offline テストはそれらを解除しない。
+このPoCの次の工程としての再実行は計画しない。Phase Bや追加benchmarkを再開する場合は、別途Human Ownerの判断と承認済みscopeが必要であり、本記録およびofflineテストはそれらを認可しない。
 
 Candidate の採用候補条件は Baseline に対する Recall 向上、Precision 非悪化、Critical/Major の新規見逃しなし。費用、時間、batch 数、model call 数、retry/429 とともに Owner が判断する。最大32 run の小標本を一般化・統計的保証として扱わない。429 exhaustion の後に追加実行しない。
