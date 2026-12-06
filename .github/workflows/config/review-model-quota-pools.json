@@ -1,5 +1,6 @@
 {
   "schema_version": "1",
+  "max_recovery_probes": 1,
   "pools": [
     {
       "pool_id": "claude",
