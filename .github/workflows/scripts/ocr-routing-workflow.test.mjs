@@ -129,7 +129,11 @@ test('workflow compiles only the Phase A helper projection and binds each eviden
   assert.match(host, /requestedMode:\s*process\.env\.OCR_CODEGRAPH_PHASE_A_MODE/);
   assert.match(host, /routingMode:\s*mode/);
   assert.match(host, /routingAuthorized:\s*process\.env\.ROUTING_START_AUTHORIZED === 'true'/);
-  assert.match(host, /evidence:\s*phaseACompilation\.evidence/);
+  // F-001 wiring: the same prepared evidence array is bound once and flows
+  // through compilation, validation, and execution.
+  assert.match(host, /const evidence = phaseACompilation\.evidence;/);
+  assert.match(host, /compileReviewBatches\(\{\s*context,\s*evidence,/);
+  assert.match(host, /validateBatchPlan\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,/);
   assert.match(host, /phaseACompilation\.actualMode === 'codegraph'/);
   assert.match(host, /batchId:\s*batch\.id/);
   assert.match(host, /prompt:\s*batch\.prompt/);
