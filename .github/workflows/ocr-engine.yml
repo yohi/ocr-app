@@ -543,13 +543,39 @@ jobs:
               limits,
               prNumber,
             });
+            // Full Phase A authorization breakdown: every count is measured
+            // directly from the compiler diagnostics (no subtraction). The
+            // legacy route contributes no evidence, so all evidence counters
+            // stay zero there.
             const suppliedEvidenceCount = phaseACompilation.actualMode === 'codegraph'
               ? structural.evidenceRecords.length
               : 0;
-            const droppedEvidenceCount = compiledPlan.diagnostics
-              .filter(item => ['EVIDENCE_DROPPED', 'EVIDENCE_BUDGET_DROPPED'].includes(item.code))
-              .reduce((total, item) => total + item.count, 0);
-            const acceptedEvidenceCount = Math.max(0, suppliedEvidenceCount - droppedEvidenceCount);
+            const phaseADiagnosticCount = code => compiledPlan.diagnostics
+              .filter(item => item.code === code)
+              .reduce((total, item) => total + (Number.isSafeInteger(item.count) ? item.count : 0), 0);
+            const authorizedEvidenceCount = phaseADiagnosticCount('EVIDENCE_AUTHORIZED');
+            const notAdoptableEvidenceCount = phaseADiagnosticCount('EVIDENCE_NOT_ADOPTABLE');
+            const securityDeniedEvidenceCount = phaseADiagnosticCount('EVIDENCE_SECURITY_DENIED');
+            const nonProjectableEvidenceCount = phaseADiagnosticCount('EVIDENCE_NON_PROJECTABLE');
+            const deduplicatedEvidenceCount = phaseADiagnosticCount('EVIDENCE_DEDUPLICATED');
+            const budgetDroppedEvidenceCount = phaseADiagnosticCount('EVIDENCE_BUDGET_DROPPED');
+            const includedInPromptEvidenceCount = phaseADiagnosticCount('EVIDENCE_INCLUDED_IN_PROMPT');
+            const droppedEvidenceCount = notAdoptableEvidenceCount +
+              securityDeniedEvidenceCount +
+              nonProjectableEvidenceCount +
+              deduplicatedEvidenceCount +
+              budgetDroppedEvidenceCount;
+            const acceptedEvidenceCount = authorizedEvidenceCount;
+            const phaseAEvidenceBreakdown = [
+              `provided=${suppliedEvidenceCount}`,
+              `authorized=${authorizedEvidenceCount}`,
+              `not_adoptable=${notAdoptableEvidenceCount}`,
+              `security_denied=${securityDeniedEvidenceCount}`,
+              `non_projectable=${nonProjectableEvidenceCount}`,
+              `deduplicated=${deduplicatedEvidenceCount}`,
+              `budget_dropped=${budgetDroppedEvidenceCount}`,
+              `included_in_prompt=${includedInPromptEvidenceCount}`,
+            ];
             const planValidation = validateBatchPlan({
               context,
               batches: compiledPlan.batches,
@@ -593,6 +619,7 @@ jobs:
               `reason=${phaseAReason}`,
               `accepted=${acceptedEvidenceCount}`,
               `dropped=${droppedEvidenceCount}`,
+              ...phaseAEvidenceBreakdown,
               `change_coverage=${compiledPlan.coverage.complete ? 'complete' : 'incomplete'}`,
               `prompt_bytes=${promptBytes}`,
               `model=${selectedModelId}`,
@@ -751,6 +778,7 @@ jobs:
               `structural=${phaseACompilation.structuralStatus}`,
               `accepted=${acceptedEvidenceCount}`,
               `dropped=${droppedEvidenceCount}`,
+              ...phaseAEvidenceBreakdown,
               `change_coverage=${result.coverage === 1 ? 'complete' : 'incomplete'}`,
               `prompt_bytes=${promptBytes}`,
               `model=${selectedModelId}`,

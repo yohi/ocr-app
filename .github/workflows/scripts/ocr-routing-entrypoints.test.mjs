@@ -695,7 +695,7 @@ for (const [name, reason] of [
       const phaseALogs = result.logs.filter(line => line.startsWith('OCR_PHASE_A '));
       assert.ok(phaseALogs.length <= 1);
       assert.ok(phaseALogs.every(line =>
-        /^OCR_PHASE_A requested=(?:off|enabled) actual=(?:legacy|codegraph) analysis=(?:skipped|complete|partial|unavailable) structural=(?:skipped|complete|partial|unavailable) reason=[a-z0-9_]{1,64} accepted=\d+ dropped=\d+ change_coverage=(?:complete|incomplete) prompt_bytes=\d+ model=[A-Za-z0-9._:/+-]{1,128} analysis_elapsed_ms=\d+ compile_elapsed_ms=\d+ status=compiled$/.test(line)));
+        /^OCR_PHASE_A requested=(?:off|enabled) actual=(?:legacy|codegraph) analysis=(?:skipped|complete|partial|unavailable) structural=(?:skipped|complete|partial|unavailable) reason=[a-z0-9_]{1,64} accepted=\d+ dropped=\d+ provided=\d+ authorized=\d+ not_adoptable=\d+ security_denied=\d+ non_projectable=\d+ deduplicated=\d+ budget_dropped=\d+ included_in_prompt=\d+ change_coverage=(?:complete|incomplete) prompt_bytes=\d+ model=[A-Za-z0-9._:/+-]{1,128} analysis_elapsed_ms=\d+ compile_elapsed_ms=\d+ status=compiled$/.test(line)));
       assert.deepEqual(
         result.logs.filter(line => !line.startsWith('OCR_PHASE_A ')),
         [...(diagnostic ? [diagnostic] : []), reason],
