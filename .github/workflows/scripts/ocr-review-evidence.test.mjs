@@ -281,6 +281,45 @@ test('selectAuthorizedSource uses the merge-base identity for base-side blobs', 
   assert.equal(result.source.content, 'base source');
 });
 
+test('base rename evidence is authorized against the canonical changed-record path', {
+  skip: !hasEvidenceApi,
+}, () => {
+  const oldPath = 'src/old.js';
+  const canonicalPath = 'src/new.js';
+  const normalized = evidenceModule.normalizeEvidence({
+    records: [makeRecord({
+      snapshot: { side: 'base', commitSha: BASE_SHA },
+      location: { path: oldPath, startLine: 5, endLine: 5 },
+    })],
+    snapshots,
+  });
+  const result = evidenceModule.projectAuthorizedEvidence({
+    evidence: normalized.evidence,
+    mode: 'real',
+    snapshots,
+    legacyScope: {
+      reviewable_files: [{ path: canonicalPath, status: 'renamed' }],
+      excluded_files: [],
+    },
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: [{ path: canonicalPath, status: 'renamed' }],
+      excludedFiles: [],
+    },
+    changeRecords: [{
+      path: canonicalPath,
+      oldPath,
+      newPath: canonicalPath,
+      side: 'base',
+      line: 5,
+      kind: 'delete',
+      content: 'update(value)',
+    }],
+  });
+
+  assert.deepEqual(result.dispositions, ['AUTHORIZED']);
+});
+
 test('source authorization is bound to the exact evidence side and commit SHA', {
   skip: !hasEvidenceApi,
 }, async () => {

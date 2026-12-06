@@ -508,17 +508,23 @@ function matchesLegacySymbolDetail(item, {
   changeRecords,
   snapshots,
 } = {}) {
+  const authorizationPath = item?.snapshot?.side === 'base'
+    ? changeRecords?.find(record =>
+      record?.side === 'base' &&
+      (record.oldPath === item.location.path || record.path === item.location.path),
+    )?.path ?? item.location.path
+    : item?.location?.path;
   if (
     !Array.isArray(changeRecords) ||
     verifiedSelection?.complete !== true ||
     !Array.isArray(verifiedSelection.reviewableFiles) ||
     !Array.isArray(verifiedSelection.excludedFiles) ||
-    !verifiedSelection.reviewableFiles.some(file => file?.path === item.location.path) ||
-    verifiedSelection.excludedFiles.some(file => file?.path === item.location.path) ||
+    !verifiedSelection.reviewableFiles.some(file => file?.path === authorizationPath) ||
+    verifiedSelection.excludedFiles.some(file => file?.path === authorizationPath) ||
     !Array.isArray(legacyScope?.reviewable_files) ||
     !Array.isArray(legacyScope?.excluded_files) ||
-    !legacyScope.reviewable_files.some(file => file?.path === item.location.path) ||
-    legacyScope.excluded_files.some(file => file?.path === item.location.path)
+    !legacyScope.reviewable_files.some(file => file?.path === authorizationPath) ||
+    legacyScope.excluded_files.some(file => file?.path === authorizationPath)
   ) return { authorized: false, mismatch: 'scope' };
   const expectedSha = item.snapshot.side === 'head'
     ? snapshots?.headSha
@@ -537,7 +543,7 @@ function matchesLegacySymbolDetail(item, {
   const recordsInRange = changeRecords.filter(record =>
     record &&
     record.side === item.snapshot.side &&
-    record.path === item.location.path &&
+    record.path === authorizationPath &&
     ['add', 'delete'].includes(record.kind) &&
     Number.isSafeInteger(record.line) &&
     record.line >= item.location.startLine &&
