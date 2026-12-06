@@ -704,3 +704,145 @@ test('offline projection accepts only the module fixed synthetic fixture', {
   assert.deepEqual(rejected.evidence, []);
   assert.ok(rejected.denied.every(item => item.reason === 'OFFLINE_SYNTHETIC_FIXTURE_REQUIRED'));
 });
+
+test('real evidence projection classifies denials into security failures and safe non-adoptable evidence', {
+  skip: !hasEvidenceApi,
+}, () => {
+  const projection = evidenceModule.projectAuthorizedEvidence;
+  const deps = overrides => ({
+    mode: 'real',
+    legacyScope: overrides?.legacyScope ?? changedScope,
+    verifiedSelection: overrides?.verifiedSelection ?? {
+      complete: true,
+      reviewableFiles: changedScope.reviewable_files,
+      excludedFiles: [],
+    },
+    changeRecords: overrides?.changeRecords ?? changedRecords,
+    snapshots,
+    ...overrides,
+  });
+  // Claims that keep the normalized identity shape (mutating only the field a
+  // hostile provider could tamper with) start from the normalizeEvidence output,
+  // so classification is exercised exactly where the projection sees it.
+  const baseNormalized = evidenceModule.normalizeEvidence({
+    records: [makeRecord()],
+    snapshots,
+  }).evidence[0];
+  const claim = overrides =>
+    JSON.parse(JSON.stringify({ ...baseNormalized, ...overrides }));
+
+  // 1. Authorized claim keeps its disposition tied to the projection.
+  const authorized = projection({ evidence: [claim()], ...deps() });
+  assert.deepEqual(authorized.dispositions, ['AUTHORIZED']);
+
+  // 2. Token binding missing on an in-range changed record is a safe non-adoptable.
+  const ordinaryRecords = [{
+    path: 'src/changed.js',
+    side: 'head',
+    line: 6,
+    kind: 'add',
+    content: 'return value * 3;',
+  }];
+  const nonAdoptable = projection({
+    evidence: [claim()],
+    ...deps({ changeRecords: ordinaryRecords }),
+  });
+  assert.deepEqual(nonAdoptable.evidence, []);
+  assert.equal(nonAdoptable.denied.length, 1);
+  assert.deepEqual(nonAdoptable.dispositions, ['NOT_ADOPTABLE']);
+
+  // 3. A confirmed snapshot mismatch cannot be downgraded to non-adoptable.
+  const mismatchedShas = projection({
+    evidence: [claim({ snapshot: { side: 'head', commitSha: 'f'.repeat(40) } })],
+    ...deps(),
+  });
+  assert.deepEqual(mismatchedShas.dispositions, ['SECURITY_FAILURE']);
+
+  // 4. An unreviewable or excluded path claim is a security failure.
+  const unreviewed = projection({
+    evidence: [claim({ location: { path: 'src/unreviewed.js', startLine: 4, endLine: 8 } })],
+    ...deps(),
+  });
+  assert.deepEqual(unreviewed.dispositions, ['SECURITY_FAILURE']);
+  const excluded = projection({
+    evidence: [claim()],
+    ...deps({
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles: [{ path: 'src/other.js', status: 'modified' }],
+        excludedFiles: [{ path: 'src/changed.js', status: 'modified', exclude_reason: 'policy' }],
+      },
+    }),
+  });
+  assert.deepEqual(excluded.dispositions, ['SECURITY_FAILURE']);
+
+  // 5. No canonical change record inside the claimed range: the missing overlap
+  //    cannot be distinguished from a range masquerade, so it stays fail-closed.
+  const noRecordsInRange = projection({
+    evidence: [claim({ location: { path: 'src/changed.js', startLine: 9, endLine: 10 } })],
+    ...deps(),
+  });
+  assert.deepEqual(noRecordsInRange.dispositions, ['SECURITY_FAILURE']);
+  const tokenOutOfClaimedRange = projection({
+    evidence: [claim({ location: { path: 'src/changed.js', startLine: 1, endLine: 2 } })],
+    ...deps(),
+  });
+  assert.deepEqual(tokenOutOfClaimedRange.dispositions, ['SECURITY_FAILURE']);
+
+  // 6. An identity-shape violation stays a security failure.
+  const malformed = projection({
+    evidence: [{ kind: 'symbol', location: { path: 'src/changed.js', startLine: 4, endLine: 8 } }],
+    ...deps(),
+  });
+  assert.deepEqual(malformed.dispositions, ['SECURITY_FAILURE']);
+
+  // 7. Non-symbol parsed kinds (relation) are excluded from the model projection
+  //    without being a security failure.
+  const relation = projection({
+    evidence: [makeRelationRecord()],
+    ...deps(),
+  });
+  assert.deepEqual(relation.dispositions, ['NOT_ADOPTABLE']);
+
+  // 8. Dispositions line up with the evidence items one-to-one, in order.
+  const mixed = projection({
+    evidence: [
+      claim(),
+      claim({ location: { path: 'src/changed.js', startLine: 9, endLine: 10 } }),
+    ],
+    ...deps(),
+  });
+  assert.deepEqual(mixed.dispositions, ['AUTHORIZED', 'SECURITY_FAILURE']);
+
+  // 9. Offline and invalid modes cannot downgrade their denials either.
+  const offline = projection({ evidence: [makeRecord()], mode: 'offline' });
+  assert.deepEqual(offline.dispositions, ['SECURITY_FAILURE']);
+  const invalidMode = projection({ evidence: [makeRecord()], mode: 'invented' });
+  assert.deepEqual(invalidMode.dispositions, ['SECURITY_FAILURE']);
+
+  // 10. Denied item shape stays exactly {kind, reason} for existing consumers.
+  assert.deepEqual(nonAdoptable.denied, [{
+    kind: 'symbol',
+    reason: 'ADDITIONAL_EGRESS_NOT_APPROVED',
+  }]);
+});
+
+test('matchesLegacySymbol keeps authorizing a token-bearing record bound inside the claimed range', {
+  skip: !hasEvidenceApi,
+}, () => {
+  const normalized = evidenceModule.normalizeEvidence({ records: [makeRecord()], snapshots });
+  const result = evidenceModule.projectAuthorizedEvidence({
+    evidence: normalized.evidence,
+    legacyScope: changedScope,
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: changedScope.reviewable_files,
+      excludedFiles: [],
+    },
+    changeRecords: changedRecords,
+    snapshots,
+    mode: 'real',
+  });
+  assert.equal(result.evidence.length, 1);
+  assert.deepEqual(result.dispositions, ['AUTHORIZED']);
+});

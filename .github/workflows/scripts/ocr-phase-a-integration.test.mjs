@@ -366,10 +366,15 @@ test('production-equivalent offline integration: real context generation drives 
     // dropped 0 above). Projecting each record into a model-visible claim
     // strips the snapshot side, so the base+head authorizations of the same
     // symbol collapse into one unique claim per changed symbol
-    // (duplicate-claim collapse). Therefore the compiler must report exactly
-    // two collapsed duplicates and nothing else — in particular no
+    // (duplicate-claim collapse). The diagnostics must therefore measure the
+    // exact partition without subtraction: 4 authorized claims, 2 collapses,
+    // and 2 unique claims included in the model prompts — in particular no
     // EVIDENCE_BUDGET_DROPPED and no authorization losses.
-    assert.deepEqual(compiledPlan.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 2 }]);
+    assert.deepEqual(compiledPlan.diagnostics, [
+      { code: 'EVIDENCE_AUTHORIZED', count: 4 },
+      { code: 'EVIDENCE_DEDUPLICATED', count: 2 },
+      { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 2 },
+    ]);
 
     // --- Batched Review Execution through the real routing/host code with
     // only the Routing Authority and LLM Host boundaries mocked. ---
