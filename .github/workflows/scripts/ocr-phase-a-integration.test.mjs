@@ -50,6 +50,25 @@ test('Legacy mode uses batch receipts without a Phase A attempt binding', () => 
   }), { onAttemptReceipt });
 });
 
+test('no changed records is an ordinary Legacy fallback, not a boundary failure', () => {
+  const prepared = preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: {},
+    structuralContext: {
+      available: false,
+      status: 'unavailable',
+      reason: 'no_changed_records',
+      cleanupComplete: true,
+    },
+  });
+
+  assert.equal(prepared.actualMode, 'legacy');
+  assert.equal(prepared.downgraded, true);
+  assert.equal(prepared.reason, 'no_changed_records');
+});
+
 test('ocr-engine.yml propagates the same authorized evidence through compilation, validation, and execution', () => {
   const workflow = readFileSync(new URL('../ocr-engine.yml', import.meta.url), 'utf8');
   const hostStepStart = workflow.indexOf('      - name: Run Antigravity review host');

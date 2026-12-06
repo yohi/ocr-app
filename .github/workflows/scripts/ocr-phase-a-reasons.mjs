@@ -14,6 +14,7 @@ export const FALLBACK_REASONS = Object.freeze(new Set([
   'total_timeout',
   'snapshot_unavailable',
   'snapshot_partial',
+  'no_changed_records',
   'index_unavailable',
   'side_unavailable',
   'file_limit',
