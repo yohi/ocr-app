@@ -79,6 +79,28 @@ function compiledFixture(paths = ['src/a.js', 'src/b.js']) {
   return { context, batches: compiled.batches };
 }
 
+function certifiedQuotaBatchFixture(batchCount) {
+  const paths = Array.from({ length: batchCount }, (_, index) => `src/batch-${index}.js`);
+  const { context, batches } = compiledFixture(paths);
+  const attested = {
+    executablePath: '/attested/agy',
+    executableIdentity: { resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) },
+    targetRoot: '/tmp/trusted',
+    readCliIdentity: () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
+  };
+  const catalog = {
+    schema_version: '1',
+    catalog_version: '1.0.0',
+    models: [
+      { model_id: 'claude-opus-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: ['claude-sonnet-x', 'gemini-neon-x'] },
+      { model_id: 'claude-sonnet-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
+      { model_id: 'gemini-neon-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
+    ],
+    strategies: { deep: { preferred_model_id: 'claude-opus-x' }, fast: { preferred_model_id: 'gemini-neon-x' } },
+  };
+  return { attested, batches, catalog, context };
+}
+
 test('runs every compiled batch and merges findings once', async () => {
   const { context, batches } = compiledFixture();
   const seen = [];
@@ -255,27 +277,55 @@ test('model output cannot forge the rate-limit batch stop signal', async () => {
   assert.equal(result.coverage, 1);
 });
 
+test('a retry ending in 429 preserves exhaustion and stops later batches', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { context, batches } = compiledFixture(['src/a.js', 'src/b.js']);
+  const invoked = [];
+  const spawns = [];
+  const notifications = [];
+  const receipts = [];
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const result = await runBatchedReview({
+    context,
+    batches,
+    prNumber: 123,
+    invokeBatch: (batch, index, { recordAttempt }) => {
+      invoked.push(index);
+      let primaryAttempts = 0;
+      return runHost({
+        prompt: batch.prompt,
+        cwd: '/tmp/trusted',
+        env: { OCR_LLM_MODEL: 'primary', ANTIGRAVITY_FALLBACK_MODEL: 'fallback' },
+        maxRetries: 1,
+        retryDelayMs: 0,
+        onAttemptReceipt: recordAttempt,
+        spawn: (_command, args) => {
+          const model = args[args.indexOf('--model') + 1];
+          spawns.push(model);
+          if (model === 'primary' && primaryAttempts++ === 0) {
+            return childFor(JSON.stringify({ error: 'context canceled' }));
+          }
+          return childFor('', { stderr: rateLimit, exitCode: 3 });
+        },
+      });
+    },
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    onRateLimitExhausted: details => notifications.push(details),
+    writeResult: () => {},
+  });
+
+  assert.deepEqual(invoked, [0]);
+  assert.deepEqual(spawns, ['primary', 'primary', 'fallback', 'fallback']);
+  assert.deepEqual(notifications, [{ remainingBatches: 1 }]);
+  assert.deepEqual(receipts.map(receipt => receipt.status), ['failed', 'unexecuted']);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+});
+
 test('quota pool state is inherited by later batches and stops futile same-pool attempts', async () => {
   const { runHost } = await import('./antigravity-host.mjs');
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  const attested = {
-    executablePath: '/attested/agy',
-    executableIdentity: { resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) },
-    targetRoot: '/tmp/trusted',
-    readCliIdentity: () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
-  };
-  const paths = Array.from({ length: 4 }, (_, index) => `src/batch-${index}.js`);
-  const { context, batches } = compiledFixture(paths);
-  const catalog = {
-    schema_version: '1',
-    catalog_version: '1.0.0',
-    models: [
-      { model_id: 'claude-opus-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: ['claude-sonnet-x', 'gemini-neon-x'] },
-      { model_id: 'claude-sonnet-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
-      { model_id: 'gemini-neon-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
-    ],
-    strategies: { deep: { preferred_model_id: 'claude-opus-x' }, fast: { preferred_model_id: 'gemini-neon-x' } },
-  };
+  const { attested, batches, catalog, context } = certifiedQuotaBatchFixture(4);
   const poolState = createQuotaPoolState({
     config: { schema_version: '1', pools: [
       { pool_id: 'claude', models: ['claude-opus-x', 'claude-sonnet-x'] },
@@ -535,24 +585,7 @@ test('a verified empty selection skips while a plan with no batch receipt cannot
 test('historical regression: 18 batches collapse repeated claude pool 429s into one recorded attempt', async () => {
   const { runHost } = await import('./antigravity-host.mjs');
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  const attested = {
-    executablePath: '/attested/agy',
-    executableIdentity: { resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) },
-    targetRoot: '/tmp/trusted',
-    readCliIdentity: () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
-  };
-  const paths = Array.from({ length: 18 }, (_, index) => `src/batch-${index}.js`);
-  const { context, batches } = compiledFixture(paths);
-  const catalog = {
-    schema_version: '1',
-    catalog_version: '1.0.0',
-    models: [
-      { model_id: 'claude-opus-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: ['claude-sonnet-x', 'gemini-neon-x'] },
-      { model_id: 'claude-sonnet-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
-      { model_id: 'gemini-neon-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
-    ],
-    strategies: { deep: { preferred_model_id: 'claude-opus-x' }, fast: { preferred_model_id: 'gemini-neon-x' } },
-  };
+  const { attested, batches, catalog, context } = certifiedQuotaBatchFixture(18);
   const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n';
   const validBatchReview = {
     schema_version: '1.0', mode: 'review', status: 'success',

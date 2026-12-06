@@ -745,6 +745,7 @@ async function runMode({
         continue;
       }
     }
+    const recoveryProbe = quotaGate?.recoveryProbe === true;
     // Model approval is required before, not after, the last-resort attempt.
     if (certifiedRoute && terminalCandidateEnabled && modelIndex === models.length - 1) {
       const entry = modelCatalog?.models?.find(item => item?.model_id === currentModel);
@@ -879,7 +880,6 @@ async function runMode({
           // Pool accounting cannot authorize, fabricate, or invalidate a review.
         }
       }
-      allCandidatesRateLimited = allCandidatesRateLimited && rateLimited;
       if (routingMode === 'shadow' || certifiedRoute) {
         emitEvent('attempt_completed', currentIndex, normalizeAntigravityModel(currentModel), attemptResult, Date.now() - startedAt, null);
         if (certifiedRoute && auditIncomplete) return complete(candidateFailure('AUDIT_INCOMPLETE'));
@@ -894,6 +894,10 @@ async function runMode({
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }
       if (validatedResult) {
+        if (recoveryProbe && validatedResult.status !== 'success' && modelIndex < models.length - 1) {
+          shouldFallback = true;
+          break;
+        }
         if (terminalFlowEnabled && validatedResult.status === 'failed' && modelIndex < models.length - 1) {
           shouldFallback = true;
           break;
@@ -903,6 +907,13 @@ async function runMode({
 
       const errorMessage = childResult.error?.message ?? validationMessage ?? 'Antigravity host returned invalid output';
       if (rateLimited && usableQuotaPoolState) {
+        if (modelIndex < models.length - 1) {
+          shouldFallback = true;
+          break;
+        }
+        return complete(candidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));
+      }
+      if (recoveryProbe) {
         if (modelIndex < models.length - 1) {
           shouldFallback = true;
           break;

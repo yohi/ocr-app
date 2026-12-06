@@ -2109,7 +2109,7 @@ test('legacy off mode skips a same-pool fallback after a rate limit and keeps th
   assert.deepEqual(seen, ['legacy-opus']);
 });
 
-test('a model-specific failure does not suppress same-pool fallback candidates', async () => {
+async function runAlphaPoolHost({ authorizeBeforeSpawn, spawn }) {
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
   const seen = [];
   const poolState = createQuotaPoolState({
@@ -2120,14 +2120,22 @@ test('a model-specific failure does not suppress same-pool fallback candidates',
     model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
     modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
     onAttemptEvent: () => {}, onDiagnostic: () => {},
+    ...(authorizeBeforeSpawn ? { authorizeBeforeSpawn } : {}),
     quotaPoolState: poolState,
     spawn: (_command, args) => {
       const model = args[args.indexOf('--model') + 1];
       seen.push(model);
-      return seen.length === 1
-        ? childFor('', { stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n', exitCode: 3 })
-        : childFor(JSON.stringify(validReview));
+      return spawn(model);
     },
+  });
+  return { result, seen, poolState };
+}
+
+test('a model-specific failure does not suppress same-pool fallback candidates', async () => {
+  const { result, seen, poolState } = await runAlphaPoolHost({
+    spawn: model => model === 'cert-primary'
+      ? childFor('', { stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n', exitCode: 3 })
+      : childFor(JSON.stringify(validReview)),
   });
   assert.equal(result.status, 'success');
   assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a']);
@@ -2135,21 +2143,11 @@ test('a model-specific failure does not suppress same-pool fallback candidates',
 });
 
 test('quota pool state does not alter authentication failure handling', async () => {
-  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  const seen = [];
-  const poolState = createQuotaPoolState({
-    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
-  });
-  const result = await runHost({
-    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
-    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
-    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
-    onAttemptEvent: () => {}, onDiagnostic: () => {},
-    quotaPoolState: poolState,
-    spawn: (_command, args) => {
-      seen.push(args[args.indexOf('--model') + 1]);
-      return childFor('', { stderr: 'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401,"code_kind":"http"}\n', exitCode: 3 });
-    },
+  const { result, seen, poolState } = await runAlphaPoolHost({
+    spawn: () => childFor('', {
+      stderr: 'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401,"code_kind":"http"}\n',
+      exitCode: 3,
+    }),
   });
   assert.equal(result.status, 'failed');
   assert.deepEqual(seen, ['cert-primary']);
@@ -2158,22 +2156,9 @@ test('quota pool state does not alter authentication failure handling', async ()
 });
 
 test('quota pool state does not alter authorization denial handling', async () => {
-  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  const seen = [];
-  const poolState = createQuotaPoolState({
-    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
-  });
-  const result = await runHost({
-    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
-    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
-    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
-    onAttemptEvent: () => {},
+  const { result, seen, poolState } = await runAlphaPoolHost({
     authorizeBeforeSpawn: () => false,
-    quotaPoolState: poolState,
-    spawn: (_command, args) => {
-      seen.push(args[args.indexOf('--model') + 1]);
-      return childFor(JSON.stringify(validReview));
-    },
+    spawn: () => childFor(JSON.stringify(validReview)),
   });
   assert.equal(result.status, 'failed');
   assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED');
@@ -2262,6 +2247,41 @@ test('a recovery probe after pool expiry counts as a real attempt and reruns bou
   assert.equal(afterProbe.status, 'failed');
   // Probe budget of one: the pool is retried exactly once after expiry, then frozen.
   assert.deepEqual(seen, ['legacy-opus', 'legacy-opus']);
+});
+
+test('a failed recovery probe spawns once before trying a different quota pool', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] },
+      { pool_id: 'beta', models: ['cert-fallback-b'] },
+    ] },
+    ttlMs: 1_000,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 1_001;
+
+  const seen = [];
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a', 'cert-fallback-b'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 2, retryDelayMs: 0,
+    onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return model === 'cert-fallback-b'
+        ? childFor(JSON.stringify(validReview))
+        : childFor(JSON.stringify({ error: 'context canceled' }));
+    },
+  });
+
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-b']);
+  assert.equal(poolState.evaluate('cert-fallback-a').blocked, true);
 });
 
 test('invalid quota pool state objects are ignored instead of breaking the review', async () => {
