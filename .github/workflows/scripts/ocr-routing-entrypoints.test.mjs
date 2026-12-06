@@ -185,7 +185,29 @@ function fixture(count = 1) {
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
     'ocr-structural-context.mjs': { buildBatchEvidence },
-    'ocr-phase-a-workflow.mjs': { preparePhaseACompilation, phaseAAttemptOptions },
+    'ocr-phase-a-workflow.mjs': {
+      preparePhaseACompilation,
+      preparePhaseAHostReview: input => {
+        const phaseACompilation = preparePhaseACompilation(input);
+        const evidence = phaseACompilation.evidence;
+        const { compileReviewBatches, validateBatchPlan } = modules['ocr-review-context-compiler.mjs'];
+        const compiledPlan = compileReviewBatches({
+          context: input.context,
+          evidence,
+          limits: input.limits,
+          prNumber: input.prNumber,
+        });
+        const planValidation = validateBatchPlan({
+          context: input.context,
+          batches: compiledPlan.batches,
+          evidence,
+          limits: input.limits,
+          prNumber: input.prNumber,
+        });
+        return { phaseACompilation, evidence, compiledPlan, planValidation };
+      },
+      phaseAAttemptOptions,
+    },
     'evaluate-routing-publish.mjs': { evaluatePublishEligibility },
     'update-check-run.mjs': checkRun,
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,
