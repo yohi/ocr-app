@@ -842,6 +842,67 @@ test('real evidence is snapshot-bound and projected only when its symbol matches
   assert.deepEqual(excludedResult.batches[0].dto.evidence, []);
 });
 
+test('renamed files project authorized base-only evidence at the canonical model path', {
+  skip: !hasCompilerApi,
+}, () => {
+  const oldPath = 'src/old.js';
+  const canonicalPath = 'src/new.js';
+  const diff = [
+    `diff --git a/${oldPath} b/${canonicalPath}`,
+    'similarity index 80%',
+    `rename from ${oldPath}`,
+    `rename to ${canonicalPath}`,
+    `--- a/${oldPath}`,
+    `+++ b/${canonicalPath}`,
+    '@@ -1 +1 @@',
+    '-function baseOnly() {}',
+    '+function headOnly() {}',
+  ].join('\n');
+  const records = [...extractChangeRecords({ diff, snapshots }).records];
+  const reviewableFiles = [{ path: canonicalPath, status: 'renamed' }];
+  const context = {
+    internalContext: {
+      snapshots,
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles,
+        excludedFiles: [],
+      },
+      rules: { schema_version: '1', groups: [] },
+      records,
+      fallbackDiff: diff,
+    },
+    legacyContext: {
+      base_ref: 'main',
+      commit_sha: HEAD_SHA,
+      reviewable_files: reviewableFiles,
+      excluded_files: [],
+      rules: { schema_version: '1', groups: [] },
+      diff,
+    },
+  };
+  const baseOnlyEvidence = {
+    ...allowedSymbol(oldPath, 'baseOnly'),
+    snapshot: { side: 'base', commitSha: BASE_SHA },
+  };
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [baseOnlyEvidence],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  });
+
+  assert.equal(result.coverage.complete, true);
+  assert.deepEqual(result.batches[0].dto.evidence, [{
+    kind: 'symbol',
+    location: { path: canonicalPath, startLine: 1, endLine: 1 },
+    symbol: { name: 'baseOnly' },
+    role: 'changed',
+    certainty: 'observed',
+  }]);
+  assert.doesNotMatch(JSON.stringify(result.batches[0].dto.evidence), /src\/old\.js/);
+});
+
 test('bare projected symbols are rejected at compiler ingress', {
   skip: !hasCompilerApi,
 }, () => {

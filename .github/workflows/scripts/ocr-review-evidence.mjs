@@ -502,18 +502,21 @@ function matchesLegacySymbol(item, dependencies) {
   return matchesLegacySymbolDetail(item, dependencies).authorized;
 }
 
+function canonicalEvidencePath(item, changeRecords) {
+  if (item?.snapshot?.side !== 'base') return item?.location?.path;
+  return changeRecords?.find(record =>
+    record?.side === 'base' &&
+    (record.oldPath === item.location.path || record.path === item.location.path),
+  )?.path ?? item.location.path;
+}
+
 function matchesLegacySymbolDetail(item, {
   legacyScope,
   verifiedSelection,
   changeRecords,
   snapshots,
 } = {}) {
-  const authorizationPath = item?.snapshot?.side === 'base'
-    ? changeRecords?.find(record =>
-      record?.side === 'base' &&
-      (record.oldPath === item.location.path || record.path === item.location.path),
-    )?.path ?? item.location.path
-    : item?.location?.path;
+  const authorizationPath = canonicalEvidencePath(item, changeRecords);
   if (
     !Array.isArray(changeRecords) ||
     verifiedSelection?.complete !== true ||
@@ -642,7 +645,7 @@ export function projectAuthorizedEvidence({
       projected.push({
         kind: 'symbol',
         location: {
-          path: item.location.path,
+          path: canonicalEvidencePath(item, changeRecords),
           startLine: item.location.startLine,
           endLine: item.location.endLine,
         },

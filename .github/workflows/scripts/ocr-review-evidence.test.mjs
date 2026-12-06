@@ -318,6 +318,12 @@ test('base rename evidence is authorized against the canonical changed-record pa
   });
 
   assert.deepEqual(result.dispositions, ['AUTHORIZED']);
+  assert.deepEqual(result.evidence[0].location, {
+    path: canonicalPath,
+    startLine: 5,
+    endLine: 5,
+  });
+  assert.doesNotMatch(JSON.stringify(result.evidence), /src\/old\.js/);
 });
 
 test('source authorization is bound to the exact evidence side and commit SHA', {
