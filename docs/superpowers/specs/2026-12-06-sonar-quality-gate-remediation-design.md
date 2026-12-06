@@ -19,8 +19,12 @@ thresholds, excluding tests from analysis, or changing review behavior.
   the same assertions and scenarios.
 - Reduce `preparePhaseACompilation` cognitive complexity by extracting
   decision/helper logic without changing its contract.
-- Remove the no-op `continue`; apply the reported optional-chain simplifications
-  where equivalent.
+- The no-op `continue` finding (`javascript:S3626`) was reported against
+  `.github/workflows/scripts/ocr-phase-a-workflow.mjs` and is closed in the
+  SonarCloud analysis for PR #160. The current module contains no `continue`,
+  so this item is verified complete and must not be treated as a pending
+  source change. Apply any still-open optional-chain findings only where
+  equivalent.
 - Preserve unrelated untracked user files in the PR worktree.
 
 ## Verification

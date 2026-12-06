@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Resolve PR #160's SonarCloud new-code duplication gate failure and clean up its reported maintainability findings without changing behavior or thresholds.
+**Goal:** Track the remediation of PR #160's SonarCloud findings without changing behavior or thresholds.
 
 **Architecture:** Extract repeated test fixtures and host/routing setup into test-only helpers, keeping scenario-specific assertions in their current tests. Refactor Phase A compilation into named internal helpers and simplify the flagged control flow with behavior preserved.
 
@@ -71,7 +71,7 @@
 - [ ] **Step 1: Add or confirm assertions** for disabled mode, authorization failure, boundary failure, Legacy downgrade, and authorized CodeGraph evidence using current public outcomes.
 - [ ] **Step 2: Run `.github/workflows/scripts/ocr-review-pipeline.test.mjs`** and establish the existing contract is covered before refactoring.
 - [ ] **Step 3: Extract private helpers** to reduce `preparePhaseACompilation` Cognitive Complexity below 16 without altering returned values or thrown codes.
-- [ ] **Step 4: Remove the flow-neutral `continue`** in the evidence loop by expressing the same two inclusion conditions in one branch.
+- [x] **Step 4: Remove the flow-neutral `continue`** (`javascript:S3626`) in `.github/workflows/scripts/ocr-phase-a-workflow.mjs`. SonarCloud's PR #160 analysis reports this finding as closed; the current implementation has no `continue` in that module, so no further code change is required for this item.
 - [ ] **Step 5: Replace the Sonar-flagged safe nested checks with optional chaining** only where null/undefined behavior is identical.
 - [ ] **Step 6: Run the focused review-pipeline and structural-context tests** and confirm all contract assertions pass.
 
