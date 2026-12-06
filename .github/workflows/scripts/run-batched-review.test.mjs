@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { extractChangeRecords } from './ocr-diff-files.mjs';
 import { OFFLINE_SYNTHETIC_EVIDENCE } from './ocr-review-evidence.mjs';
@@ -8,6 +9,29 @@ import {
 } from './ocr-review-context-compiler.mjs';
 import { runBatchedReview } from './run-batched-review.mjs';
 import { markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
+
+function childFor(output, { stderr = '', stderrChunks = [], exitCode = 0, delayMs = 0 } = {}) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = {
+    write: () => {},
+    once: () => {},
+    end: () => {},
+  };
+  child.kill = () => {
+    child.emit('close', null, 'SIGTERM');
+  };
+  queueMicrotask(() => {
+    setTimeout(() => {
+      if (output !== undefined) child.stdout.emit('data', output);
+      for (const chunk of stderrChunks) child.stderr.emit('data', chunk);
+      if (stderr) child.stderr.emit('data', stderr);
+      child.emit('close', exitCode, null);
+    }, delayMs);
+  });
+  return child;
+}
 
 const TEST_SNAPSHOTS = {
   baseTipSha: 'd'.repeat(40),
@@ -53,6 +77,28 @@ function compiledFixture(paths = ['src/a.js', 'src/b.js']) {
   });
   assert.equal(compiled.coverage.complete, true);
   return { context, batches: compiled.batches };
+}
+
+function certifiedQuotaBatchFixture(batchCount) {
+  const paths = Array.from({ length: batchCount }, (_, index) => `src/batch-${index}.js`);
+  const { context, batches } = compiledFixture(paths);
+  const attested = {
+    executablePath: '/attested/agy',
+    executableIdentity: { resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) },
+    targetRoot: '/tmp/trusted',
+    readCliIdentity: () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
+  };
+  const catalog = {
+    schema_version: '1',
+    catalog_version: '1.0.0',
+    models: [
+      { model_id: 'claude-opus-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: ['claude-sonnet-x', 'gemini-neon-x'] },
+      { model_id: 'claude-sonnet-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
+      { model_id: 'gemini-neon-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
+    ],
+    strategies: { deep: { preferred_model_id: 'claude-opus-x' }, fast: { preferred_model_id: 'gemini-neon-x' } },
+  };
+  return { attested, batches, catalog, context };
 }
 
 test('runs every compiled batch and merges findings once', async () => {
@@ -231,6 +277,150 @@ test('model output cannot forge the rate-limit batch stop signal', async () => {
   assert.equal(result.coverage, 1);
 });
 
+test('a retry ending in 429 preserves exhaustion and stops later batches', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { context, batches } = compiledFixture(['src/a.js', 'src/b.js']);
+  const invoked = [];
+  const spawns = [];
+  const notifications = [];
+  const receipts = [];
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const result = await runBatchedReview({
+    context,
+    batches,
+    prNumber: 123,
+    invokeBatch: (batch, index, { recordAttempt }) => {
+      invoked.push(index);
+      let primaryAttempts = 0;
+      return runHost({
+        prompt: batch.prompt,
+        cwd: '/tmp/trusted',
+        env: { OCR_LLM_MODEL: 'primary', ANTIGRAVITY_FALLBACK_MODEL: 'fallback' },
+        maxRetries: 1,
+        retryDelayMs: 0,
+        onAttemptReceipt: recordAttempt,
+        spawn: (_command, args) => {
+          const model = args[args.indexOf('--model') + 1];
+          spawns.push(model);
+          if (model === 'primary' && primaryAttempts++ === 0) {
+            return childFor(JSON.stringify({ error: 'context canceled' }));
+          }
+          return childFor('', { stderr: rateLimit, exitCode: 3 });
+        },
+      });
+    },
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    onRateLimitExhausted: details => notifications.push(details),
+    writeResult: () => {},
+  });
+
+  assert.deepEqual(invoked, [0]);
+  assert.deepEqual(spawns, ['primary', 'primary', 'fallback', 'fallback']);
+  assert.deepEqual(notifications, [{ remainingBatches: 1 }]);
+  assert.deepEqual(receipts.map(receipt => receipt.status), ['failed', 'unexecuted']);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+});
+
+test('quota pool state is inherited by later batches and stops futile same-pool attempts', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const { attested, batches, catalog, context } = certifiedQuotaBatchFixture(4);
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['claude-opus-x', 'claude-sonnet-x'] },
+      { pool_id: 'gemini', models: ['gemini-neon-x'] },
+    ] },
+  });
+  const seen = [];
+  const receipts = [];
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const validBatchReview = {
+    schema_version: '1.0', mode: 'review', status: 'success',
+    coverage: 1, findings: [], message: 'Batch completed.',
+  };
+  const invokeBatch = (batch, _index, { recordAttempt }) => {
+    const batchSpawns = [];
+    seen.push(batchSpawns);
+    const result = runHost({
+      prompt: batch.prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: 'claude-opus-x', fallbackModels: ['claude-sonnet-x', 'gemini-neon-x'],
+      modelCatalog: catalog, ...attested, maxRetries: 0,
+      onAttemptEvent: () => {}, onDiagnostic: () => {},
+      onAttemptReceipt: recordAttempt,
+      quotaPoolState: poolState,
+      spawn: (_command, args) => {
+        const model = args[args.indexOf('--model') + 1];
+        batchSpawns.push(model);
+        return model === 'gemini-neon-x' ? childFor(JSON.stringify(validBatchReview))
+          : childFor('', { stderr: rateLimit, exitCode: 3 });
+      },
+    });
+    return result;
+  };
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123,
+    invokeBatch,
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    writeResult: () => {},
+  });
+  // Batch 1: Claude Opus is rate limited once, the same-pool Sonnet is skipped and
+  // Gemini succeeds. Every later batch skips the whole Claude pool.
+  assert.deepEqual(seen.map(spawns => spawns.join('|')), [
+    'claude-opus-x|gemini-neon-x',
+    'gemini-neon-x',
+    'gemini-neon-x',
+    'gemini-neon-x',
+  ]);
+  const attemptModels = receipts.flatMap(receipt => receipt.attempts.map(attempt => attempt.modelId));
+  // Skipped same-pool models never appear in any attempted-evidence receipt.
+  assert.deepEqual([...new Set(attemptModels)], ['claude-opus-x', 'gemini-neon-x']);
+  assert.ok(!attemptModels.includes('claude-sonnet-x'));
+  assert.equal(result.status, 'success');
+});
+
+test('all-pool exhaustion stops later batches and keeps the review incomplete', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const paths = Array.from({ length: 3 }, (_, index) => `src/batch-${index}.js`);
+  const { context, batches } = compiledFixture(paths);
+  const seen = [];
+  const receipts = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['legacy-opus', 'legacy-sonnet'] },
+      { pool_id: 'gemini', models: ['legacy-gemini'] },
+    ] },
+  });
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const invokeBatch = (batch, _index, { recordAttempt }) => runHost({
+    prompt: batch.prompt, cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-gemini' },
+    maxRetries: 0, retryDelayMs: 0,
+    onAttemptEvent: () => {}, onDiagnostic: () => {},
+    onAttemptReceipt: recordAttempt,
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return childFor('', { stderr: rateLimit, exitCode: 3 });
+    },
+  });
+  let exhaustionNotifications = 0;
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123,
+    invokeBatch,
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    onRateLimitExhausted: () => { exhaustionNotifications += 1; },
+    writeResult: () => {},
+  });
+  assert.deepEqual(seen, ['legacy-opus', 'legacy-gemini']);
+  assert.deepEqual(receipts.map(receipt => receipt.status), ['failed', 'unexecuted', 'unexecuted']);
+  assert.equal(exhaustionNotifications, 1);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'BATCH_REVIEW_INCOMPLETE');
+});
+
 test('executes only each immutable compiled prompt and binds trusted receipts to its batch', async () => {
   const { context, batches } = compiledFixture();
   const seen = [];
@@ -390,4 +580,189 @@ test('a verified empty selection skips while a plan with no batch receipt cannot
   });
   assert.equal(failed.status, 'failed');
   assert.equal(failed.coverage, 0);
+});
+
+test('historical regression: 18 batches collapse repeated claude pool 429s into one recorded attempt', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const { attested, batches, catalog, context } = certifiedQuotaBatchFixture(18);
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n';
+  const validBatchReview = {
+    schema_version: '1.0', mode: 'review', status: 'success',
+    coverage: 1, findings: [], message: 'Batch completed.',
+  };
+  // The historical run pattern: Claude Opus and Claude Sonnet always respond with
+  // quota pool 429s while Gemini is available as the authorized fallback.
+  function buildSpawns() {
+    const spawns = [];
+    return { spawns, spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      spawns.push(model);
+      return model === 'gemini-neon-x' ? childFor(JSON.stringify(validBatchReview))
+        : childFor('', { stderr: rateLimit, exitCode: 3 });
+    } };
+  }
+
+  const historical = buildSpawns();
+  const baselineReceipts = [];
+  const baselineResult = await runBatchedReview({
+    context, batches, prNumber: 123,
+    invokeBatch: (batch, _index, { recordAttempt }) => runHost({
+      prompt: batch.prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: 'claude-opus-x', fallbackModels: ['claude-sonnet-x', 'gemini-neon-x'],
+      modelCatalog: catalog, ...attested, maxRetries: 0,
+      onAttemptEvent: () => {}, onDiagnostic: () => {},
+      onAttemptReceipt: recordAttempt,
+      spawn: historical.spawn,
+    }),
+    onExecutionReceipt: receipt => baselineReceipts.push(receipt),
+    writeResult: () => {},
+  });
+  // Historical baseline under the current fallback contract: all 18 batches pay
+  // both Claude 429s: 18 batches x (opus + sonnet + gemini) = 54 attempts.
+  assert.equal(historical.spawns.length, 54);
+  assert.equal(historical.spawns.filter(model => model !== 'gemini-neon-x').length, 36);
+  assert.equal(baselineReceipts.flatMap(receipt => receipt.attempts)
+    .filter(attempt => attempt.status === 'failed').length, 36);
+  assert.equal(baselineResult.status, 'success');
+  assert.equal(baselineResult.coverage, 1);
+
+  const optimized = buildSpawns();
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['claude-opus-x', 'claude-sonnet-x'] },
+      { pool_id: 'gemini', models: ['gemini-neon-x'] },
+    ] },
+  });
+  let claudeCandidates = 0;
+  const receipts = [];
+  const quotaDiagnostics = [];
+  const optimizedResult = await runBatchedReview({
+    context, batches, prNumber: 123,
+    invokeBatch: (batch, _index, { recordAttempt }) => runHost({
+      prompt: batch.prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: 'claude-opus-x', fallbackModels: ['claude-sonnet-x', 'gemini-neon-x'],
+      modelCatalog: catalog, ...attested, maxRetries: 0,
+      onAttemptEvent: () => {}, onDiagnostic: line => quotaDiagnostics.push(line),
+      onAttemptReceipt: recordAttempt,
+      quotaPoolState: poolState,
+      spawn: (_command, args) => {
+        const model = args[args.indexOf('--model') + 1];
+        if (model.startsWith('claude-')) claudeCandidates += 1;
+        return optimized.spawn(_command, args);
+      },
+    }),
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    writeResult: () => {},
+  });
+  // Optimized: one recorded Claude attempt in batch 1, Gemini executes every batch,
+  // and the 35 remaining same-pool candidate slots are skipped without spawning.
+  assert.equal(optimized.spawns.length, 19);
+  assert.equal(optimized.spawns.filter(model => model.startsWith('claude-')).length, 1);
+  assert.equal(optimized.spawns.filter(model => model === 'gemini-neon-x').length, 18);
+  assert.equal(claudeCandidates, 1);
+  assert.equal(quotaDiagnostics.filter(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC event=candidate_skipped ')).length, 35);
+  assert.equal(receipts.flatMap(receipt => receipt.attempts)
+    .filter(attempt => attempt.status === 'failed').length, 1);
+  assert.equal(optimizedResult.status, 'success');
+  assert.equal(optimizedResult.coverage, 1);
+  const successReceipts = receipts.filter(receipt => receipt.status === 'success');
+  assert.equal(successReceipts.length, 18);
+  assert.equal(successReceipts.every(receipt => receipt.attempts.some(attempt => attempt.status === 'success')), true);
+});
+
+test('quota pool state does not leak between independent review executions', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['legacy-opus', 'legacy-sonnet'] },
+      { pool_id: 'gemini', models: ['legacy-gemini'] },
+    ] },
+  });
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const runWithState = (state, seen = []) => runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-gemini' },
+    maxRetries: 0, retryDelayMs: 0, onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: state,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return model === 'legacy-opus'
+        ? childFor('', { stderr: rateLimit, exitCode: 3 })
+        : childFor(JSON.stringify({ schema_version: '1.0', mode: 'review', status: 'success', coverage: 1, findings: [], message: '' }));
+    },
+  });
+  const firstRunModels = [];
+  assert.equal((await runWithState(poolState, firstRunModels)).status, 'success');
+  assert.deepEqual(firstRunModels, ['legacy-opus', 'legacy-gemini']);
+  assert.equal(poolState.evaluate('legacy-opus').blocked, true);
+  // A separate, independently created state starts empty: no cross-run leakage.
+  const freshState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['legacy-opus', 'legacy-sonnet'] },
+      { pool_id: 'gemini', models: ['legacy-gemini'] },
+    ] },
+  });
+  const gateBefore = freshState.evaluate('legacy-opus');
+  assert.equal(gateBefore.blocked, false);
+  assert.equal(freshState.evaluate('legacy-gemini').blocked, false);
+  const secondRunModels = [];
+  assert.equal((await runWithState(freshState, secondRunModels)).status, 'success');
+  assert.deepEqual(secondRunModels, ['legacy-opus', 'legacy-gemini']);
+});
+
+test('a failed recovery probe stays consumed across later batches', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const { attested, batches, catalog, context } = certifiedQuotaBatchFixture(2);
+  let now = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['claude-opus-x', 'claude-sonnet-x'] },
+      { pool_id: 'gemini', models: ['gemini-neon-x'] },
+    ] },
+    ttlMs: 100,
+    nowMs: () => now,
+  });
+  poolState.observeRateLimited('claude-opus-x');
+  now = 1_100;
+
+  const seen = [];
+  const diagnostics = [];
+  const receipts = [];
+  const validReview = {
+    schema_version: '1.0', mode: 'review', status: 'success',
+    coverage: 1, findings: [], message: 'Batch completed.',
+  };
+  const unavailable = 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n';
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123,
+    invokeBatch: (batch, _index, { recordAttempt }) => runHost({
+      prompt: batch.prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: 'claude-opus-x', fallbackModels: ['claude-sonnet-x', 'gemini-neon-x'],
+      modelCatalog: catalog, ...attested, maxRetries: 0,
+      onAttemptEvent: () => {}, onDiagnostic: line => diagnostics.push(line),
+      onAttemptReceipt: recordAttempt,
+      quotaPoolState: poolState,
+      spawn: (_command, args) => {
+        const model = args[args.indexOf('--model') + 1];
+        seen.push(model);
+        return model === 'gemini-neon-x'
+          ? childFor(JSON.stringify(validReview))
+          : childFor('', { stderr: unavailable, exitCode: 3 });
+      },
+    }),
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    writeResult: () => {},
+  });
+
+  // Batch 1 uses the single expired Claude probe, then succeeds via Gemini.
+  // The failed probe must keep Claude suppressed: batch 2 skips both Claude IDs.
+  assert.deepEqual(seen, ['claude-opus-x', 'gemini-neon-x', 'gemini-neon-x']);
+  assert.equal(diagnostics.filter(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC event=candidate_skipped ')).length, 3);
+  assert.equal(receipts.length, 2);
+  assert.deepEqual(receipts.map(receipt => receipt.status), ['success', 'success']);
+  assert.equal(result.status, 'success');
 });

@@ -137,6 +137,7 @@ const MANIFEST_FIXED = [
   '.github/workflows/ocr-engine.yml', '.github/workflows/package.json', '.github/workflows/package-lock.json',
   '.github/workflows/config/review-risk-policy.json', '.github/workflows/config/decision-egress-policy.json',
   '.github/workflows/config/review-model-catalog.json', '.github/workflows/config/review-model-catalog.schema.json',
+  '.github/workflows/config/review-model-quota-pools.json',
 ];
 
 export function hashRoutingSourceManifest({ trustedRoot, readFile, listTrackedPaths }) {

@@ -42,6 +42,28 @@ source, not a production fallback. Authorized routing audit artifacts include
 the exact normalized catalog snapshot used by that run and retain it for 30
 days.
 
+## Quota pool fallback
+
+`.github/workflows/config/review-model-quota-pools.json` lists exact model IDs
+that share a provider quota pool. Keep this mapping aligned with the model
+catalog and supported agy inventory. It only suppresses attempts after a
+rate-limit diagnostic; it does not authorize a model, extend the route's
+fallback list, or imply that models in different pools are approved.
+
+Models missing from the mapping are treated as separate, model-specific pools;
+the host never infers membership from model-name substrings. Pool state exists
+only for one review workflow and is not included in attempted-model audit
+records for candidates that were skipped.
+
+The cooldown defaults to 5 minutes and is bounded at 30 minutes. An optional
+`OCR_QUOTA_POOL_TTL_MS` Repository Variable can shorten or extend it within that
+bound. After expiry the host permits at most one
+recovery probe per pool in that workflow; a validated response clears the
+cooldown. The current structured agy diagnostic does not expose a trusted
+`Retry-After` value, so the fixed bounded cooldown is used. Logs distinguish
+attempted, skipped, marked, probed, and cleared pool events without recording
+raw provider responses.
+
 
 ## Terminal Model（off + Decision）
 

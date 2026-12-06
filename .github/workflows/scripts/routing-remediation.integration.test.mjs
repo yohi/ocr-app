@@ -74,6 +74,7 @@ function trustedCentralCheckout() {
     '.github/workflows/config/decision-egress-policy.json': '{}\n',
     '.github/workflows/config/review-model-catalog.json': '{}\n',
     '.github/workflows/config/review-model-catalog.schema.json': '{}\n',
+    '.github/workflows/config/review-model-quota-pools.json': '{"schema_version":"1","pools":[]}\n',
   });
   const digest = path => `sha256:${createHash('sha256').update(readFileSync(join(root, path))).digest('hex')}`;
   const sourceManifestSha256 = hashRoutingSourceManifest({ trustedRoot: root, readFile: path => readFileSync(join(root, path)),

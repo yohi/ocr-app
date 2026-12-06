@@ -277,3 +277,62 @@ test('formats OCR review failure summary from fixed facts only', () => {
   assert.equal(hostileFacts, 'OCR_REVIEW_FAILURE: レビュー実行に失敗しました。');
   assert.doesNotMatch(hostileFacts, /private-model|Bearer|ghp_PRIVATE|provider response/);
 });
+
+test('quota pool diagnostics round-trip fixed bounded fields', () => {
+  const { formatQuotaPoolDiagnostic, parseQuotaPoolDiagnostic } = publicFailure;
+  const scenarios = [
+    { event: 'pool_marked', pool: 'claude', model: 'claude-opus-test-high', reason: 'rate_limited', marks: 1, expiresInMs: 300_000 },
+    { event: 'candidate_skipped', pool: 'claude', model: 'claude-sonnet-test-high', reason: 'pool_unavailable', marks: 1, expiresInMs: 291_000 },
+    { event: 'candidate_skipped', pool: 'claude', model: 'claude-sonnet-test-high', reason: 'probes_exhausted', marks: 2, expiresInMs: 0 },
+    { event: 'recovery_probe', pool: 'gemini', model: 'gemini-4-test-high', reason: 'expired', marks: 1, expiresInMs: 0 },
+    { event: 'pool_cleared', pool: 'gemini', model: 'gemini-4-test-high', reason: 'recovered', marks: 1, expiresInMs: null },
+    { event: 'pool_disabled', pool: 'unavailable', model: 'unavailable', reason: 'config_invalid', marks: 0, expiresInMs: null },
+  ];
+  for (const scenario of scenarios) {
+    const line = formatQuotaPoolDiagnostic(scenario);
+    assert.ok(line.length <= 384, line);
+    assert.deepEqual(parseQuotaPoolDiagnostic(line), {
+      event: scenario.event,
+      pool: scenario.pool,
+      model: scenario.model,
+      reason: scenario.reason,
+      marks: String(scenario.marks),
+      expiresInMs: scenario.expiresInMs === null ? 'na' : String(scenario.expiresInMs),
+    }, line);
+  }
+});
+
+test('quota pool diagnostic accepts the implicit singleton pool id', () => {
+  const { formatQuotaPoolDiagnostic, parseQuotaPoolDiagnostic } = publicFailure;
+  const line = formatQuotaPoolDiagnostic({
+    event: 'pool_marked', pool: 'model:unknown-model', model: 'unknown-model',
+    reason: 'rate_limited', marks: 1, expiresInMs: 123_000,
+  });
+  const parsed = parseQuotaPoolDiagnostic(line);
+  assert.equal(parsed.pool, 'unavailable');
+  assert.equal(parsed.model, 'unknown-model');
+  const redacted = formatQuotaPoolDiagnostic({
+    event: 'pool_marked', pool: 'claude', model: 'sk-sk-credential-shaped-value-with-enough-length',
+    reason: 'rate_limited', marks: 1, expiresInMs: 300_000,
+  });
+  assert.match(redacted, /^OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=claude model=unavailable /);
+  assert.deepEqual(parseQuotaPoolDiagnostic(redacted), {
+    event: 'pool_marked', pool: 'claude', model: 'unavailable',
+    reason: 'rate_limited', marks: '1', expiresInMs: '300000',
+  });
+});
+
+test('quota pool diagnostic rejects untrusted or malformed diagnostic lines', () => {
+  const { parseQuotaPoolDiagnostic } = publicFailure;
+  for (const line of [
+    'OCR_QUOTA_POOL_DIAGNOSTIC event=unknown pool=claude model=m reason=rate_limited marks=1 expires_in_ms=1',
+    'OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=UPPER model=m reason=rate_limited marks=1 expires_in_ms=1',
+    'OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=claude model=m reason=rate_limited marks=99999 expires_in_ms=1',
+    'OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=claude model=m reason=rate_limited marks=1 expires_in_ms=999999999999',
+    'OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=claude model=claude-opus-test-high reason=something_else marks=1 expires_in_ms=1',
+    `OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=claude model=${'a'.repeat(200)} reason=rate_limited marks=1 expires_in_ms=1`,
+    'OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked model=claude-opus-test-high reason=rate_limited marks=1',
+  ]) {
+    assert.equal(parseQuotaPoolDiagnostic(line), null, line);
+  }
+});
