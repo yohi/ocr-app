@@ -213,55 +213,158 @@ function sortAndDeduplicateProjectedEvidence(evidence) {
 }
 
 function normalizeProjectedEvidenceInput(evidence) {
-  if (!Array.isArray(evidence)) return { evidence: [], dropped: 1 };
-  if (evidence.length === 0) return { evidence: [], dropped: 0 };
+  if (!Array.isArray(evidence)) {
+    return { evidence: [], dropped: 1, nonProjectable: 1, deduplicated: 0 };
+  }
+  if (evidence.length === 0) {
+    return { evidence: [], dropped: 0, nonProjectable: 0, deduplicated: 0 };
+  }
   const normalized = [];
-  let dropped = 0;
+  let nonProjectable = 0;
   for (const item of evidence) {
     const record = normalizeProjectedSymbol(item);
     if (!record) {
-      dropped += 1;
+      nonProjectable += 1;
       continue;
     }
     normalized.push(record);
   }
   const uniqueEvidence = sortAndDeduplicateProjectedEvidence(normalized);
+  const deduplicated = normalized.length - uniqueEvidence.length;
   return {
     evidence: uniqueEvidence,
-    dropped: dropped + normalized.length - uniqueEvidence.length,
+    dropped: nonProjectable + deduplicated,
+    nonProjectable,
+    deduplicated,
   };
 }
 
-function normalizeEvidenceInput(evidence, { snapshots, legacyScope, evidenceMode = 'real' } = {}) {
-  if (!Array.isArray(evidence)) return { evidence: [], dropped: 1 };
-  if (evidence.length === 0) return { evidence: [], dropped: 0 };
+function normalizeEvidenceInput(evidence, {
+  snapshots,
+  legacyScope,
+  verifiedSelection,
+  changeRecords,
+  evidenceMode = 'real',
+} = {}) {
+  if (!Array.isArray(evidence)) {
+    return {
+      evidence: [],
+      dropped: 1,
+      classification: {
+        provided: 0,
+        authorized: 0,
+        notAdoptable: 0,
+        securityDenied: 0,
+        nonProjectable: 1,
+        deduplicated: 0,
+      },
+    };
+  }
+  if (evidence.length === 0) {
+    return {
+      evidence: [],
+      dropped: 0,
+      classification: {
+        provided: 0,
+        authorized: 0,
+        notAdoptable: 0,
+        securityDenied: 0,
+        nonProjectable: 0,
+        deduplicated: 0,
+      },
+    };
+  }
 
   if (evidenceMode === 'benchmark') {
     const normalized = normalizeEvidence({ records: evidence, snapshots });
     if (normalized.issues.length > 0 || normalized.evidence.length !== evidence.length) {
-      return { evidence: [], dropped: evidence.length };
+      return {
+        evidence: [],
+        dropped: evidence.length,
+        classification: {
+          provided: evidence.length,
+          authorized: 0,
+          notAdoptable: 0,
+          securityDenied: 0,
+          nonProjectable: evidence.length,
+          deduplicated: 0,
+        },
+      };
     }
-    const projected = normalized.evidence
-      .filter(item => item.kind === 'symbol')
-      .map(projectEvidenceSymbol);
+    const symbolItems = normalized.evidence.filter(item => item.kind === 'symbol');
+    const projectedSymbols = symbolItems.map(projectEvidenceSymbol);
+    const nonProjectableSymbols = projectedSymbols
+      .filter(item => item === null || item === undefined).length;
+    const safeProjection = normalizeProjectedEvidenceInput(projectedSymbols.filter(Boolean));
+    const projectedSymbolCount = symbolItems.length;
+    const authorizedCount = safeProjection.evidence.length;
     return {
-      evidence: normalizeProjectedEvidenceInput(projected).evidence,
-      dropped: normalized.evidence.length - projected.length,
+      evidence: safeProjection.evidence,
+      dropped: normalized.evidence.length - projectedSymbolCount +
+        nonProjectableSymbols + safeProjection.dropped,
+      classification: {
+        provided: evidence.length,
+        authorized: authorizedCount,
+        notAdoptable: normalized.evidence.length - projectedSymbolCount,
+        securityDenied: 0,
+        nonProjectable: nonProjectableSymbols + safeProjection.nonProjectable,
+        deduplicated: safeProjection.deduplicated,
+      },
     };
   }
   if (evidenceMode === 'offline') {
     const offline = projectAuthorizedEvidence({ evidence, mode: 'offline' });
     if (offline.denied.length === 0) {
-      return normalizeProjectedEvidenceInput(offline.evidence.map(projectEvidenceSymbol));
+      const safeProjection = normalizeProjectedEvidenceInput(offline.evidence.map(projectEvidenceSymbol));
+      return {
+        evidence: safeProjection.evidence,
+        dropped: safeProjection.nonProjectable + safeProjection.deduplicated,
+        classification: {
+          provided: evidence.length,
+          authorized: safeProjection.evidence.length,
+          notAdoptable: 0,
+          securityDenied: 0,
+          nonProjectable: safeProjection.nonProjectable,
+          deduplicated: safeProjection.deduplicated,
+        },
+      };
     }
-    return { evidence: [], dropped: evidence.length };
+    // An offline-mode fixture mismatch is a verified mode-contract violation.
+    return {
+      evidence: [],
+      dropped: evidence.length,
+      classification: {
+        provided: evidence.length,
+        authorized: 0,
+        notAdoptable: 0,
+        securityDenied: evidence.length,
+        nonProjectable: 0,
+        deduplicated: 0,
+      },
+    };
   }
-  if (evidenceMode !== 'real') return { evidence: [], dropped: evidence.length };
+  if (evidenceMode !== 'real') {
+    return {
+      evidence: [],
+      dropped: evidence.length,
+      classification: {
+        provided: evidence.length,
+        authorized: 0,
+        notAdoptable: 0,
+        securityDenied: 0,
+        nonProjectable: evidence.length,
+        deduplicated: 0,
+      },
+    };
+  }
 
   const normalized = normalizeEvidence({ records: evidence, snapshots });
   const projected = projectAuthorizedEvidence({
     evidence: normalized.evidence,
     legacyScope,
+    verifiedSelection,
+    changeRecords,
+    snapshots,
     mode: 'real',
   });
   const safeProjection = normalizeProjectedEvidenceInput(projected.evidence);
@@ -269,6 +372,17 @@ function normalizeEvidenceInput(evidence, { snapshots, legacyScope, evidenceMode
     evidence: safeProjection.evidence,
     dropped: evidence.length - normalized.evidence.length +
       projected.denied.length + safeProjection.dropped,
+    classification: {
+      provided: evidence.length,
+      authorized: safeProjection.evidence.length,
+      notAdoptable: projected.dispositions
+        .filter(disposition => disposition === 'NOT_ADOPTABLE').length,
+      securityDenied: projected.dispositions
+        .filter(disposition => disposition === 'SECURITY_FAILURE').length,
+      nonProjectable: evidence.length - normalized.evidence.length +
+        safeProjection.nonProjectable,
+      deduplicated: safeProjection.deduplicated,
+    },
   };
 }
 
@@ -375,6 +489,12 @@ export function buildModelReviewDTO({ context, batch } = {}) {
   const normalizedEvidence = normalizeEvidenceInput(batch?.evidence ?? [], {
     snapshots: parts.snapshots,
     legacyScope: parts.legacy,
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: parts.reviewableFiles,
+      excludedFiles: parts.excludedFiles,
+    },
+    changeRecords: parts.internal.records,
     evidenceMode: 'real',
   });
   return makeDTO({ parts, batch, evidence: normalizedEvidence.evidence });
@@ -633,6 +753,12 @@ function compileReviewBatchesInternal({
     const normalizedInputEvidence = normalizeEvidenceInput(evidence, {
       snapshots: parts.snapshots,
       legacyScope: parts.legacy,
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles: parts.reviewableFiles,
+        excludedFiles: parts.excludedFiles,
+      },
+      changeRecords: parts.internal.records,
       evidenceMode,
     });
     const reviewablePathSet = new Set(files);
@@ -645,7 +771,6 @@ function compileReviewBatchesInternal({
       dropped: normalizedInputEvidence.dropped + unreviewedEvidenceDropped,
     };
     const relationEdges = extractBatchRelations(evidence, parts.snapshots, files);
-
     const grouped = groupFilesIntoBatches({
       files,
       diffByFile,
@@ -718,9 +843,26 @@ function compileReviewBatchesInternal({
 
     const coverage = verifyChangeCoverage({ expectedRecords, batches: coveredBatches });
     if (!coverage.complete) throw new Error('CHANGE_COVERAGE_INCOMPLETE');
+    // Full authorization breakdown (§ Phase A diagnostics): every provided
+    // claim is counted in exactly one measured class — no derived values.
+    const phaseAClassification = normalizedInputEvidence.classification;
+    const phaseANonProjectable = phaseAClassification.nonProjectable +
+      unreviewedEvidenceDropped;
     const diagnostics = [];
-    if (normalizedEvidence.dropped > 0) {
-      diagnostics.push({ code: 'EVIDENCE_DROPPED', count: normalizedEvidence.dropped });
+    if (phaseAClassification.authorized > 0) {
+      diagnostics.push({ code: 'EVIDENCE_AUTHORIZED', count: phaseAClassification.authorized });
+    }
+    if (phaseAClassification.notAdoptable > 0) {
+      diagnostics.push({ code: 'EVIDENCE_NOT_ADOPTABLE', count: phaseAClassification.notAdoptable });
+    }
+    if (phaseAClassification.securityDenied > 0) {
+      diagnostics.push({ code: 'EVIDENCE_SECURITY_DENIED', count: phaseAClassification.securityDenied });
+    }
+    if (phaseANonProjectable > 0) {
+      diagnostics.push({ code: 'EVIDENCE_NON_PROJECTABLE', count: phaseANonProjectable });
+    }
+    if (phaseAClassification.deduplicated > 0) {
+      diagnostics.push({ code: 'EVIDENCE_DEDUPLICATED', count: phaseAClassification.deduplicated });
     }
     let budgetDropped = 0;
     const plans = coveredBatches.map((batch, index) => {
@@ -757,6 +899,11 @@ function compileReviewBatchesInternal({
     });
     if (budgetDropped > 0) {
       diagnostics.push({ code: 'EVIDENCE_BUDGET_DROPPED', count: budgetDropped });
+    }
+    const includedInPrompt = plans.reduce(
+      (sum, plan) => sum + (Array.isArray(plan.evidence) ? plan.evidence.length : 0), 0);
+    if (includedInPrompt > 0) {
+      diagnostics.push({ code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: includedInPrompt });
     }
     return deepFreeze({ batches: plans, coverage, diagnostics });
   } catch (error) {
@@ -801,6 +948,12 @@ export function validateBatchPlan({
     const authorizedEvidence = normalizeEvidenceInput(evidence, {
       snapshots: parts.snapshots,
       legacyScope: parts.legacy,
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles: parts.reviewableFiles,
+        excludedFiles: parts.excludedFiles,
+      },
+      changeRecords: parts.internal.records,
       evidenceMode: 'real',
     });
     const limits = normalizeLimits(rawLimits);

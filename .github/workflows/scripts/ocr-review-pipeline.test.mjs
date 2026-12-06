@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { extractChangeRecords } from './ocr-diff-files.mjs';
@@ -9,6 +8,19 @@ import { runBatchedReview } from './run-batched-review.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
 import { validateReviewResult } from './validate-ocr-result.mjs';
 import { validateRoutingAttempts } from './routing-attempts.mjs';
+import {
+  createMockedHostChild,
+  createPhaseAAttempt,
+  runAuthorizedPhaseAAttempt,
+  createSuccessfulHostResult,
+} from './phase-a-test-helpers.mjs';
+
+let phaseAWorkflow = {};
+try {
+  phaseAWorkflow = await import('./ocr-phase-a-workflow.mjs');
+} catch {
+  // Keep RED focused on the missing activation contract.
+}
 
 const PR_NUMBER = 42;
 const snapshots = {
@@ -46,6 +58,151 @@ const context = {
   },
 };
 
+test('Phase A compilation requires enabled enforce authorization and projects only changed symbols', () => {
+  assert.equal(typeof phaseAWorkflow.preparePhaseACompilation, 'function');
+  const scopedContext = structuredClone(context);
+  const evidence = [{
+    provider: 'codegraph',
+    providerVersion: '1.6.7',
+    snapshot: { side: 'head', commitSha: snapshots.headSha },
+    kind: 'symbol',
+    location: { path: paths[0], startLine: 1, endLine: 1 },
+    symbol: { name: 'service-1', qualifiedName: 'service.service-1', kind: 'resource', id: 'service-1' },
+    role: 'changed',
+    relations: [],
+    certainty: 'observed',
+    source: null,
+  }];
+  const result = phaseAWorkflow.preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: scopedContext,
+    structuralContext: {
+      available: true,
+      status: 'complete',
+      reason: null,
+      cleanupComplete: true,
+      evidenceRecords: evidence,
+    },
+  });
+  assert.equal(result.actualMode, 'codegraph');
+  assert.deepEqual(result.evidence, evidence);
+  assert.equal(result.acceptedEvidenceCount, 1);
+  assert.equal(result.droppedEvidenceCount, 0);
+});
+
+test('disabled Phase A compiles Legacy without evidence and ordinary analysis unavailability downgrades only under enforce authorization', () => {
+  assert.equal(typeof phaseAWorkflow.preparePhaseACompilation, 'function');
+  const disabled = phaseAWorkflow.preparePhaseACompilation({
+    requestedMode: 'off',
+    routingMode: 'off',
+    routingAuthorized: false,
+    context,
+    structuralContext: null,
+  });
+  assert.equal(disabled.actualMode, 'legacy');
+  assert.deepEqual(disabled.evidence, []);
+
+  const unavailable = phaseAWorkflow.preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context,
+    structuralContext: {
+      available: false,
+      status: 'unavailable',
+      reason: 'index_unavailable',
+      cleanupComplete: true,
+      evidenceRecords: [],
+    },
+  });
+  assert.equal(unavailable.actualMode, 'legacy');
+  assert.equal(unavailable.downgraded, true);
+  assert.deepEqual(unavailable.evidence, []);
+  assert.equal(unavailable.reason, 'index_unavailable');
+});
+
+test('Phase A refuses unauthorized routes, isolation or cleanup failures, and changed-symbol scope violations without Legacy fallback', () => {
+  assert.equal(typeof phaseAWorkflow.preparePhaseACompilation, 'function');
+  const valid = {
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context,
+    structuralContext: {
+      available: false,
+      status: 'unavailable',
+      reason: 'index_unavailable',
+      cleanupComplete: true,
+      evidenceRecords: [],
+    },
+  };
+  assert.throws(() => phaseAWorkflow.preparePhaseACompilation({
+    ...valid,
+    routingMode: 'shadow',
+  }), /PHASE_A_AUTHORIZATION_REQUIRED/);
+  assert.throws(() => phaseAWorkflow.preparePhaseACompilation({
+    ...valid,
+    routingAuthorized: false,
+  }), /PHASE_A_AUTHORIZATION_REQUIRED/);
+  assert.throws(() => phaseAWorkflow.preparePhaseACompilation({
+    ...valid,
+    structuralContext: { ...valid.structuralContext, reason: 'isolation_mismatch' },
+  }), /PHASE_A_BOUNDARY_FAILURE/);
+  assert.throws(() => phaseAWorkflow.preparePhaseACompilation({
+    ...valid,
+    structuralContext: { ...valid.structuralContext, cleanupComplete: false },
+  }), /PHASE_A_BOUNDARY_FAILURE/);
+  assert.throws(() => phaseAWorkflow.preparePhaseACompilation({
+    ...valid,
+    structuralContext: {
+      ...valid.structuralContext,
+      reason: null,
+      statusByFile: {
+        'src/a.js': {
+          reason: 'structural_evidence_partial',
+          bySide: {
+            head: { status: 'unavailable', reason: 'probe_failed' },
+          },
+        },
+      },
+    },
+  }), /PHASE_A_BOUNDARY_FAILURE/);
+
+  const scopedContext = structuredClone(context);
+  scopedContext.internalContext.verifiedSelection.reviewableFiles =
+    scopedContext.internalContext.verifiedSelection.reviewableFiles.slice(1);
+  scopedContext.internalContext.verifiedSelection.excludedFiles = [{
+    path: paths[0],
+    status: 'modified',
+    exclude_reason: 'policy',
+  }];
+  const evidence = [{
+    provider: 'codegraph',
+    providerVersion: '1.6.7',
+    snapshot: { side: 'head', commitSha: snapshots.headSha },
+    kind: 'symbol',
+    location: { path: paths[0], startLine: 1, endLine: 1 },
+    symbol: { name: 'service-1', qualifiedName: 'service.service-1', kind: 'resource', id: 'service-1' },
+    role: 'changed',
+    relations: [],
+    certainty: 'observed',
+    source: null,
+  }];
+  assert.throws(() => phaseAWorkflow.preparePhaseACompilation({
+    ...valid,
+    context: scopedContext,
+    structuralContext: {
+      available: true,
+      status: 'complete',
+      reason: null,
+      cleanupComplete: true,
+      evidenceRecords: evidence,
+    },
+  }), /PHASE_A_EVIDENCE_SCOPE_INVALID/);
+});
+
 function setup(evidence = [{
   // This unapproved source-shaped data must be stripped before DTO creation.
   kind: 'source',
@@ -65,82 +222,41 @@ function setup(evidence = [{
   return compiled.batches;
 }
 
-function mockedChild(output) {
-  const child = new EventEmitter();
-  child.stdout = new EventEmitter();
-  child.stderr = new EventEmitter();
-  child.stdin = {
-    write: chunk => { child.input = (child.input ?? '') + chunk; },
-    once: () => {},
-    end: () => {},
-  };
-  child.kill = () => child.emit('close', null, 'SIGTERM');
-  queueMicrotask(() => {
-    child.stdout.emit('data', output);
-    child.emit('close', 0, null);
-  });
-  return child;
-}
-
-function phaseAAttempt(batch) {
-  return {
-    activation: null,
-    repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
-    snapshots,
-    destination: 'antigravity',
-    sourceManifestSha256: 'c'.repeat(64),
-    batchId: batch.id,
-    prompt: batch.prompt,
-    promptBytes: batch.promptBytes,
-    promptSha256: batch.promptSha256,
-  };
-}
-
 test('24-file offline fixture uses one compiled plan through routing and exact Host stdin', async () => {
   const batches = setup();
   const capturedInputs = [];
   const receipts = [];
-  const fakeResult = JSON.stringify({
-    schema_version: '1.0',
-    mode: 'review',
-    status: 'success',
-    coverage: 1,
-    findings: [],
-    message: '',
-  });
+  const routingResults = [];
+  const fakeResult = createSuccessfulHostResult();
   const result = await runBatchedReview({
     context,
     batches,
     prNumber: PR_NUMBER,
     onExecutionReceipt: receipt => receipts.push(receipt),
-    invokeBatch: async (batch, _index, { recordAttempt }) => runRoutingReview({
-      env: { DECISION_ROUTING_MODE: 'off', ANTIGRAVITY_FALLBACK_MODEL: '' },
-      context,
-      prompt: batch.prompt,
-      phaseAAttempt: phaseAAttempt(batch),
-      authorizePhaseAAttempt: async attempt => {
-        assert.equal(attempt.batchId, batch.id);
-        assert.equal(attempt.prompt, batch.prompt);
-        assert.equal(attempt.promptBytes, batch.promptBytes);
-        assert.equal(attempt.promptSha256, batch.promptSha256);
-        return true;
-      },
-      onPhaseAAttemptReceipt: recordAttempt,
-      cwd: '/tmp/review',
-      model: 'offline-mock',
-      maxRetries: 0,
-      runHost: options => runHost({
-        ...options,
+    invokeBatch: async (batch, _index, { recordAttempt }) => {
+      const { routed, phaseGateResults } = await runAuthorizedPhaseAAttempt({
+        context,
+        batch,
+        snapshots,
+        fileCount: paths.length,
+        onAttemptReceipt: recordAttempt,
         spawn: () => {
-          const child = mockedChild(fakeResult);
+          const child = createMockedHostChild(fakeResult);
           capturedInputs.push(child);
           return child;
         },
-      }),
-    }),
+      });
+      routingResults.push({ routed, phaseGateResults });
+      return routed;
+    },
   });
 
-  assert.equal(result.status, 'success');
+  assert.equal(result.status, 'success', JSON.stringify({ result, routingResults }));
+  assert.equal(routingResults.length, batches.length);
+  assert.ok(routingResults.every(({ routed, phaseGateResults }) =>
+    routed.status === 'success' &&
+    phaseGateResults.length === 1 &&
+    phaseGateResults[0].allowed));
   assert.equal(result.coverage, 1);
   assert.equal(validateReviewResult({
     expectedReviewableFiles: paths.length,
@@ -159,7 +275,7 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
       batchId: batch.id,
       recordIds: batch.recordIds,
       promptSha256: batch.promptSha256,
-      attempts: [{ attemptIndex: 1, modelId: 'offline-mock', status: 'success' }],
+      attempts: [{ attemptIndex: 1, modelId: 'certified-primary', status: 'success' }],
       status: 'success',
     });
   }
@@ -172,20 +288,14 @@ test('normal workflow keeps Phase A out of Legacy prompts and reaches Host witho
   assert.notEqual(hostStepStart, -1);
   assert.notEqual(hostStepEnd, -1);
   const hostStep = workflow.slice(hostStepStart, hostStepEnd);
-  assert.doesNotMatch(hostStep, /phaseAAttempt|authorizePhaseAAttempt|evidence:\s*evidenceRecords/);
+  assert.match(hostStep, /phaseAAttemptOptions\(\{/);
+  assert.match(hostStep, /\.\.\.attemptOptions/);
   assert.match(hostStep, /onAttemptReceipt:\s*recordAttempt/);
 
   const batches = setup([]);
   const capturedInputs = [];
   const receipts = [];
-  const fakeResult = JSON.stringify({
-    schema_version: '1.0',
-    mode: 'review',
-    status: 'success',
-    coverage: 1,
-    findings: [],
-    message: '',
-  });
+  const fakeResult = createSuccessfulHostResult();
   const result = await runBatchedReview({
     context,
     batches,
@@ -203,7 +313,7 @@ test('normal workflow keeps Phase A out of Legacy prompts and reaches Host witho
         ...options,
         onAttemptReceipt: options.onAttemptReceipt,
         spawn: () => {
-          const child = mockedChild(fakeResult);
+          const child = createMockedHostChild(fakeResult);
           capturedInputs.push(child);
           return child;
         },
@@ -235,7 +345,7 @@ test('a denied Phase A attempt never falls through to the Legacy Host', async ()
       env: { DECISION_ROUTING_MODE: 'off', ANTIGRAVITY_FALLBACK_MODEL: 'fallback-model' },
       context,
       prompt: batch.prompt,
-      phaseAAttempt: phaseAAttempt(batch),
+      phaseAAttempt: createPhaseAAttempt(batch, snapshots),
       onPhaseAAttemptReceipt: recordAttempt,
       cwd: '/tmp/review',
       model: 'offline-mock',
@@ -244,7 +354,7 @@ test('a denied Phase A attempt never falls through to the Legacy Host', async ()
         ...options,
         spawn: () => {
           spawnCount += 1;
-          return mockedChild('{}');
+          return createMockedHostChild('{}');
         },
       }),
     }),

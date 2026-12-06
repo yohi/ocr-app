@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import {
   buildStructuralEvidence, parseImpactJson, resolveChangedSymbols,
 } from './ocr-structural-context.mjs';
+import { preferBoundaryReason } from './ocr-phase-a-reasons.mjs';
 import { parseReviewDiff } from './ocr-diff-files.mjs';
 
 const execFile = promisify(nodeExecFile);
@@ -1171,6 +1172,7 @@ export async function buildStructuralContext({
           continue;
         }
 
+        const sideIssueReasons = [];
         const invoke = async args => {
           try {
             return safeRunResult(await isolatedRun(cliPath, args, {
@@ -1241,10 +1243,14 @@ export async function buildStructuralContext({
           if (nodeOutput.cleanupComplete === false) {
             cleanupComplete = false;
             fatalCleanup = true;
+            // Keep the original reason; a boundary violation is recorded even
+            // when cleanup also fails so both events remain observable.
+            sideIssueReasons.push(nodeOutput.reason ?? 'cleanup_failed');
             rangeIssue = true;
             break;
           }
           if (nodeOutput.status !== 'complete') {
+            sideIssueReasons.push(nodeOutput.reason ?? 'symbol_range_unavailable');
             rangeIssue = true;
             continue;
           }
@@ -1315,6 +1321,7 @@ export async function buildStructuralContext({
           const key = `${selected.file}\0${selected.name}\0${selected.startLine}`;
           if (impactCache.has(key)) continue;
           if (remainingMs() <= 0) {
+            sideIssueReasons.push('timeout');
             sideUnresolved.push({ recordId: selected.recordId, reason: 'IMPACT_TIMEOUT' });
             continue;
           }
@@ -1325,9 +1332,11 @@ export async function buildStructuralContext({
           if (impactOutput.cleanupComplete === false) {
             cleanupComplete = false;
             fatalCleanup = true;
+            sideIssueReasons.push(impactOutput.reason ?? 'cleanup_failed');
             break;
           }
           if (impactOutput.status !== 'complete') {
+            sideIssueReasons.push(impactOutput.reason ?? 'impact_unavailable');
             sideUnresolved.push({ recordId: selected.recordId, reason: 'IMPACT_UNAVAILABLE' });
             continue;
           }
@@ -1412,9 +1421,14 @@ export async function buildStructuralContext({
         const sideStatus = sideUnresolved.length === 0 && state.status === 'complete'
           ? 'complete'
           : sideSelected.length > 0 || state.status === 'partial' ? 'partial' : 'unavailable';
+        // Boundary-classified failures win over ordinary analysis deficiencies
+        // so compile-time classification can terminate instead of falling back.
+        const sideReason = sideStatus === 'complete'
+          ? null
+          : preferBoundaryReason([...sideIssueReasons, state.reason]);
         bySide[side] = {
           status: sideStatus,
-          reason: sideStatus === 'complete' ? null : (state.reason ?? 'evidence_partial'),
+          reason: sideReason,
           selected: sideSelected,
           unresolved: sideUnresolved,
         };
@@ -1472,10 +1486,16 @@ export async function buildStructuralContext({
       relation,
     );
   }
+  const propagatedReasons = statuses.flatMap(item => [
+    ...(item?.bySide ? Object.values(item.bySide).map(side => side?.reason) : []),
+    item?.reason,
+  ]);
   return Object.freeze({
     available: available && !fatalCleanup,
     status: overallStatus,
-    reason: fatalCleanup ? 'cleanup_failed' : null,
+    reason: fatalCleanup
+      ? 'cleanup_failed'
+      : preferBoundaryReason(propagatedReasons, null),
     cleanupComplete,
     evidence: available && !fatalCleanup
       ? buildStructuralEvidence({ symbols: allSymbols, impacts: allImpacts })

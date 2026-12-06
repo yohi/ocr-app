@@ -19,6 +19,7 @@ jobs:
     env:
       DECISION_ROUTING_MODE: ${{ vars.DECISION_ROUTING_MODE || 'off' }}
       DECISION_LLM_ENABLED: ${{ vars.DECISION_LLM_ENABLED || 'false' }}
+      OCR_CODEGRAPH_PHASE_A_MODE: ${{ vars.OCR_CODEGRAPH_PHASE_A_MODE || 'off' }}
       OCR_REVIEW_MODEL_CATALOG_JSON: ${{ vars.OCR_REVIEW_MODEL_CATALOG_JSON || '' }}
       OCR_REVIEW_MODEL_CATALOG_SHA256: ${{ vars.OCR_REVIEW_MODEL_CATALOG_SHA256 || '' }}
       # One configured terminal model, captured in the run-bound route before execution.
@@ -349,8 +350,26 @@ jobs:
         run: |
           mkdir -p target-repo/.opencodereview
 
-      - name: Build trusted CodeGraph sandbox image
+      - name: Resolve CodeGraph Phase A mode
+        id: phase-a-config
         if: steps.target.outputs.internal == 'true'
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs';
+          import { resolvePhaseAMode } from './self-repo/.github/workflows/scripts/ocr-phase-a-config.mjs';
+          const result = resolvePhaseAMode(process.env.OCR_CODEGRAPH_PHASE_A_MODE);
+          if (!result.valid) {
+            console.error(result.reason);
+            process.exitCode = 1;
+          } else {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `mode=${result.mode}\n`);
+            console.log(`OCR_CODEGRAPH_PHASE_A_MODE=${result.mode}`);
+          }
+          EOF
+
+      - name: Build trusted CodeGraph sandbox image
+        id: codegraph-image
+        if: steps.target.outputs.internal == 'true' && steps.phase-a-config.outputs.mode == 'enabled'
         working-directory: self-repo/.github/workflows
         run: |
           set -euo pipefail
@@ -358,43 +377,50 @@ jobs:
             --file scripts/codegraph-sandbox.Dockerfile \
             --tag opencodereview-codegraph:1.6.7 .; then
             echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'reason=image_unavailable' >> "$GITHUB_OUTPUT"
             echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
             echo 'CODEGRAPH_SANDBOX_IMAGE_UNAVAILABLE'
             exit 0
           fi
           if ! image_id="$(docker image inspect --format='{{.Id}}' opencodereview-codegraph:1.6.7)"; then
             echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'reason=image_unavailable' >> "$GITHUB_OUTPUT"
             echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
             echo 'CODEGRAPH_SANDBOX_IMAGE_UNAVAILABLE'
             exit 0
           fi
           if [[ ! "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'reason=image_identity_mismatch' >> "$GITHUB_OUTPUT"
             echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
             echo 'CODEGRAPH_IMAGE_ID_INVALID'
             exit 0
           fi
           printf 'OCR_CODEGRAPH_IMAGE_ID=%s\n' "$image_id" >> "$GITHUB_ENV"
           echo 'available=true' >> "$GITHUB_OUTPUT"
+          echo 'reason=none' >> "$GITHUB_OUTPUT"
 
       - name: Prepare CodeGraph structural context
         id: structural-context
-        if: steps.target.outputs.internal == 'true'
+        if: steps.target.outputs.internal == 'true' && steps.phase-a-config.outputs.mode == 'enabled' && steps.codegraph-image.outputs.available == 'true'
         env:
           OCR_INTERNAL_CONTEXT_PATH: ${{ runner.temp }}/ocr-internal-context.json
           OCR_STRUCTURAL_PATH: ${{ runner.temp }}/structural-context.json
           OCR_TARGET_ROOT: target-repo
           OCR_CODEGRAPH_IMAGE_ID: ${{ env.OCR_CODEGRAPH_IMAGE_ID }}
         run: |
+          analysis_started_ms="$(date +%s%3N)"
           if ! node self-repo/.github/workflows/scripts/build-structural-context.mjs; then
             echo 'STRUCTURAL_CONTEXT_UNAVAILABLE=true' >> "$GITHUB_ENV"
           fi
+          analysis_elapsed_ms="$(($(date +%s%3N) - analysis_started_ms))"
+          printf 'OCR_CODEGRAPH_ANALYSIS_ELAPSED_MS=%s\n' "$analysis_elapsed_ms" >> "$GITHUB_ENV"
           if ! grep -q '^cleanup_safe=' "$GITHUB_OUTPUT"; then
             echo 'cleanup_safe=false' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Gate model host on CodeGraph cleanup
-        if: steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe != 'true'
+        if: steps.target.outputs.internal == 'true' && steps.phase-a-config.outputs.mode == 'enabled' && steps.codegraph-image.outputs.available == 'true' && steps.structural-context.outputs.cleanup_safe != 'true'
         run: |
           echo 'CODEGRAPH_CLEANUP_FAILED' >&2
           exit 1
@@ -431,8 +457,12 @@ jobs:
 
       - name: Run Antigravity review host
         id: host-review
-        if: ${{ !cancelled() && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.structural-context.outputs.cleanup_safe == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
+        if: ${{ !cancelled() && steps.phase-a-config.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && (steps.phase-a-config.outputs.mode == 'off' || (env.DECISION_ROUTING_MODE == 'enforce' && steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (steps.codegraph-image.outputs.available != 'true' || steps.structural-context.outputs.cleanup_safe == 'true'))) && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
         env:
+          OCR_CODEGRAPH_PHASE_A_MODE: ${{ steps.phase-a-config.outputs.mode }}
+          OCR_CODEGRAPH_IMAGE_AVAILABLE: ${{ steps.codegraph-image.outputs.available || 'false' }}
+          OCR_CODEGRAPH_IMAGE_REASON: ${{ steps.codegraph-image.outputs.reason || 'image_unavailable' }}
+          ROUTING_START_AUTHORIZED: ${{ steps.routing-start.outputs.ROUTING_START_AUTHORIZED || 'false' }}
           COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
           BASE_REF: ${{ github.event.client_payload.base_ref }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number }}
@@ -470,11 +500,12 @@ jobs:
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
             const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
-            const { compileReviewBatches, validateBatchPlan } = await import('./self-repo/.github/workflows/scripts/ocr-review-context-compiler.mjs');
             const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
+            const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
             const legacyContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             const internalContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-internal-context.json`, 'utf8'));
             const context = { internalContext, legacyContext };
+            const phaseAStartedAt = Date.now();
             const mode = process.env.DECISION_ROUTING_MODE || 'off';
             const decisionLlmEnabled = process.env.DECISION_LLM_ENABLED === 'true';
             const globalOptIn = mode === 'off' && decisionLlmEnabled;
@@ -487,24 +518,59 @@ jobs:
             }
             const limits = { ...resolveBatchLimits(process.env), maxPromptBytes };
             const structuralPath = `${process.env.RUNNER_TEMP}/structural-context.json`;
+            const imageAvailable = process.env.OCR_CODEGRAPH_IMAGE_AVAILABLE === 'true';
             const structural = fs.existsSync(structuralPath)
               ? JSON.parse(fs.readFileSync(structuralPath, 'utf8'))
-              : { available: false, cleanupComplete: true, evidenceRecords: [] };
-            if (structural.cleanupComplete !== true) throw new Error('CODEGRAPH_CLEANUP_FAILED');
-            const compiledPlan = compileReviewBatches({
+              : {
+                available: false,
+                cleanupComplete: !imageAvailable,
+                status: 'unavailable',
+                reason: imageAvailable ? 'structural_output_missing' : (process.env.OCR_CODEGRAPH_IMAGE_REASON || 'image_unavailable'),
+                evidenceRecords: [],
+              };
+            const phaseAReview = preparePhaseAHostReview({
+              requestedMode: process.env.OCR_CODEGRAPH_PHASE_A_MODE,
+              routingMode: mode,
+              routingAuthorized: process.env.ROUTING_START_AUTHORIZED === 'true',
               context,
+              structuralContext: structural,
               limits,
               prNumber,
             });
-            const planValidation = validateBatchPlan({
-              context,
-              batches: compiledPlan.batches,
-              limits,
-              prNumber,
-            });
-            if (!compiledPlan.coverage.complete || !planValidation.complete) {
-              throw new Error('BATCH_PLAN_INVALID');
-            }
+            const { phaseACompilation, evidence, compiledPlan, planValidation } = phaseAReview;
+            // Full Phase A authorization breakdown: every count is measured
+            // directly from the compiler diagnostics (no subtraction). The
+            // legacy route contributes no evidence, so all evidence counters
+            // stay zero there.
+            const suppliedEvidenceCount = phaseACompilation.actualMode === 'codegraph'
+              ? structural.evidenceRecords.length
+              : 0;
+            const phaseADiagnosticCount = code => compiledPlan.diagnostics
+              .filter(item => item.code === code)
+              .reduce((total, item) => total + (Number.isSafeInteger(item.count) ? item.count : 0), 0);
+            const authorizedEvidenceCount = phaseADiagnosticCount('EVIDENCE_AUTHORIZED');
+            const notAdoptableEvidenceCount = phaseADiagnosticCount('EVIDENCE_NOT_ADOPTABLE');
+            const securityDeniedEvidenceCount = phaseADiagnosticCount('EVIDENCE_SECURITY_DENIED');
+            const nonProjectableEvidenceCount = phaseADiagnosticCount('EVIDENCE_NON_PROJECTABLE');
+            const deduplicatedEvidenceCount = phaseADiagnosticCount('EVIDENCE_DEDUPLICATED');
+            const budgetDroppedEvidenceCount = phaseADiagnosticCount('EVIDENCE_BUDGET_DROPPED');
+            const includedInPromptEvidenceCount = phaseADiagnosticCount('EVIDENCE_INCLUDED_IN_PROMPT');
+            const droppedEvidenceCount = notAdoptableEvidenceCount +
+              securityDeniedEvidenceCount +
+              nonProjectableEvidenceCount +
+              deduplicatedEvidenceCount +
+              budgetDroppedEvidenceCount;
+            const acceptedEvidenceCount = authorizedEvidenceCount;
+            const phaseAEvidenceBreakdown = [
+              `provided=${suppliedEvidenceCount}`,
+              `authorized=${authorizedEvidenceCount}`,
+              `not_adoptable=${notAdoptableEvidenceCount}`,
+              `security_denied=${securityDeniedEvidenceCount}`,
+              `non_projectable=${nonProjectableEvidenceCount}`,
+              `deduplicated=${deduplicatedEvidenceCount}`,
+              `budget_dropped=${budgetDroppedEvidenceCount}`,
+              `included_in_prompt=${includedInPromptEvidenceCount}`,
+            ];
             const { loadReviewModelCatalogForDiagnosticsFromEnv } = await import('./self-repo/.github/workflows/scripts/review-model-catalog-metadata.mjs');
             const loadReviewModelCatalogFromEnv = routingEnabled
               ? (await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs')).loadReviewModelCatalogFromEnv
@@ -512,6 +578,40 @@ jobs:
             const runBinding = routingEnabled ? createRunBindingFromEnv(process.env) : null;
             const routePath = `${process.env.RUNNER_TEMP}/ocr-selected-route.json`;
             const decisionPath = `${process.env.RUNNER_TEMP}/ocr-routing/decision.json`;
+            let selectedModelId = 'unknown';
+            if (fs.existsSync(routePath) && runBinding) {
+              try {
+                const { readSelectedReviewRoute } = await import('./self-repo/.github/workflows/scripts/prepare-review-routing.mjs');
+                const selectedRoute = readSelectedReviewRoute({ runBinding, runTemp: process.env.RUNNER_TEMP });
+                if (typeof selectedRoute?.selected_model_id === 'string' &&
+                    /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(selectedRoute.selected_model_id)) {
+                  selectedModelId = selectedRoute.selected_model_id;
+                }
+              } catch { /* Only bounded diagnostics consume this optional value. */ }
+            }
+            const promptBytes = compiledPlan.batches.reduce((sum, batch) =>
+              sum + (Number.isSafeInteger(batch.promptBytes) ? batch.promptBytes : 0), 0);
+            const phaseAReason = typeof phaseACompilation.reason === 'string' &&
+              /^[a-z0-9_]{1,64}$/.test(phaseACompilation.reason)
+              ? phaseACompilation.reason
+              : 'unknown';
+            console.error([
+              'OCR_PHASE_A',
+              `requested=${phaseACompilation.requestedMode}`,
+              `actual=${phaseACompilation.actualMode}`,
+              `analysis=${phaseACompilation.analysisStatus}`,
+              `structural=${phaseACompilation.structuralStatus}`,
+              `reason=${phaseAReason}`,
+              `accepted=${acceptedEvidenceCount}`,
+              `dropped=${droppedEvidenceCount}`,
+              ...phaseAEvidenceBreakdown,
+              `change_coverage=${compiledPlan.coverage.complete ? 'complete' : 'incomplete'}`,
+              `prompt_bytes=${promptBytes}`,
+              `model=${selectedModelId}`,
+              `analysis_elapsed_ms=${process.env.OCR_CODEGRAPH_ANALYSIS_ELAPSED_MS || '0'}`,
+              `compile_elapsed_ms=${Math.max(0, Date.now() - phaseAStartedAt)}`,
+              'status=compiled',
+            ].join(' '));
             const policyPath = './self-repo/.github/workflows/config/decision-egress-policy.json';
             let catalog = null;
             let catalogSha256 = null;
@@ -556,15 +656,24 @@ jobs:
             const result = await runBatchedReview({
               context,
               batches: compiledPlan.batches,
+              evidence,
               prNumber,
               limits,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
               invokeBatch: async (batch, index, { recordAttempt }) => {
+                const attemptOptions = phaseAAttemptOptions({
+                  actualMode: phaseACompilation.actualMode,
+                  batch,
+                  repoIdentity,
+                  snapshots: internalContext.snapshots,
+                  sourceManifestSha256: sourceManifestSha256.replace(/^sha256:/, ''),
+                  onAttemptReceipt: recordAttempt,
+                });
                 return runRoutingReview({
                   env: process.env,
                   context,
                   prompt: batch.prompt,
-                  onAttemptReceipt: recordAttempt,
+                  ...attemptOptions,
                   cwd: 'target-repo',
                   runHost: options => runHost({
                     cwd: 'target-repo',
@@ -640,6 +749,22 @@ jobs:
             for (const recorder of attemptRecorders) recorder?.seal();
             if (executionReceipts.length !== compiledPlan.batches.length) throw new Error('BATCH_RECEIPT_INCOMPLETE');
             console.log(`PHASE_A_BATCH_RECEIPTS count=${executionReceipts.length}`);
+            console.error([
+              'OCR_PHASE_A',
+              `requested=${phaseACompilation.requestedMode}`,
+              `actual=${phaseACompilation.actualMode}`,
+              `analysis=${phaseACompilation.analysisStatus}`,
+              `structural=${phaseACompilation.structuralStatus}`,
+              `accepted=${acceptedEvidenceCount}`,
+              `dropped=${droppedEvidenceCount}`,
+              ...phaseAEvidenceBreakdown,
+              `change_coverage=${result.coverage === 1 ? 'complete' : 'incomplete'}`,
+              `prompt_bytes=${promptBytes}`,
+              `model=${selectedModelId}`,
+              `analysis_elapsed_ms=${process.env.OCR_CODEGRAPH_ANALYSIS_ELAPSED_MS || '0'}`,
+              `review_elapsed_ms=${Math.max(0, Date.now() - phaseAStartedAt)}`,
+              `status=${result.status === 'success' ? 'success' : result.status === 'skipped' ? 'skipped' : 'failed'}`,
+            ].join(' '));
             const failureSummary = formatOcrReviewFailureSummary({
               status: result.status,
               rateLimitExhausted,

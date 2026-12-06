@@ -32,7 +32,7 @@ function makeContext() {
   const diffA = makeDiff('src/a.js', 'old-a', 'new-a');
   const diffB = makeDiff('src/b.js', 'old-b', 'new-b');
   const fallbackDiff = `${diffA}\n${diffB}`;
-  const records = extractChangeRecords({ diff: fallbackDiff, snapshots }).records;
+  const records = [...extractChangeRecords({ diff: fallbackDiff, snapshots }).records];
   const reviewableFiles = [
     { path: 'src/a.js', status: 'modified' },
     { path: 'src/b.js', status: 'modified' },
@@ -89,7 +89,7 @@ function makeContext() {
 }
 
 function contextForDiff(diff, paths) {
-  const records = extractChangeRecords({ diff, snapshots }).records;
+  const records = [...extractChangeRecords({ diff, snapshots }).records];
   const reviewableFiles = paths.map(path => ({ path, status: 'modified' }));
   const rules = { schema_version: '1', groups: [] };
   return {
@@ -142,14 +142,35 @@ const allowedSymbol = (
 });
 
 function authorizeSymbols(context, evidence) {
-  context.legacyContext.symbols = evidence
-    .filter(item => item?.kind === 'symbol')
-    .map(item => ({
-      path: item.location.path,
-      startLine: item.location.startLine,
-      endLine: item.location.endLine,
-      name: item.symbol.name,
-    }));
+  // Symbol authorization is derived from the supplied verified selection and
+  // canonical change records in production; no symbols inventory is injected
+  // here. The diff is rewritten so the changed line carries the claimed symbol
+  // names, and the canonical records are re-extracted from it.
+  const namesByPath = new Map();
+  for (const item of evidence) {
+    if (item?.kind !== 'symbol') continue;
+    const names = namesByPath.get(item.location.path) ?? [];
+    if (!names.includes(item.symbol.name)) names.push(item.symbol.name);
+    namesByPath.set(item.location.path, names);
+  }
+  const updateDiff = diff => diff.split(/(?=^diff --git )/m).map(section => {
+    const path = [...namesByPath.keys()].find(candidate =>
+      section.startsWith(`diff --git a/${candidate} b/${candidate}\n`));
+    if (!path) return section;
+    return section.replace(/^\+(?!\+).+$/m, `+${namesByPath.get(path).join(' ')}`);
+  }).join('');
+  const updatedDiff = updateDiff(context.legacyContext.diff);
+  context.legacyContext.diff = updatedDiff;
+  context.internalContext.fallbackDiff = updatedDiff;
+  const updatedRecords = extractChangeRecords({
+    diff: updatedDiff,
+    snapshots: context.internalContext.snapshots,
+  }).records;
+  context.internalContext.records.splice(
+    0,
+    context.internalContext.records.length,
+    ...updatedRecords,
+  );
   return context;
 }
 
@@ -169,6 +190,17 @@ test('benchmark compiler accepts only evidence bound to a complete fixture manif
   assert.equal(result.batches[0].evidence[0].symbol.name, 'benchmarkSymbol');
   assert.match(result.batches[0].prompt, /benchmarkSymbol/);
   assert.doesNotMatch(result.batches[0].prompt, /sourceTreeDigest|manifestDigest|fixtureId/);
+  const duplicateResult = compile({
+    context,
+    evidence: [...evidence, ...evidence],
+    benchmarkBinding: binding,
+    prNumber: 1,
+  });
+  assert.deepEqual(duplicateResult.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: 1 },
+    { code: 'EVIDENCE_DEDUPLICATED', count: 1 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 1 },
+  ]);
 
   const realPath = compiler.compileReviewBatches({ context, evidence, prNumber: 1 });
   assert.equal(realPath.coverage.complete, true);
@@ -575,10 +607,11 @@ test('batch validation rebuilds the same budget-pruned evidence set as compilati
   assert.deepEqual(compiled.batches[0].evidence.map(item => item.symbol.name), [
     'budgetSymbol00' + 'x'.repeat(80),
   ]);
-  assert.deepEqual(compiled.diagnostics, [{
-    code: 'EVIDENCE_BUDGET_DROPPED',
-    count: evidence.length - 1,
-  }]);
+  assert.deepEqual(compiled.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: evidence.length },
+    { code: 'EVIDENCE_BUDGET_DROPPED', count: evidence.length - 1 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 1 },
+  ]);
   assert.deepEqual(compiler.validateBatchPlan({
     ...input,
     batches: compiled.batches,
@@ -641,7 +674,9 @@ test('validated graph relations group related changed files without entering DTO
     ['src/b.js', 'src/c.js'],
   ]);
   assert.ok(result.batches.every(batch => batch.dto.evidence.length === 0));
-  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+  // A parsed relation claim is not adoptable model evidence, but it is regular
+  // analysis output: the breakdown names it as not adoptable, not refused.
+  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_NOT_ADOPTABLE', count: 1 }]);
 });
 
 test('offline synthetic evidence is reduced to the approved model projection', {
@@ -666,6 +701,10 @@ test('offline synthetic evidence is reduced to the approved model projection', {
     certainty: 'observed',
   }]);
   assert.doesNotMatch(JSON.stringify(result.batches[0].dto), /providerVersion|qualifiedName|relations|blobId|source/);
+  assert.deepEqual(result.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: 1 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 1 },
+  ]);
 });
 
 test('production compiler and DTO builder reject the offline fixture without the offline entrypoint', {
@@ -683,7 +722,9 @@ test('production compiler and DTO builder reject the offline fixture without the
 
   const compiled = compiler.compileReviewBatches(input);
   assert.deepEqual(compiled.batches[0].dto.evidence, []);
-  assert.deepEqual(compiled.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+  // The synthetic fixture is out of scope for the real entrypoint: it cannot
+  // bind to the canonical records, so it reports as non-projectable input.
+  assert.deepEqual(compiled.diagnostics, [{ code: 'EVIDENCE_NON_PROJECTABLE', count: 1 }]);
 
   const dto = compiler.buildModelReviewDTO({
     context,
@@ -715,7 +756,8 @@ test('batch plan validation rejects an offline fixture plan on the real-only pat
 test('real evidence is snapshot-bound and projected only when its symbol matches legacy scope', {
   skip: !hasCompilerApi,
 }, () => {
-  const { context } = makeContext();
+  const diff = makeDiff('src/a.js', 'oldA', 'function changedA() {}');
+  const context = contextForDiff(diff, ['src/a.js']);
   const authorized = allowedSymbol('src/a.js', 'changedA');
   authorizeSymbols(context, [authorized]);
   const limits = { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 };
@@ -755,6 +797,110 @@ test('real evidence is snapshot-bound and projected only when its symbol matches
     prNumber: 42,
   });
   assert.deepEqual(unapprovedResult.batches[0].dto.evidence, []);
+
+  const unchangedLine = allowedSymbol('src/a.js', 'changedA', 3, 3);
+  authorizeSymbols(context, [unchangedLine]);
+  const unchangedResult = compiler.compileReviewBatches({
+    context,
+    evidence: [unchangedLine],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(unchangedResult.batches[0].dto.evidence, []);
+
+  authorizeSymbols(context, [authorized]);
+  // Duplicate claims collapse into one projected entry; symbol identity
+  // ambiguity is resolved independently by the structural resolver and by the
+  // canonical changed-line binding asserted above.
+  const duplicateClaimResult = compiler.compileReviewBatches({
+    context,
+    evidence: [authorized, { ...authorized }],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(duplicateClaimResult.batches[0].dto.evidence, [{
+    kind: 'symbol',
+    location: { path: 'src/a.js', startLine: 1, endLine: 1 },
+    symbol: { name: 'changedA' },
+    role: 'changed',
+    certainty: 'observed',
+  }]);
+
+  const excluded = allowedSymbol('src/excluded.js', 'changedA');
+  context.internalContext.verifiedSelection.excludedFiles.push({
+    path: 'src/excluded.js',
+    status: 'modified',
+    exclude_reason: 'policy',
+  });
+  authorizeSymbols(context, [excluded]);
+  const excludedResult = compiler.compileReviewBatches({
+    context,
+    evidence: [excluded],
+    limits,
+    prNumber: 42,
+  });
+  assert.deepEqual(excludedResult.batches[0].dto.evidence, []);
+});
+
+test('renamed files project authorized base-only evidence at the canonical model path', {
+  skip: !hasCompilerApi,
+}, () => {
+  const oldPath = 'src/old.js';
+  const canonicalPath = 'src/new.js';
+  const diff = [
+    `diff --git a/${oldPath} b/${canonicalPath}`,
+    'similarity index 80%',
+    `rename from ${oldPath}`,
+    `rename to ${canonicalPath}`,
+    `--- a/${oldPath}`,
+    `+++ b/${canonicalPath}`,
+    '@@ -1 +1 @@',
+    '-function baseOnly() {}',
+    '+function headOnly() {}',
+  ].join('\n');
+  const records = [...extractChangeRecords({ diff, snapshots }).records];
+  const reviewableFiles = [{ path: canonicalPath, status: 'renamed' }];
+  const context = {
+    internalContext: {
+      snapshots,
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles,
+        excludedFiles: [],
+      },
+      rules: { schema_version: '1', groups: [] },
+      records,
+      fallbackDiff: diff,
+    },
+    legacyContext: {
+      base_ref: 'main',
+      commit_sha: HEAD_SHA,
+      reviewable_files: reviewableFiles,
+      excluded_files: [],
+      rules: { schema_version: '1', groups: [] },
+      diff,
+    },
+  };
+  const baseOnlyEvidence = {
+    ...allowedSymbol(oldPath, 'baseOnly'),
+    snapshot: { side: 'base', commitSha: BASE_SHA },
+  };
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [baseOnlyEvidence],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  });
+
+  assert.equal(result.coverage.complete, true);
+  assert.deepEqual(result.batches[0].dto.evidence, [{
+    kind: 'symbol',
+    location: { path: canonicalPath, startLine: 1, endLine: 1 },
+    symbol: { name: 'baseOnly' },
+    role: 'changed',
+    certainty: 'observed',
+  }]);
+  assert.doesNotMatch(JSON.stringify(result.batches[0].dto.evidence), /src\/old\.js/);
 });
 
 test('bare projected symbols are rejected at compiler ingress', {
@@ -769,7 +915,58 @@ test('bare projected symbols are rejected at compiler ingress', {
   });
 
   assert.deepEqual(result.batches[0].dto.evidence, []);
-  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+  // A claim with a broken provider identity shape never reaches the
+  // authorizer: it is unprovable input, reported as non-projectable.
+  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_NON_PROJECTABLE', count: 1 }]);
+});
+
+test('compiler diagnostics measure the security-denied and not-adoptable breakdown without subtraction', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [
+      // Necessary conditions all hold (normalized identity, verified scope,
+      // snapshot SHA, canonical record overlap) but the claimed symbol token
+      // is absent from the changed line: a safe non-adoptable claim.
+      allowedSymbol('src/a.js', 'changedA'),
+      // A well-formed claim on a path outside the verified selection: a
+      // verified security violation.
+      allowedSymbol('src/ghost.js', 'ghostSymbol'),
+    ],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 2, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  });
+  assert.equal(result.coverage.complete, true);
+  assert.deepEqual(result.batches.flatMap(batch => batch.dto.evidence), []);
+  assert.deepEqual(result.diagnostics, [
+    { code: 'EVIDENCE_NOT_ADOPTABLE', count: 1 },
+    { code: 'EVIDENCE_SECURITY_DENIED', count: 1 },
+  ]);
+});
+
+test('compiler diagnostics measure prompt inclusion and deduplication of authorized claims', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const evidence = [
+    allowedSymbol('src/a.js', 'changedA'),
+    allowedSymbol('src/b.js', 'changedB'),
+  ];
+  authorizeSymbols(context, evidence);
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [...evidence, ...evidence],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  });
+  assert.equal(result.coverage.complete, true);
+  assert.deepEqual(result.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: 2 },
+    { code: 'EVIDENCE_DEDUPLICATED', count: 2 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 2 },
+  ]);
 });
 
 test('batch plan validation reprojects evidence from the supplied raw records', {

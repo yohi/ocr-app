@@ -8,8 +8,22 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import * as structural from './build-structural-context.mjs';
+import { createPhaseAChangeRecords, createPhaseATestContext } from './phase-a-test-helpers.mjs';
 const { parseSymbolMap, hunksFromDiff, buildStructuralContext } = structural;
 const execFile = promisify(nodeExecFile);
+
+test('Phase A test fixtures return fresh contexts with the requested changed records', () => {
+  const records = createPhaseAChangeRecords(2);
+  const first = createPhaseATestContext(records);
+  const second = createPhaseATestContext(records);
+
+  assert.equal(records.length, 2);
+  assert.notEqual(first, second);
+  assert.notEqual(first.internalContext, second.internalContext);
+  assert.notEqual(first.internalContext.records, second.internalContext.records);
+  assert.deepEqual(first.internalContext.records, records);
+  assert.deepEqual(second.internalContext.records, records);
+});
 
 function expectedRuntimeCommand(cliArgs) {
   return [
@@ -1353,4 +1367,291 @@ test('runIsolatedCodeGraph reports cleanup failure after an inspect mismatch', a
   assert.equal(result.cleanupComplete, false);
   assert.ok(calls.some(args => args[0] === 'rm' && args.includes('--force')));
   assert.ok(!calls.some(args => args[0] === 'start'));
+});
+
+import { preparePhaseACompilation } from './ocr-phase-a-workflow.mjs';
+
+function phaseAContextFor(records) {
+  return createPhaseATestContext(records);
+}
+
+function nodeOutputFor(name, startLine, endLine) {
+  const content = [];
+  for (let line = startLine; line <= endLine; line += 1) {
+    content.push(`${line}\tconst ${name} = ${line};`);
+  }
+  return [
+    `**${name}** (function)`,
+    `**Location:** src/a.js:${startLine}`,
+    '```js',
+    ...content,
+    '```',
+    '',
+  ].join('\n');
+}
+
+function boundaryViolationFixture(failingRangeCommand) {
+  return {
+    isolationProbe: async () => ({ status: 'complete', stdout: '', reason: null, cleanupComplete: true }),
+    runCommand: async (_cliPath, args, _options) => {
+      if (args[0] === 'init') return { status: 'complete', stdout: '', reason: null, cleanupComplete: true };
+      if (args[0] === 'node' && args.includes('--symbols-only')) {
+        return {
+          status: 'complete',
+          stdout: '- `target` (function) (value) — :3\n- `other` (function) (value) — :7\n',
+          reason: null,
+          cleanupComplete: true,
+        };
+      }
+      return failingRangeCommand(args);
+    },
+  };
+}
+
+async function runBoundaryAnalysis(records, failingRangeCommand) {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-boundary-test-'));
+  try {
+    return await buildStructuralContext({
+      context: {
+        snapshots: { baseTipSha: 'a'.repeat(40), mergeBaseSha: 'b'.repeat(40), headSha: 'c'.repeat(40) },
+        verifiedSelection: {
+          complete: true,
+          reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+          excludedFiles: [],
+        },
+        records,
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [{ mode: '100644', type: 'blob', objectId: '2'.repeat(40), path: 'src/a.js' }],
+      readBlob: async () => Buffer.from('synthetic source\n'),
+      ...boundaryViolationFixture(failingRangeCommand),
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test('a boundary violation during symbol range resolution stays terminal instead of collapsing to evidence_partial', async () => {
+  const records = createPhaseAChangeRecords();
+  const result = await runBoundaryAnalysis(records, () =>
+    ({ status: 'unavailable', stdout: '', reason: 'runner_result_invalid', cleanupComplete: true }));
+
+  assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'runner_result_invalid');
+  assert.equal(result.reason, 'runner_result_invalid');
+  assert.throws(() => preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(records),
+    structuralContext: result,
+  }), /PHASE_A_BOUNDARY_FAILURE/);
+});
+
+test('a boundary violation during impact analysis stays terminal after partial symbol success', async () => {
+  const records = createPhaseAChangeRecords();
+  const result = await runBoundaryAnalysis(records, args => (args[0] === 'impact'
+    ? { status: 'unavailable', stdout: '', reason: 'runner_result_invalid', cleanupComplete: true }
+    : { status: 'complete', stdout: nodeOutputFor('target', 3, 4), reason: null, cleanupComplete: true }));
+
+  assert.equal(result.available, true);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'runner_result_invalid');
+  assert.throws(() => preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(records),
+    structuralContext: result,
+  }), /PHASE_A_BOUNDARY_FAILURE/);
+});
+
+test('a boundary violation after other symbols resolved keeps selected evidence but stays terminal', async () => {
+  const records = createPhaseAChangeRecords(2);
+  const result = await runBoundaryAnalysis(records, args => (args[1] === 'other'
+    ? { status: 'unavailable', stdout: '', reason: 'runner_result_invalid', cleanupComplete: true }
+    : { status: 'complete', stdout: nodeOutputFor(args[1], 3, 4), reason: null, cleanupComplete: true }));
+
+  assert.equal(result.available, true);
+  assert.equal(result.evidenceRecords.some(record =>
+    record.kind === 'symbol' && record.symbol.name === 'target'), true);
+  assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'runner_result_invalid');
+  assert.throws(() => preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(createPhaseAChangeRecords()),
+    structuralContext: result,
+  }), /PHASE_A_BOUNDARY_FAILURE/);
+});
+
+test('ordinary range unavailability keeps the original fallback reason and the authorized Legacy downgrade', async () => {
+  const records = createPhaseAChangeRecords();
+  const result = await runBoundaryAnalysis(records, () =>
+    ({ status: 'unavailable', stdout: '', reason: 'timeout', cleanupComplete: true }));
+
+  assert.equal(result.cleanupComplete, true);
+  assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'timeout');
+  assert.equal(result.reason, 'timeout');
+  const downgraded = preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(records),
+    structuralContext: result,
+  });
+  assert.equal(downgraded.actualMode, 'legacy');
+  assert.equal(downgraded.downgraded, true);
+  assert.equal(downgraded.reason, 'timeout');
+});
+
+function phaseAStructuralFor(evidenceRecords) {
+  return {
+    available: true,
+    status: 'complete',
+    reason: null,
+    cleanupComplete: true,
+    evidenceRecords,
+  };
+}
+
+function phaseAHeadSymbolClaim(overrides = {}) {
+  return {
+    kind: 'symbol',
+    snapshot: { side: 'head', commitSha: 'c'.repeat(40) },
+    location: { path: 'src/a.js', startLine: 1, endLine: 1 },
+    symbol: { name: 'resource-1', qualifiedName: 'a.resource-1' },
+    role: 'changed',
+    relations: [],
+    certainty: 'observed',
+    source: { mode: '100644', blobId: 'e'.repeat(40) },
+    ...overrides,
+  };
+}
+
+function phaseATokenlessSymbolClaim(overrides = {}) {
+  return phaseAHeadSymbolClaim({
+    location: { path: 'src/a.js', startLine: 4, endLine: 6 },
+    symbol: { name: 'transform', qualifiedName: 'a.transform' },
+    ...overrides,
+  });
+}
+
+function phaseARelationRecordFor(owner) {
+  return {
+    kind: 'relation',
+    snapshot: owner.snapshot,
+    location: owner.location,
+    symbol: owner.symbol,
+    role: 'changed',
+    relations: [{
+      kind: 'calls',
+      from: {
+        id: `function:${owner.symbol.name}`,
+        path: 'src/caller.js',
+        name: 'caller',
+        kind: 'function',
+        startLine: 20,
+        endLine: 20,
+      },
+      to: {
+        id: `symbol:${owner.symbol.name}`,
+        path: owner.location.path,
+        name: owner.symbol.name,
+        kind: 'function',
+        startLine: owner.location.startLine,
+        endLine: owner.location.endLine,
+      },
+      direction: 'outgoing',
+      depth: 1,
+      confidence: 0.9,
+    }],
+    certainty: 'observed',
+    source: { mode: '100644', blobId: 'e'.repeat(40) },
+  };
+}
+
+test('an ordinary body change without a token binding adopts partial evidence instead of stopping the review', () => {
+  const records = [
+    { id: 'add-1', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add', content: 'const resource-1 = 1;' },
+    { id: 'add-5', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 5, kind: 'add', content: '  return deepClone();' },
+  ];
+  const tokenlessClaim = phaseATokenlessSymbolClaim();
+  const prepared = preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(records),
+    structuralContext: phaseAStructuralFor([
+      phaseAHeadSymbolClaim(),
+      tokenlessClaim,
+      phaseARelationRecordFor(tokenlessClaim),
+    ]),
+  });
+
+  // Outcome A: non-adoptable evidence is discarded, the adopted symbol keeps
+  // CodeGraph-enhanced review, and the not-adopted file region stays covered by
+  // the Legacy context (no review stop, no security failure).
+  assert.equal(prepared.actualMode, 'codegraph');
+  assert.equal(prepared.downgraded, false);
+  assert.deepEqual(
+    prepared.evidence.map(record => [record.kind, record.symbol.name]),
+    [['symbol', 'resource-1']]);
+  assert.equal(prepared.acceptedEvidenceCount, 1);
+  assert.equal(prepared.droppedEvidenceCount, 2);
+  assert.equal(prepared.notAdoptableEvidenceCount, 2);
+});
+
+test('a fully non-adoptable structural result downgrades to the standalone Legacy review', () => {
+  const tokenlessClaim = phaseATokenlessSymbolClaim();
+  const prepared = preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor([
+      { id: 'add-5', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 5, kind: 'add', content: '  return deepClone();' },
+    ]),
+    structuralContext: phaseAStructuralFor([
+      tokenlessClaim,
+      phaseARelationRecordFor(tokenlessClaim),
+    ]),
+  });
+
+  // Outcome B: safe Legacy degradation with the existing fallback naming rule,
+  // no CodeGraph evidence or relation mixing, and no security failure.
+  assert.equal(prepared.actualMode, 'legacy');
+  assert.equal(prepared.downgraded, true);
+  assert.equal(prepared.reason, 'no_adoptable_structural_evidence');
+  assert.deepEqual(prepared.evidence, []);
+  assert.equal(prepared.notAdoptableEvidenceCount, 2);
+});
+
+test('a verified scope lie in the structural claims stays terminal even when other claims authorize', () => {
+  const records = [
+    { id: 'add-1', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add', content: 'const resource-1 = 1;' },
+  ];
+  assert.throws(() => preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(records),
+    structuralContext: phaseAStructuralFor([
+      phaseAHeadSymbolClaim(),
+      phaseAHeadSymbolClaim({ location: { path: 'src/ghost.js', startLine: 1, endLine: 1 } }),
+    ]),
+  }), /PHASE_A_EVIDENCE_SCOPE_INVALID/);
+});
+
+test('a structural claim whose range overlaps no canonical change record stays terminal', () => {
+  assert.throws(() => preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor([
+      { id: 'add-1', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add', content: 'const resource-1 = 1;' },
+    ]),
+    structuralContext: phaseAStructuralFor([
+      phaseAHeadSymbolClaim({ location: { path: 'src/a.js', startLine: 9, endLine: 10 } }),
+    ]),
+  }), /PHASE_A_EVIDENCE_SCOPE_INVALID/);
 });

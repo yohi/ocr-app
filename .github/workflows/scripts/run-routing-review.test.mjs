@@ -170,6 +170,7 @@ test('Phase A denial blocks Host spawn in off, global opt-in, shadow, and enforc
     { mode: 'off', decisionLlmEnabled: false, route: true },
     { mode: 'off', decisionLlmEnabled: true, route: true },
     { mode: 'shadow', decisionLlmEnabled: false, route: true },
+    { mode: 'shadow', decisionLlmEnabled: false, route: true, phaseMode: 'enabled' },
     { mode: 'shadow', decisionLlmEnabled: false, route: false },
     { mode: 'enforce', decisionLlmEnabled: false, route: true },
   ]) {
@@ -178,6 +179,7 @@ test('Phase A denial blocks Host spawn in off, global opt-in, shadow, and enforc
     const fixture = input({
       env: {
         DECISION_ROUTING_MODE: scenario.mode,
+        OCR_CODEGRAPH_PHASE_A_MODE: scenario.phaseMode ?? 'off',
         DECISION_LLM_ENABLED: String(scenario.decisionLlmEnabled),
         RUNNER_TEMP: '/tmp/run',
         TARGET_REPO_PATH: '/tmp/target-repo',
@@ -208,22 +210,72 @@ test('Phase A denial blocks Host spawn in off, global opt-in, shadow, and enforc
     const result = await runRoutingReview(fixture.args);
     assert.equal(result.status, 'failed', JSON.stringify(scenario));
     assert.equal(spawns, 0, JSON.stringify(scenario));
-    assert.equal(authorizationCalls.length, 1, `${JSON.stringify(scenario)}: ${result.message}`);
-    assert.equal(authorizationCalls[0].batchId, 'batch-001-0123456789abcdef');
-    assert.equal(authorizationCalls[0].prompt, 'verified Phase A prompt');
+    assert.equal(authorizationCalls.length, 0, 'caller-provided Phase A authorizers are ignored');
   }
+});
+
+test('enabled Phase A attempt is allowed only by the revalidated enforce route', async () => {
+  let startupChecks = 0;
+  const fixture = input({
+    env: {
+      DECISION_ROUTING_MODE: 'enforce',
+      OCR_CODEGRAPH_PHASE_A_MODE: 'enabled',
+      RUNNER_TEMP: '/tmp/run',
+    },
+    phaseAAttempt: phaseAAttempt(),
+    onPhaseAAttemptReceipt: () => {},
+    trustedInputs: {
+      sourceManifestSha256: `sha256:${'c'.repeat(64)}`,
+      catalog: {
+        models: [
+          { model_id: 'certified-primary', certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: ['certified-fallback'] },
+          { model_id: 'certified-fallback', certification_status: 'certified', capability_tier: 'deep' },
+        ],
+      },
+    },
+    evaluateStartup: () => ({ authorized: ++startupChecks <= 2 }),
+    runHost: async options => ({
+      status: await options.authorizePhaseAAttempt({
+        activation: null,
+        repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
+        snapshots: phaseAAttempt().snapshots,
+        mode: 'enforce',
+        modelId: 'certified-primary',
+        destination: 'antigravity',
+        sourceManifestSha256: 'c'.repeat(64),
+        batchId: phaseAAttempt().batchId,
+        prompt: 'verified Phase A prompt',
+        promptBytes: Buffer.byteLength('verified Phase A prompt', 'utf8'),
+        promptSha256: createHash('sha256').update('verified Phase A prompt', 'utf8').digest('hex'),
+      }) ? 'success' : 'failed',
+    }),
+  });
+
+  const result = await runRoutingReview(fixture.args);
+
+  assert.equal(result.status, 'success');
+  assert.equal(startupChecks, 2);
+  assert.equal(fixture.calls.length, 0);
 });
 
 test('Phase A approval cannot bypass a revoked existing routing guard', async () => {
   let startupChecks = 0;
   let spawns = 0;
   const fixture = input({
-    env: { DECISION_ROUTING_MODE: 'enforce' },
+    env: { DECISION_ROUTING_MODE: 'enforce', OCR_CODEGRAPH_PHASE_A_MODE: 'enabled' },
     prompt: 'verified Phase A prompt',
     cwd: '/tmp/trusted',
     phaseAAttempt: phaseAAttempt(),
-    authorizePhaseAAttempt: async () => true,
     onPhaseAAttemptReceipt: () => {},
+    trustedInputs: {
+      sourceManifestSha256: 'c'.repeat(64),
+      catalog: {
+        models: [
+          { model_id: 'certified-primary', certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: ['certified-fallback'] },
+          { model_id: 'certified-fallback', certification_status: 'certified', capability_tier: 'deep' },
+        ],
+      },
+    },
     evaluateStartup: () => ({ authorized: ++startupChecks === 1 }),
     runHost,
     spawn: () => {

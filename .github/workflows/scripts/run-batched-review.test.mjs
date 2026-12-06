@@ -323,6 +323,13 @@ test('rejects a changed prompt plan before invoking any model adapter', async ()
 
 test('rejects an evidence plan when the raw evidence supplied at execution no longer matches', async () => {
   const { context } = compiledFixture(['src/only.js']);
+  const changedDiff = context.internalContext.fallbackDiff.replace('+new-1', '+changed()');
+  context.internalContext.fallbackDiff = changedDiff;
+  context.internalContext.records = extractChangeRecords({
+    diff: changedDiff,
+    snapshots: TEST_SNAPSHOTS,
+  }).records;
+  context.legacyContext.diff = changedDiff;
   const evidence = [{
     provider: 'codegraph',
     providerVersion: '1.6.7',
@@ -334,12 +341,6 @@ test('rejects an evidence plan when the raw evidence supplied at execution no lo
     relations: [],
     certainty: 'observed',
     source: { mode: '100644', blobId: 'c'.repeat(40) },
-  }];
-  context.legacyContext.symbols = [{
-    path: 'src/only.js',
-    startLine: 1,
-    endLine: 1,
-    name: 'changed',
   }];
   const compiled = compileReviewBatches({
     context,

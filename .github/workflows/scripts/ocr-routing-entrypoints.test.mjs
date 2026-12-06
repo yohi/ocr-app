@@ -14,6 +14,7 @@ import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic,
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
+import { preparePhaseACompilation, phaseAAttemptOptions } from './ocr-phase-a-workflow.mjs';
 import { canonicalizeReviewModelCatalog, reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
@@ -184,6 +185,29 @@ function fixture(count = 1) {
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
     'ocr-structural-context.mjs': { buildBatchEvidence },
+    'ocr-phase-a-workflow.mjs': {
+      preparePhaseACompilation,
+      preparePhaseAHostReview: input => {
+        const phaseACompilation = preparePhaseACompilation(input);
+        const evidence = phaseACompilation.evidence;
+        const { compileReviewBatches, validateBatchPlan } = modules['ocr-review-context-compiler.mjs'];
+        const compiledPlan = compileReviewBatches({
+          context: input.context,
+          evidence,
+          limits: input.limits,
+          prNumber: input.prNumber,
+        });
+        const planValidation = validateBatchPlan({
+          context: input.context,
+          batches: compiledPlan.batches,
+          evidence,
+          limits: input.limits,
+          prNumber: input.prNumber,
+        });
+        return { phaseACompilation, evidence, compiledPlan, planValidation };
+      },
+      phaseAAttemptOptions,
+    },
     'evaluate-routing-publish.mjs': { evaluatePublishEligibility },
     'update-check-run.mjs': checkRun,
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,
@@ -191,7 +215,7 @@ function fixture(count = 1) {
       writeRoutingAudit: ({ record }) => files.set('/run/ocr-routing/final.json', JSON.stringify(record)),
       validateRoutingDecisionRecord, validateRoutingAudit },
     'ocr-review-context-compiler.mjs': {
-      compileReviewBatches: () => ({ batches: [batch], coverage: { complete: true } }),
+      compileReviewBatches: () => ({ batches: [batch], coverage: { complete: true }, diagnostics: [] }),
       validateBatchPlan: () => ({ complete: true }),
     },
     'run-batched-review.mjs': {
@@ -690,7 +714,14 @@ for (const [name, reason] of [
         : name === 'Finalize routing audit'
           ? 'ROUTING_AUDIT_DIAGNOSTIC code=UNKNOWN stage=LOAD_INPUTS reason=OTHER'
           : null;
-      assert.deepEqual(result.logs, [...(diagnostic ? [diagnostic] : []), reason]);
+      const phaseALogs = result.logs.filter(line => line.startsWith('OCR_PHASE_A '));
+      assert.ok(phaseALogs.length <= 1);
+      assert.ok(phaseALogs.every(line =>
+        /^OCR_PHASE_A requested=(?:off|enabled) actual=(?:legacy|codegraph) analysis=(?:skipped|complete|partial|unavailable) structural=(?:skipped|complete|partial|unavailable) reason=[a-z0-9_]{1,64} accepted=\d+ dropped=\d+ provided=\d+ authorized=\d+ not_adoptable=\d+ security_denied=\d+ non_projectable=\d+ deduplicated=\d+ budget_dropped=\d+ included_in_prompt=\d+ change_coverage=(?:complete|incomplete) prompt_bytes=\d+ model=[A-Za-z0-9._:/+-]{1,128} analysis_elapsed_ms=\d+ compile_elapsed_ms=\d+ status=compiled$/.test(line)));
+      assert.deepEqual(
+        result.logs.filter(line => !line.startsWith('OCR_PHASE_A ')),
+        [...(diagnostic ? [diagnostic] : []), reason],
+      );
       assert.doesNotMatch(result.logs.join('\n'), new RegExp(marker));
       assert.ok(!value.calls.includes('post'));
     });

@@ -464,13 +464,98 @@ function makeDeniedEvidence(item, reason) {
   return { kind, reason };
 }
 
-function matchesLegacySymbol(item, legacyScope) {
-  return Array.isArray(legacyScope?.symbols) && legacyScope.symbols.some(symbol =>
-    symbol &&
-    symbol.path === item.location.path &&
-    symbol.startLine === item.location.startLine &&
-    symbol.endLine === item.location.endLine &&
-    symbol.name === item.symbol.name);
+function containsSymbolToken(content, name) {
+  return typeof content === 'string' &&
+    content.split(/[^A-Za-z0-9_$#.-]+/).includes(name);
+}
+
+// Distinguishes *verified* security-boundary violations (identity, scope,
+// snapshot SHA or change-record overlap) from safe non-adoptable evidence
+// (the parse succeeded, every required safety property checked out, and only
+// the positive token-binding proof is missing). Anything that cannot be
+// attributed to a validated non-symbol projection kind stays fail-closed.
+// Per the Phase A contract, only evidence whose necessary conditions are all
+// verified (authenticated identity, scope, snapshot SHA, canonical record
+// overlap) may be classified NOT_ADOPTABLE when the positive binding proof is
+// missing; verified violations or claims impossible by construction in the
+// trusted builder flow (e.g. a range that overlaps no canonical change record
+// at all) stay security failures. Non-symbol kinds are regular analysis output
+// outside the symbol-only model projection: they are dropped as not adoptable
+// without a security finding, but only when their minimal shape is intact.
+function classifyDeniedItemDisposition(item, dependencies) {
+  if (
+    item?.kind === 'relation' &&
+    Array.isArray(item.relations) &&
+    item.relations.length > 0 &&
+    item.location &&
+    item.symbol?.name
+  ) return 'NOT_ADOPTABLE';
+  if (!isNormalizedSymbol(item)) return 'SECURITY_FAILURE';
+  const { mismatch } = matchesLegacySymbolDetail(item, dependencies);
+  if (mismatch === 'token_binding_missing') return 'NOT_ADOPTABLE';
+  // scope, snapshot_sha, no_records_in_range and anything unknown stay
+  // fail-closed: they cannot be converted into safe non-adoption.
+  return 'SECURITY_FAILURE';
+}
+
+function matchesLegacySymbol(item, dependencies) {
+  return matchesLegacySymbolDetail(item, dependencies).authorized;
+}
+
+function canonicalEvidencePath(item, changeRecords) {
+  if (item?.snapshot?.side !== 'base') return item?.location?.path;
+  return changeRecords?.find(record =>
+    record?.side === 'base' &&
+    (record.oldPath === item.location.path || record.path === item.location.path),
+  )?.path ?? item.location.path;
+}
+
+function matchesLegacySymbolDetail(item, {
+  legacyScope,
+  verifiedSelection,
+  changeRecords,
+  snapshots,
+} = {}) {
+  const authorizationPath = canonicalEvidencePath(item, changeRecords);
+  if (
+    !Array.isArray(changeRecords) ||
+    verifiedSelection?.complete !== true ||
+    !Array.isArray(verifiedSelection.reviewableFiles) ||
+    !Array.isArray(verifiedSelection.excludedFiles) ||
+    !verifiedSelection.reviewableFiles.some(file => file?.path === authorizationPath) ||
+    verifiedSelection.excludedFiles.some(file => file?.path === authorizationPath) ||
+    !Array.isArray(legacyScope?.reviewable_files) ||
+    !Array.isArray(legacyScope?.excluded_files) ||
+    !legacyScope.reviewable_files.some(file => file?.path === authorizationPath) ||
+    legacyScope.excluded_files.some(file => file?.path === authorizationPath)
+  ) return { authorized: false, mismatch: 'scope' };
+  const expectedSha = item.snapshot.side === 'head'
+    ? snapshots?.headSha
+    : snapshots?.mergeBaseSha;
+  if (item.snapshot.commitSha.toLowerCase() !== String(expectedSha ?? '').toLowerCase()) {
+    return { authorized: false, mismatch: 'snapshot_sha' };
+  }
+
+  // Symbol identity and range are verified independently of the CodeGraph
+  // analysis boundary against the authoritative canonical change records:
+  // at least one add/delete record on the matching side and path must fall
+  // inside the claimed range and its changed-line content must contain the
+  // symbol name as a standalone token. Legacy production contexts carry no
+  // symbols inventory, so no separately supplied symbols list may widen this
+  // authorization.
+  const recordsInRange = changeRecords.filter(record =>
+    record &&
+    record.side === item.snapshot.side &&
+    record.path === authorizationPath &&
+    ['add', 'delete'].includes(record.kind) &&
+    Number.isSafeInteger(record.line) &&
+    record.line >= item.location.startLine &&
+    record.line <= item.location.endLine);
+  if (recordsInRange.length === 0) return { authorized: false, mismatch: 'no_records_in_range' };
+  if (!recordsInRange.some(record => containsSymbolToken(record.content, item.symbol.name))) {
+    return { authorized: false, mismatch: 'token_binding_missing' };
+  }
+  return { authorized: true, mismatch: null };
 }
 
 function isNormalizedSymbol(item) {
@@ -501,7 +586,14 @@ function isNormalizedSymbol(item) {
   return true;
 }
 
-export function projectAuthorizedEvidence({ evidence, legacyScope, mode } = {}) {
+export function projectAuthorizedEvidence({
+  evidence,
+  legacyScope,
+  verifiedSelection,
+  changeRecords,
+  snapshots,
+  mode,
+} = {}) {
   const items = Array.isArray(evidence) ? evidence : [];
   if (mode === 'offline') {
     let matches = false;
@@ -511,12 +603,19 @@ export function projectAuthorizedEvidence({ evidence, legacyScope, mode } = {}) 
       matches = false;
     }
     if (matches) {
-      return deepFreeze({ evidence: OFFLINE_SYNTHETIC_EVIDENCE, denied: [] });
+      return deepFreeze({
+        evidence: OFFLINE_SYNTHETIC_EVIDENCE,
+        denied: [],
+        dispositions: items.map(() => 'AUTHORIZED'),
+      });
     }
     return deepFreeze({
       evidence: [],
       denied: items.map(item =>
         makeDeniedEvidence(item, 'OFFLINE_SYNTHETIC_FIXTURE_REQUIRED')),
+      // The offline egress contract accepts only the module-fixed synthetic
+      // fixture; a mismatch binds the pipeline to a verified fixture violation.
+      dispositions: items.map(() => 'SECURITY_FAILURE'),
     });
   }
 
@@ -524,20 +623,29 @@ export function projectAuthorizedEvidence({ evidence, legacyScope, mode } = {}) 
     return deepFreeze({
       evidence: [],
       denied: items.map(item => makeDeniedEvidence(item, 'EVIDENCE_MODE_INVALID')),
+      // An unresolvable projection mode is a verified integrity violation.
+      dispositions: items.map(() => 'SECURITY_FAILURE'),
     });
   }
 
   const projected = [];
   const denied = [];
+  const dispositions = [];
+  const classificationDeps = {
+    legacyScope,
+    verifiedSelection,
+    changeRecords,
+    snapshots,
+  };
   for (const item of items) {
     if (
       isNormalizedSymbol(item) &&
-      matchesLegacySymbol(item, legacyScope)
+      matchesLegacySymbol(item, classificationDeps)
     ) {
       projected.push({
         kind: 'symbol',
         location: {
-          path: item.location.path,
+          path: canonicalEvidencePath(item, changeRecords),
           startLine: item.location.startLine,
           endLine: item.location.endLine,
         },
@@ -545,9 +653,11 @@ export function projectAuthorizedEvidence({ evidence, legacyScope, mode } = {}) 
         role: item.role,
         certainty: item.certainty,
       });
+      dispositions.push('AUTHORIZED');
       continue;
     }
     denied.push(makeDeniedEvidence(item, 'ADDITIONAL_EGRESS_NOT_APPROVED'));
+    dispositions.push(classifyDeniedItemDisposition(item, classificationDeps));
   }
-  return deepFreeze({ evidence: projected, denied });
+  return deepFreeze({ evidence: projected, denied, dispositions });
 }

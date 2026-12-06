@@ -80,8 +80,8 @@ test('workflow compiles the trusted review context before invoking the context-o
   assert.match(validationStep, /RUNNER_TEMP.*ocr-review-context\.json/);
   assert.match(workflow, /OCR_PREVIEW_PATH: \$\{\{ runner\.temp \}\}\/ocr-preview\.json/);
   assert.match(workflow, /OCR_CONTEXT_PATH: \$\{\{ runner\.temp \}\}\/ocr-review-context\.json/);
-  assert.match(reviewStep, /compileReviewBatches/);
-  assert.match(reviewStep, /validateBatchPlan/);
+  assert.match(reviewStep, /preparePhaseAHostReview/);
+  assert.match(reviewStep, /const \{ phaseACompilation, evidence, compiledPlan, planValidation \} = phaseAReview/);
   assert.match(reviewStep, /prompt: batch\.prompt/);
   assert.doesNotMatch(reviewStep, /buildPrompt\(|ocr_review_context/);
   assert.doesNotMatch(reviewStep, /\/open-code-review-delegate/);
@@ -168,8 +168,7 @@ test('workflow uses the trusted Markdown rule for selection and delegation', () 
   assert.match(workflow, /ocr delegate preview --format json/);
   assert.match(workflow, /OCR_RULE_PATH: \.\.\/self-repo\/\.github\/workflows\/config\/markdown-review-rules\.json/);
   assert.match(workflow, /prepare-ocr-review-context\.mjs/);
-  assert.match(stepRun('Run Antigravity review host'), /compileReviewBatches/);
-  assert.match(stepRun('Run Antigravity review host'), /validateBatchPlan/);
+  assert.match(stepRun('Run Antigravity review host'), /preparePhaseAHostReview/);
 });
 
 test('workflow previews the checked out target repository and validates its result', () => {
@@ -252,10 +251,13 @@ test('trusted sandbox image failure degrades to structural fallback without stop
 
 test('each Legacy compiled batch uses its prompt and keeps a one-based audit index without Phase A evidence', () => {
   const host = stepRun('Run Antigravity review host');
-  assert.match(host, /compileReviewBatches/);
+  assert.match(host, /preparePhaseAHostReview/);
+  assert.match(host, /batches: compiledPlan\.batches/);
   assert.match(host, /prompt: batch\.prompt/);
   assert.match(host, /batchIndex: index \+ 1/);
   assert.match(host, /onAttemptReceipt: recordAttempt/);
-  assert.doesNotMatch(host, /phaseAAttempt|authorizePhaseAAttempt|evidence:\s*evidenceRecords/);
+  assert.match(host, /phaseAAttemptOptions\(\{/);
+  assert.match(host, /\.\.\.attemptOptions/);
+  assert.match(host, /onAttemptReceipt:\s*recordAttempt/);
   assert.doesNotMatch(host, /evidenceByBatch|buildPrompt\(/);
 });
