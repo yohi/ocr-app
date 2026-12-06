@@ -15,15 +15,13 @@ import {
 } from './prepare-ocr-review-context.mjs';
 import { validateBoundPreview } from './opencodereview-contract.mjs';
 import { compileReviewBatches, validateBatchPlan } from './ocr-review-context-compiler.mjs';
-import { resolveBatchLimits, runHost } from './antigravity-host.mjs';
+import { resolveBatchLimits } from './antigravity-host.mjs';
 import { runBatchedReview } from './run-batched-review.mjs';
-import { runRoutingReview } from './run-routing-review.mjs';
 import { validateReviewResult } from './validate-ocr-result.mjs';
 import { test } from 'node:test';
 import {
   createMockedHostChild,
-  createPhaseAAttempt,
-  createRoutingScenario,
+  runAuthorizedPhaseAAttempt,
   createSuccessfulHostResult,
 } from './phase-a-test-helpers.mjs';
 
@@ -391,7 +389,6 @@ test('production-equivalent offline integration: real context generation drives 
     const receipts = [];
     const capturedInputs = [];
     const fakeHostResult = createSuccessfulHostResult();
-    const { expectedBinding, decision } = createRoutingScenario(snapshots, paths.length);
 
     const result = await runBatchedReview({
       context,
@@ -401,84 +398,17 @@ test('production-equivalent offline integration: real context generation drives 
       limits,
       onExecutionReceipt: receipt => receipts.push(receipt),
       invokeBatch: async (batch, _index, { recordAttempt }) => {
-        const phaseGateResults = [];
-        const routed = await runRoutingReview({
-          env: {
-            DECISION_ROUTING_MODE: 'enforce',
-            OCR_CODEGRAPH_PHASE_A_MODE: 'enabled',
-            RUNNER_TEMP: '/tmp/run',
-          },
+        const { routed, phaseGateResults } = await runAuthorizedPhaseAAttempt({
           context,
-          prompt: batch.prompt,
-          phaseAAttempt: createPhaseAAttempt(batch, snapshots),
-          onPhaseAAttemptReceipt: recordAttempt,
-          cwd: '/tmp/review',
-          maxRetries: 0,
-          expectedBinding,
-          repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
-          readRoute: async () => ({
-            selected_model_id: 'certified-primary',
-            selected_strategy: 'deep',
-            fallback_models: ['certified-fallback'],
-            reviewable_file_count: paths.length,
-            status: 'prepared',
-          }),
-          readDecision: async () => decision,
-          readExecutionContext: async () => ({
-            binding: expectedBinding,
-            repo_identity: { repoId: 1, fullName: 'owner/repo', headSha: snapshots.headSha },
-          }),
-          revalidateExecutionContext: async () => ({
-            certifiedBundle: {
-              catalog: {},
-              evidence: {
-                certification_refs: [],
-                cli_available_models: ['certified-primary', 'certified-fallback'],
-              },
-            },
-          }),
-          fetchCurrentAuthorization: async () => ({ registry: {}, operationalDossiers: {} }),
-          evaluateStartup: () => ({ authorized: true }),
-          resolveModels: () => ({
-            primaryModelId: 'certified-primary',
-            allowedFallbackModels: ['certified-fallback'],
-          }),
-          readInstalledCliIdentity: async () => ({
-            binarySha256: '0'.repeat(64),
-            resolvedPath: '/attested/bin/agy',
-          }),
-          trustedInputs: {
-            sourceManifestSha256: 'c'.repeat(64),
-            catalog: {
-              models: [
-                {
-                  model_id: 'certified-primary',
-                  certification_status: 'certified',
-                  capability_tier: 'deep',
-                  allowed_fallbacks: ['certified-fallback'],
-                },
-                { model_id: 'certified-fallback', certification_status: 'certified', capability_tier: 'deep' },
-              ],
-            },
+          batch,
+          snapshots,
+          fileCount: paths.length,
+          onAttemptReceipt: recordAttempt,
+          spawn: () => {
+            const child = createMockedHostChild(fakeHostResult);
+            capturedInputs.push(child);
+            return child;
           },
-          createRecorder: async () => ({
-            onAttemptEvent: () => {},
-            runAttemptId: 'a'.repeat(32),
-            seal: () => {},
-          }),
-          runHost: options => runHost({
-            ...options,
-            authorizePhaseAAttempt: async candidate => {
-              const allowed = await options.authorizePhaseAAttempt(candidate);
-              phaseGateResults.push({ allowed, candidate });
-              return allowed;
-            },
-            spawn: () => {
-              const child = createMockedHostChild(fakeHostResult);
-              capturedInputs.push(child);
-              return child;
-            },
-          }),
         });
         routedResults.push({ batch, phaseGateResults });
         assert.equal(routed.status, 'success', JSON.stringify(routed));
@@ -766,7 +696,6 @@ test('E2E-02 ordinary body change without a token binding degrades to a complete
     const receipts = [];
     const capturedInputs = [];
     const fakeHostResult = createSuccessfulHostResult();
-    const { expectedBinding, decision } = createRoutingScenario(snapshots, 1);
     const result = await runBatchedReview({
       context,
       batches: compiledPlan.batches,
@@ -775,94 +704,17 @@ test('E2E-02 ordinary body change without a token binding degrades to a complete
       limits,
       onExecutionReceipt: receipt => receipts.push(receipt),
       invokeBatch: async (batch, _index, { recordAttempt }) => {
-        const phaseGateResults = [];
-        const routed = await runRoutingReview({
-          env: {
-            DECISION_ROUTING_MODE: 'enforce',
-            OCR_CODEGRAPH_PHASE_A_MODE: 'enabled',
-            RUNNER_TEMP: '/tmp/run',
-          },
+        const { routed, phaseGateResults } = await runAuthorizedPhaseAAttempt({
           context,
-          prompt: batch.prompt,
-          phaseAAttempt: {
-            activation: null,
-            repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
-            snapshots,
-            destination: 'antigravity',
-            sourceManifestSha256: 'c'.repeat(64),
-            batchId: batch.id,
-            prompt: batch.prompt,
-            promptBytes: batch.promptBytes,
-            promptSha256: batch.promptSha256,
+          batch,
+          snapshots,
+          fileCount: 1,
+          onAttemptReceipt: recordAttempt,
+          spawn: () => {
+            const child = createMockedHostChild(fakeHostResult);
+            capturedInputs.push(child);
+            return child;
           },
-          onPhaseAAttemptReceipt: recordAttempt,
-          cwd: '/tmp/review',
-          maxRetries: 0,
-          expectedBinding,
-          repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
-          readRoute: async () => ({
-            selected_model_id: 'certified-primary',
-            selected_strategy: 'deep',
-            fallback_models: ['certified-fallback'],
-            reviewable_file_count: 1,
-            status: 'prepared',
-          }),
-          readDecision: async () => decision,
-          readExecutionContext: async () => ({
-            binding: expectedBinding,
-            repo_identity: { repoId: 1, fullName: 'owner/repo', headSha: snapshots.headSha },
-          }),
-          revalidateExecutionContext: async () => ({
-            certifiedBundle: {
-              catalog: {},
-              evidence: {
-                certification_refs: [],
-                cli_available_models: ['certified-primary', 'certified-fallback'],
-              },
-            },
-          }),
-          fetchCurrentAuthorization: async () => ({ registry: {}, operationalDossiers: {} }),
-          evaluateStartup: () => ({ authorized: true }),
-          resolveModels: () => ({
-            primaryModelId: 'certified-primary',
-            allowedFallbackModels: ['certified-fallback'],
-          }),
-          readInstalledCliIdentity: async () => ({
-            binarySha256: '0'.repeat(64),
-            resolvedPath: '/attested/bin/agy',
-          }),
-          trustedInputs: {
-            sourceManifestSha256: 'c'.repeat(64),
-            catalog: {
-              models: [
-                {
-                  model_id: 'certified-primary',
-                  certification_status: 'certified',
-                  capability_tier: 'deep',
-                  allowed_fallbacks: ['certified-fallback'],
-                },
-                { model_id: 'certified-fallback', certification_status: 'certified', capability_tier: 'deep' },
-              ],
-            },
-          },
-          createRecorder: async () => ({
-            onAttemptEvent: () => {},
-            runAttemptId: 'a'.repeat(32),
-            seal: () => {},
-          }),
-          runHost: options => runHost({
-            ...options,
-            authorizePhaseAAttempt: async candidate => {
-              const allowed = await options.authorizePhaseAAttempt(candidate);
-              phaseGateResults.push({ allowed, candidate });
-              return allowed;
-            },
-            spawn: () => {
-              const child = createMockedHostChild(fakeHostResult);
-              capturedInputs.push(child);
-              return child;
-            },
-          }),
         });
         assert.equal(routed.status, 'success', JSON.stringify(routed));
         assert.equal(phaseGateResults.length, 1);

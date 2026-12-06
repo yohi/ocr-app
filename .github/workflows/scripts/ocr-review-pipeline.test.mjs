@@ -11,7 +11,7 @@ import { validateRoutingAttempts } from './routing-attempts.mjs';
 import {
   createMockedHostChild,
   createPhaseAAttempt,
-  createRoutingScenario,
+  runAuthorizedPhaseAAttempt,
   createSuccessfulHostResult,
 } from './phase-a-test-helpers.mjs';
 
@@ -228,83 +228,23 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
   const receipts = [];
   const routingResults = [];
   const fakeResult = createSuccessfulHostResult();
-  const { expectedBinding, decision } = createRoutingScenario(snapshots, paths.length);
   const result = await runBatchedReview({
     context,
     batches,
     prNumber: PR_NUMBER,
     onExecutionReceipt: receipt => receipts.push(receipt),
     invokeBatch: async (batch, _index, { recordAttempt }) => {
-      const phaseGateResults = [];
-      const routed = await runRoutingReview({
-      env: {
-        DECISION_ROUTING_MODE: 'enforce',
-        OCR_CODEGRAPH_PHASE_A_MODE: 'enabled',
-        RUNNER_TEMP: '/tmp/run',
-      },
-      context,
-      prompt: batch.prompt,
-      phaseAAttempt: createPhaseAAttempt(batch, snapshots),
-      onPhaseAAttemptReceipt: recordAttempt,
-      cwd: '/tmp/review',
-      maxRetries: 0,
-      expectedBinding,
-      repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
-      readRoute: async () => ({
-        selected_model_id: 'certified-primary',
-        selected_strategy: 'deep',
-        fallback_models: ['certified-fallback'],
-        reviewable_file_count: paths.length,
-        status: 'prepared',
-      }),
-      readDecision: async () => decision,
-      readExecutionContext: async () => ({
-        binding: expectedBinding,
-        repo_identity: { repoId: 1, fullName: 'owner/repo', headSha: snapshots.headSha },
-      }),
-      revalidateExecutionContext: async () => ({
-        certifiedBundle: {
-          catalog: {},
-          evidence: { certification_refs: [], cli_available_models: ['certified-primary', 'certified-fallback'] },
-        },
-      }),
-      fetchCurrentAuthorization: async () => ({ registry: {}, operationalDossiers: {} }),
-      evaluateStartup: () => ({ authorized: true }),
-      resolveModels: () => ({
-        primaryModelId: 'certified-primary',
-        allowedFallbackModels: ['certified-fallback'],
-      }),
-      readInstalledCliIdentity: async () => ({
-        binarySha256: '0'.repeat(64),
-        resolvedPath: '/attested/bin/agy',
-      }),
-      trustedInputs: {
-        sourceManifestSha256: 'c'.repeat(64),
-        catalog: {
-          models: [
-            { model_id: 'certified-primary', certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: ['certified-fallback'] },
-            { model_id: 'certified-fallback', certification_status: 'certified', capability_tier: 'deep' },
-          ],
-        },
-      },
-      createRecorder: async () => ({
-        onAttemptEvent: () => {},
-        runAttemptId: 'a'.repeat(32),
-        seal: () => {},
-      }),
-      runHost: options => runHost({
-        ...options,
-        authorizePhaseAAttempt: async candidate => {
-          const allowed = await options.authorizePhaseAAttempt(candidate);
-          phaseGateResults.push({ allowed, candidate });
-          return allowed;
-        },
+      const { routed, phaseGateResults } = await runAuthorizedPhaseAAttempt({
+        context,
+        batch,
+        snapshots,
+        fileCount: paths.length,
+        onAttemptReceipt: recordAttempt,
         spawn: () => {
           const child = createMockedHostChild(fakeResult);
           capturedInputs.push(child);
           return child;
         },
-      }),
       });
       routingResults.push({ routed, phaseGateResults });
       return routed;
