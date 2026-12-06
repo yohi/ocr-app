@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { runHost } from './antigravity-host.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
 
@@ -108,19 +111,21 @@ export async function runAuthorizedPhaseAAttempt({
   onAttemptReceipt,
   spawn,
 }) {
+  const tempDirectory = await mkdtemp(join(tmpdir(), 'ocr-phase-a-test-'));
   const { expectedBinding, decision } = createRoutingScenario(snapshots, fileCount);
   const phaseGateResults = [];
-  const routed = await runRoutingReview({
+  try {
+    const routed = await runRoutingReview({
     env: {
       DECISION_ROUTING_MODE: 'enforce',
       OCR_CODEGRAPH_PHASE_A_MODE: 'enabled',
-      RUNNER_TEMP: '/tmp/run',
+      RUNNER_TEMP: tempDirectory,
     },
     context,
     prompt: batch.prompt,
     phaseAAttempt: createPhaseAAttempt(batch, snapshots),
     onPhaseAAttemptReceipt: onAttemptReceipt,
-    cwd: '/tmp/review',
+    cwd: tempDirectory,
     maxRetries: 0,
     expectedBinding,
     repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
@@ -183,8 +188,11 @@ export async function runAuthorizedPhaseAAttempt({
       },
       spawn,
     }),
-  });
-  return { routed, phaseGateResults };
+    });
+    return { routed, phaseGateResults };
+  } finally {
+    await rm(tempDirectory, { recursive: true, force: true });
+  }
 }
 
 export function createSuccessfulHostResult() {
