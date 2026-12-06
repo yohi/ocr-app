@@ -22,6 +22,23 @@ import { resolveRetryDelay } from './antigravity-host.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
 
+function finalizeStoredAttemptChain({ attempts, runBinding, selectedRoute, certifiedBundle, reviewStatus }) {
+  const dir = mkdtempSync(join(tmpdir(), 'ocr-stored-attempts-'));
+  try {
+    mkdirSync(join(dir, 'ocr-routing'));
+    writeFileSync(join(dir, 'ocr-routing', 'attempts.ndjson'), attempts.map(JSON.stringify).join('\n') + '\n');
+    const record = createRoutingDecisionRecord({ runBinding, features,
+      decision: { latencyMs: null, cost: null }, egressStatus: 'denied', route, policyVersions: versions });
+    return finalizeRoutingAudit({ decision: record, attempts,
+      reviewResult: { status: reviewStatus },
+      validation: { status: reviewStatus === 'success' ? 'passed' : 'failed' },
+      headCheck: { status: 'passed' }, runBinding,
+      policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
+        review_scope_gap: false, features_incomplete: false },
+      catalog: realCatalog, selectedRoute, certifiedBundle, runTemp: dir });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 const binding = { workflowRunId: '9007199254740993', runAttempt: 2, headSha: 'a'.repeat(40), mode: 'enforce' };
 const features = { classification_status: 'unclassified_code', risk_floor: 'deep', reviewable_file_count: 2, review_scope_gap: false, features_incomplete: false };
 const realCatalog = JSON.parse(readFileSync(new URL('../config/review-model-catalog.json', import.meta.url), 'utf8'));
@@ -941,22 +958,12 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
       repo_id: 42, repo: 'owner/repo' } };
   assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: selected,
     certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence() } }), /AUDIT_EVENT_INVALID/);
-  const dir = mkdtempSync(join(tmpdir(), 'ocr-independent-terminal-'));
-  try {
-    mkdirSync(join(dir, 'ocr-routing'));
-    writeFileSync(join(dir, 'ocr-routing', 'attempts.ndjson'), chain.map(JSON.stringify).join('\n') + '\n');
-    const record = createRoutingDecisionRecord({ runBinding: run, features,
-      decision: { latencyMs: null, cost: null }, egressStatus: 'denied', route, policyVersions: versions });
-    const audited = finalizeRoutingAudit({ decision: record, attempts: chain,
-      reviewResult: { status: 'success' }, validation: { status: 'passed' }, headCheck: { status: 'passed' },
-      runBinding: run, policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
-        review_scope_gap: false, features_incomplete: false }, catalog: realCatalog,
-      selectedRoute: selected, certifiedBundle: bundle, runTemp: dir });
-    assert.equal(audited.host_success_model, terminal);
-    assert.equal(audited.executed_review_model, null);
-    assert.equal(audited.review_quality_measured, false);
-    assert.deepEqual(audited.attempted_review_models, planned);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const audited = finalizeStoredAttemptChain({ attempts: chain, runBinding: run,
+    selectedRoute: selected, certifiedBundle: bundle, reviewStatus: 'success' });
+  assert.equal(audited.host_success_model, terminal);
+  assert.equal(audited.executed_review_model, null);
+  assert.equal(audited.review_quality_measured, false);
+  assert.deepEqual(audited.attempted_review_models, planned);
 });
 
 // Reproduce the production quota path from Run #2422, including an
@@ -983,7 +990,8 @@ test('quota-skipped candidates are auditable across batches without fabricated a
     timestamp: new Date(start + offset).toISOString(), ...fields,
   });
   const q = (kind, marks, expires, remaining, probe = false) => ({
-    kind, marks, expires_at_ms: expires, expires_in_ms: remaining, recovery_probe: probe,
+    kind, marks, expires_at_ms: expires, expires_in_ms: remaining,
+    evaluated_at_ms: expires - remaining, recovery_probe: probe,
   });
   const attempt = (batch, offset, index, model, result, quota) => [
     e(batch, offset, { attempt_index: index, model }),
@@ -1021,25 +1029,22 @@ test('quota-skipped candidates are auditable across batches without fabricated a
     chain.filter((_, index) => index !== 2), // missing skip
     replaceAt(2, { ...chain[2], quota: { ...chain[2].quota, marks: 2 } }),
     replaceAt(2, { ...chain[2], quota: { ...chain[2].quota, expires_at_ms: expiry + 1 } }),
+    replaceAt(2, { ...chain[2], quota: { ...chain[2].quota, evaluated_at_ms: expiry + 1 } }),
+    replaceAt(17, { ...chain[17], timestamp: new Date(start + 600_002).toISOString(),
+      quota: { ...chain[17].quota, evaluated_at_ms: expiry2 + 1, expires_in_ms: 1 } }),
+    replaceAt(6, { ...chain[6], quota: { ...chain[6].quota,
+      evaluated_at_ms: start, expires_in_ms: 300_000 } }),
     replaceAt(2, { ...chain[2], model: 'gemini-4-argon-high' }),
     replaceAt(2, { ...chain[2], result: 'probes_exhausted', quota: { ...chain[2].quota, expires_in_ms: 0 } }),
     replaceAt(1, { ...chain[1], quota: undefined }),
     [chain[0], chain[1], chain[2], chain[2], ...chain.slice(3)],
   ]) assert.throws(() => validate(tampered), /AUDIT_EVENT_INVALID/);
+  const delayedEvents = chain.map(item => ({ ...item, timestamp: new Date(Date.parse(item.timestamp) + 60_000).toISOString() }));
+  assert.deepEqual(validate(delayedEvents), validate(chain));
   assert.throws(() => validate(chain, { catalog: realCatalog, evidence: pinnedEvidence() }), /AUDIT_EVENT_INVALID/);
-  const dir = mkdtempSync(join(tmpdir(), 'ocr-quota-audit-'));
-  try {
-    mkdirSync(join(dir, 'ocr-routing'));
-    writeFileSync(join(dir, 'ocr-routing', 'attempts.ndjson'), chain.map(JSON.stringify).join('\n') + '\n');
-    const record = createRoutingDecisionRecord({ runBinding: run, features,
-      decision: { latencyMs: null, cost: null }, egressStatus: 'denied', route, policyVersions: versions });
-    const audited = finalizeRoutingAudit({ decision: record, attempts: chain,
-      reviewResult: { status: 'failed' }, validation: { status: 'failed' }, headCheck: { status: 'passed' },
-      runBinding: run, policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
-        review_scope_gap: false, features_incomplete: false }, catalog: realCatalog,
-      selectedRoute: selected, certifiedBundle: bundle, runTemp: dir });
-    assert.equal(audited.executed_review_model, null);
-    assert.equal(audited.review_quality_measured, false);
-    assert.deepEqual(audited.attempted_review_models, [deepModel, terminal]);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const audited = finalizeStoredAttemptChain({ attempts: chain, runBinding: run,
+    selectedRoute: selected, certifiedBundle: bundle, reviewStatus: 'failed' });
+  assert.equal(audited.executed_review_model, null);
+  assert.equal(audited.review_quality_measured, false);
+  assert.deepEqual(audited.attempted_review_models, [deepModel, terminal]);
 });

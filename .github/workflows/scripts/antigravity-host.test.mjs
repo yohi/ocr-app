@@ -18,6 +18,7 @@ import {
 } from './antigravity-host.mjs';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
+import { createAttemptRecorder } from './ocr-routing-audit.mjs';
 
 function childFor(output, { stderr = '', stderrChunks = [], exitCode = 0, delayMs = 0 } = {}) {
   const child = new EventEmitter();
@@ -2120,7 +2121,7 @@ test('legacy off mode skips a same-pool fallback after a rate limit and keeps th
   assert.deepEqual(seen, ['legacy-opus']);
 });
 
-async function runAlphaPoolHost({ authorizeBeforeSpawn, spawn }) {
+async function runAlphaPoolHost({ authorizeBeforeSpawn, spawn, onAttemptEvent = () => {}, runAttemptId }) {
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
   const seen = [];
   const poolState = createQuotaPoolState({
@@ -2130,7 +2131,7 @@ async function runAlphaPoolHost({ authorizeBeforeSpawn, spawn }) {
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
     model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
     modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
-    onAttemptEvent: () => {}, onDiagnostic: () => {},
+    onAttemptEvent, ...(runAttemptId ? { runAttemptId } : {}), onDiagnostic: () => {},
     ...(authorizeBeforeSpawn ? { authorizeBeforeSpawn } : {}),
     quotaPoolState: poolState,
     spawn: (_command, args) => {
@@ -2151,6 +2152,35 @@ test('a model-specific failure does not suppress same-pool fallback candidates',
   assert.equal(result.status, 'success');
   assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a']);
   assert.equal(poolState.evaluate('cert-fallback-a').blocked, false);
+});
+
+test('Host quota evidence carries the Gate evaluation time into the Audit recorder', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ocr-host-quota-audit-'));
+  const events = [];
+  const recorder = createAttemptRecorder({
+    runTemp: dir, mode: 'enforce', runAttempt: 1, catalog: certifiedCatalog,
+  });
+  try {
+    await runAlphaPoolHost({
+      onAttemptEvent: event => {
+        events.push(event);
+        recorder.onAttemptEvent(event);
+      },
+      runAttemptId: recorder.runAttemptId,
+      spawn: model => model === 'cert-primary'
+        ? childFor('', { stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n', exitCode: 3 })
+        : childFor(JSON.stringify(validReview)),
+    });
+    recorder.seal();
+    const marked = events.find(event => event.event === 'attempt_completed' && event.quota?.kind === 'marked');
+    const skipped = events.find(event => event.event === 'candidate_skipped');
+    assert.ok(Number.isSafeInteger(marked?.quota?.evaluated_at_ms), JSON.stringify(events));
+    assert.ok(Number.isSafeInteger(skipped?.quota?.evaluated_at_ms));
+    assert.equal(marked.quota.expires_at_ms - marked.quota.evaluated_at_ms, marked.quota.expires_in_ms);
+    assert.equal(skipped.quota.expires_at_ms - skipped.quota.evaluated_at_ms, skipped.quota.expires_in_ms);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('quota pool state does not alter authentication failure handling', async () => {
@@ -2208,6 +2238,12 @@ async function runExpiredRecoveryProbe({
   return { result, poolState };
 }
 
+function assertRecoveryProbeRefunded(poolState) {
+  const retry = poolState.evaluate('cert-fallback-a');
+  assert.equal(retry.blocked, false);
+  assert.equal(retry.recoveryProbe, true);
+}
+
 test('an expired recovery probe is refunded when authorization fails before spawn', async () => {
   let spawnCount = 0;
   const { result, poolState } = await runExpiredRecoveryProbe({
@@ -2217,9 +2253,7 @@ test('an expired recovery probe is refunded when authorization fails before spaw
 
   assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED');
   assert.equal(spawnCount, 0);
-  const retry = poolState.evaluate('cert-fallback-a');
-  assert.equal(retry.blocked, false);
-  assert.equal(retry.recoveryProbe, true);
+  assertRecoveryProbeRefunded(poolState);
 });
 
 test('an expired recovery probe is refunded when executable validation fails before spawn', async () => {
@@ -2236,9 +2270,7 @@ test('an expired recovery probe is refunded when executable validation fails bef
 
   assert.equal(result.message, 'ROUTING_EXECUTABLE_NOT_ATTESTED');
   assert.equal(spawnCount, 0);
-  const retry = poolState.evaluate('cert-fallback-a');
-  assert.equal(retry.blocked, false);
-  assert.equal(retry.recoveryProbe, true);
+  assertRecoveryProbeRefunded(poolState);
 });
 
 test('an expired recovery probe is refunded when spawn fails synchronously before launch', async () => {
@@ -2247,9 +2279,7 @@ test('an expired recovery probe is refunded when spawn fails synchronously befor
   });
 
   assert.equal(result.status, 'failed');
-  const retry = poolState.evaluate('cert-fallback-a');
-  assert.equal(retry.blocked, false);
-  assert.equal(retry.recoveryProbe, true);
+  assertRecoveryProbeRefunded(poolState);
 });
 
 test('an expired recovery probe is refunded when spawn emits an async error before launch', async () => {
@@ -2266,9 +2296,7 @@ test('an expired recovery probe is refunded when spawn emits an async error befo
   });
 
   assert.equal(result.status, 'failed');
-  const retry = poolState.evaluate('cert-fallback-a');
-  assert.equal(retry.blocked, false);
-  assert.equal(retry.recoveryProbe, true);
+  assertRecoveryProbeRefunded(poolState);
 });
 
 test('an expired recovery probe stays consumed when the child errors after spawn', async () => {

@@ -628,6 +628,7 @@ async function runMode({
     marks: state.marks,
     expires_at_ms: state.expiresAtMs,
     expires_in_ms: state.expiresInMs,
+    evaluated_at_ms: state.evaluatedAtMs,
     recovery_probe: recoveryProbe,
   });
   const emitQuotaPoolEvent = ({ event, modelId, reason, marks = 0, expiresInMs = null } = {}) => {

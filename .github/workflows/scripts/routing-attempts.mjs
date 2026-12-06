@@ -50,22 +50,25 @@ function validateQuotaEvent(event) {
     return;
   }
   const q = event.quota;
-  const keys = ['kind', 'marks', 'expires_at_ms', 'expires_in_ms', 'recovery_probe'];
+  const keys = ['kind', 'marks', 'expires_at_ms', 'expires_in_ms', 'evaluated_at_ms', 'recovery_probe'];
   if (!q || Object.getPrototypeOf(q) !== Object.prototype ||
       Reflect.ownKeys(q).length !== keys.length || keys.some(key => !Object.hasOwn(q, key)) ||
       !Number.isSafeInteger(q.marks) || q.marks < 1 || q.marks > 9999 ||
       !Number.isSafeInteger(q.expires_at_ms) || q.expires_at_ms <= 0 ||
       !Number.isSafeInteger(q.expires_in_ms) || q.expires_in_ms < 0 ||
-      q.expires_in_ms > MAX_POOL_TTL_MS || typeof q.recovery_probe !== 'boolean') invalid();
-  const time = Date.parse(event.timestamp);
-  if (q.expires_at_ms - q.expires_in_ms > time) invalid();
+      q.expires_in_ms > MAX_POOL_TTL_MS ||
+      !Number.isSafeInteger(q.evaluated_at_ms) || q.evaluated_at_ms <= 0 ||
+      Math.max(0, q.expires_at_ms - q.evaluated_at_ms) !== q.expires_in_ms ||
+      q.evaluated_at_ms > Date.parse(event.timestamp) ||
+      typeof q.recovery_probe !== 'boolean') invalid();
   if (event.event === 'candidate_skipped') {
     if (q.kind !== 'skipped' || q.recovery_probe ||
         (event.result === 'pool_unavailable' ? q.expires_in_ms <= 0 : q.expires_in_ms !== 0)) invalid();
   } else if (event.event === 'attempt_completed') {
     if (q.kind === 'marked') {
       if (q.expires_in_ms <= 0 || ['host_validated_success', 'host_skipped', 'spawn_failed', 'timeout'].includes(event.result)) invalid();
-    } else if (q.kind !== 'probe_consumed' || !q.recovery_probe || q.expires_in_ms !== 0) invalid();
+    } else if (q.kind !== 'probe_consumed' || !q.recovery_probe || q.expires_in_ms !== 0 ||
+        q.evaluated_at_ms < q.expires_at_ms) invalid();
   } else invalid();
 }
 
@@ -89,6 +92,7 @@ function validateQuotaHistory(attempts) {
   const poolFor = model => modelPools.get(model) ?? `model:${model}`;
   const marks = new Map();
   const consumedProbes = new Set();
+  const lastEvaluation = new Map();
   let previousBatch = 0;
   for (const event of attempts) {
     const batch = event.batch_index ?? 1;
@@ -96,19 +100,25 @@ function validateQuotaHistory(attempts) {
     previousBatch = batch;
     if (!['attempt_completed', 'candidate_skipped'].includes(event.event)) continue;
     const pool = poolFor(event.model);
-    const previous = marks.get(pool);
     const q = event.quota;
+    if (q) {
+      const priorEvaluation = lastEvaluation.get(pool);
+      if (priorEvaluation && (q.evaluated_at_ms < priorEvaluation.evaluatedAt ||
+          (batch > priorEvaluation.batch && q.evaluated_at_ms <= priorEvaluation.evaluatedAt))) invalid();
+      lastEvaluation.set(pool, { batch, evaluatedAt: q.evaluated_at_ms });
+    }
+    const previous = marks.get(pool);
     const matchesMark = () => previous && previous.marks === q.marks &&
       previous.expires_at_ms === q.expires_at_ms;
     if (event.event === 'candidate_skipped') {
       if (!matchesMark()) invalid();
       if (event.result === 'pool_unavailable') {
-        if (q.expires_at_ms - q.expires_in_ms < previous.observedAt) invalid();
+        if (q.evaluated_at_ms < previous.observedAt || q.evaluated_at_ms >= q.expires_at_ms) invalid();
       } else if (!consumedProbes.has(pool)) invalid();
       continue;
     }
     if (q?.kind === 'marked') {
-      const observedAt = q.expires_at_ms - q.expires_in_ms;
+      const observedAt = q.evaluated_at_ms;
       if (q.marks !== Math.min(9999, (previous?.marks ?? 0) + 1)) invalid();
       if (q.recovery_probe) {
         if (!previous || observedAt < previous.expires_at_ms || consumedProbes.has(pool)) invalid();

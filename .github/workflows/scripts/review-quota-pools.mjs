@@ -125,6 +125,7 @@ export function createQuotaPoolState({
           marks: entry.marks,
           expiresAtMs: entry.expiresAtMs,
           expiresInMs,
+          evaluatedAtMs: now,
           knownPool: knownModel(modelId),
         });
       }
@@ -137,6 +138,7 @@ export function createQuotaPoolState({
           marks: entry.marks,
           expiresAtMs: entry.expiresAtMs,
           expiresInMs,
+          evaluatedAtMs: now,
           knownPool: knownModel(modelId),
         });
       }
@@ -150,6 +152,7 @@ export function createQuotaPoolState({
           marks: entry.marks,
           expiresAtMs: entry.expiresAtMs,
           expiresInMs,
+          evaluatedAtMs: now,
           knownPool: knownModel(modelId),
         });
       }
@@ -164,6 +167,7 @@ export function createQuotaPoolState({
         marks: entry.marks,
         expiresAtMs: entry.expiresAtMs,
         expiresInMs,
+        evaluatedAtMs: now,
         knownPool: knownModel(modelId),
       });
     },
@@ -186,6 +190,7 @@ export function createQuotaPoolState({
         marks,
         expiresAtMs: entry.expiresAtMs,
         expiresInMs: ttl,
+        evaluatedAtMs: now,
         recoveryProbe: (recoveryProbeUsage.get(poolId) ?? 0) > 0,
         knownPool: knownModel(modelId),
       });
