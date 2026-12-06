@@ -536,9 +536,10 @@ jobs:
               context,
               structuralContext: structural,
             });
+            const evidence = phaseACompilation.evidence;
             const compiledPlan = compileReviewBatches({
               context,
-              evidence: phaseACompilation.evidence,
+              evidence,
               limits,
               prNumber,
             });
@@ -552,6 +553,7 @@ jobs:
             const planValidation = validateBatchPlan({
               context,
               batches: compiledPlan.batches,
+              evidence,
               limits,
               prNumber,
             });
@@ -642,6 +644,7 @@ jobs:
             const result = await runBatchedReview({
               context,
               batches: compiledPlan.batches,
+              evidence,
               prNumber,
               limits,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
