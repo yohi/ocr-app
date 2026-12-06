@@ -842,34 +842,38 @@ test('E2E-03 tampered structural claim stops the chain terminally with zero host
     // security-classified claim must reject before the downstream host callback
     // can run; the workflow's catch must then keep this failure terminal.
     let hostCalls = 0;
-    let failure;
-    try {
-      const prepared = phaseAWorkflow.preparePhaseAHostReview({
-        requestedMode: 'enabled',
-        routingMode: 'enforce',
-        routingAuthorized: true,
-        context,
-        structuralContext: tampered,
-        limits: resolveBatchLimits({}),
-        prNumber: 1,
-      });
-      const compiled = prepared.compiledPlan;
-      return await runBatchedReview({
-        context,
-        batches: compiled.batches,
-        evidence: prepared.evidence,
-        limits: resolveBatchLimits({}),
-        prNumber: 1,
-        invokeBatch: async () => {
-          hostCalls += 1;
-          return createSuccessfulHostResult();
-        },
-      });
-    } catch (error) {
-      failure = error;
-    }
-    assert.equal(failure?.message, 'PHASE_A_EVIDENCE_SCOPE_INVALID');
-    assert.equal(hostCalls, 0, 'terminal evidence-scope failure must precede every host call');
+    const executeTamperedReview = async () => {
+      let failure;
+      try {
+        const prepared = phaseAWorkflow.preparePhaseAHostReview({
+          requestedMode: 'enabled',
+          routingMode: 'enforce',
+          routingAuthorized: true,
+          context,
+          structuralContext: tampered,
+          limits: resolveBatchLimits({}),
+          prNumber: 1,
+        });
+        const compiled = prepared.compiledPlan;
+        return await runBatchedReview({
+          context,
+          batches: compiled.batches,
+          evidence: prepared.evidence,
+          limits: resolveBatchLimits({}),
+          prNumber: 1,
+          invokeBatch: async () => {
+            hostCalls += 1;
+            return createSuccessfulHostResult();
+          },
+        });
+      } catch (error) {
+        failure = error;
+      }
+      return { failure, hostCalls };
+    };
+    const outcome = await executeTamperedReview();
+    assert.equal(outcome?.failure?.message, 'PHASE_A_EVIDENCE_SCOPE_INVALID');
+    assert.equal(outcome?.hostCalls, 0, 'terminal evidence-scope failure must precede every host call');
   } finally {
     await fixture.cleanup;
   }
