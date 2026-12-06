@@ -2284,6 +2284,42 @@ test('an expired recovery probe is refunded when spawn emits an async error befo
   assert.equal(retry.recoveryProbe, true);
 });
 
+test('an expired recovery probe stays consumed when the child errors after spawn', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+    ttlMs: 100,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 101;
+
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: [],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, quotaPoolState: poolState,
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = { write: () => {}, once: () => {}, end: () => {} };
+      queueMicrotask(() => {
+        child.emit('spawn');
+        child.emit('error', new Error('child error after spawn'));
+      });
+      return child;
+    },
+  });
+
+  assert.equal(result.status, 'failed');
+  const exhausted = poolState.evaluate('cert-fallback-a');
+  assert.equal(exhausted.blocked, true);
+  assert.equal(exhausted.reason, 'probes_exhausted');
+  assert.equal(exhausted.recoveryProbe, false);
+});
+
 test('when every authorized candidate pool is exhausted the review fails without fabricated success', async () => {
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
   const poolState = createQuotaPoolState({
