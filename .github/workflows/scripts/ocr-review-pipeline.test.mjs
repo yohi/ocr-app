@@ -288,9 +288,8 @@ test('normal workflow keeps Phase A out of Legacy prompts and reaches Host witho
   assert.notEqual(hostStepStart, -1);
   assert.notEqual(hostStepEnd, -1);
   const hostStep = workflow.slice(hostStepStart, hostStepEnd);
-  assert.match(hostStep, /const phaseAAttempt = phaseACompilation\.actualMode === 'codegraph'/);
-  assert.match(hostStep, /\.\.\.\(phaseAAttempt\s*\?\s*\{\s*phaseAAttempt,\s*onPhaseAAttemptReceipt: recordAttempt\s*\}/);
-  assert.match(hostStep, /:\s*\{\s*onAttemptReceipt: recordAttempt\s*\}/);
+  assert.match(hostStep, /phaseAAttemptOptions\(\{/);
+  assert.match(hostStep, /\.\.\.attemptOptions/);
   assert.match(hostStep, /onAttemptReceipt:\s*recordAttempt/);
 
   const batches = setup([]);

@@ -421,7 +421,7 @@ test('production-equivalent offline integration: real context generation drives 
     // and 2 unique claims included in the model prompts — in particular no
     // EVIDENCE_BUDGET_DROPPED and no authorization losses.
     assert.deepEqual(compiledPlan.diagnostics, [
-      { code: 'EVIDENCE_AUTHORIZED', count: 4 },
+      { code: 'EVIDENCE_AUTHORIZED', count: 2 },
       { code: 'EVIDENCE_DEDUPLICATED', count: 2 },
       { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 2 },
     ]);

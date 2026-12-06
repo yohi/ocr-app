@@ -14,7 +14,7 @@ import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic,
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
-import { preparePhaseACompilation } from './ocr-phase-a-workflow.mjs';
+import { preparePhaseACompilation, phaseAAttemptOptions } from './ocr-phase-a-workflow.mjs';
 import { canonicalizeReviewModelCatalog, reviewModelCatalogSha256 } from './review-model-catalog-source.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
@@ -185,7 +185,7 @@ function fixture(count = 1) {
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
     'ocr-structural-context.mjs': { buildBatchEvidence },
-    'ocr-phase-a-workflow.mjs': { preparePhaseACompilation },
+    'ocr-phase-a-workflow.mjs': { preparePhaseACompilation, phaseAAttemptOptions },
     'evaluate-routing-publish.mjs': { evaluatePublishEligibility },
     'update-check-run.mjs': checkRun,
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,

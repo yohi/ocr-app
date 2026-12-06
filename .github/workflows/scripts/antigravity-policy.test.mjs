@@ -256,8 +256,8 @@ test('each Legacy compiled batch uses its prompt and keeps a one-based audit ind
   assert.match(host, /prompt: batch\.prompt/);
   assert.match(host, /batchIndex: index \+ 1/);
   assert.match(host, /onAttemptReceipt: recordAttempt/);
-  assert.match(host, /const phaseAAttempt = phaseACompilation\.actualMode === 'codegraph'/);
-  assert.match(host, /\.\.\.\(phaseAAttempt\s*\?\s*\{\s*phaseAAttempt,/);
-  assert.match(host, /:\s*\{\s*onAttemptReceipt: recordAttempt\s*\}/);
+  assert.match(host, /phaseAAttemptOptions\(\{/);
+  assert.match(host, /\.\.\.attemptOptions/);
+  assert.match(host, /onAttemptReceipt:\s*recordAttempt/);
   assert.doesNotMatch(host, /evidenceByBatch|buildPrompt\(/);
 });

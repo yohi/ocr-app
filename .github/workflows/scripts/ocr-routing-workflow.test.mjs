@@ -97,9 +97,9 @@ test('Legacy engine consumes a validated compiler plan without Phase A evidence 
   assert.match(host, /batches: compiledPlan\.batches/);
   assert.match(host, /prompt: batch\.prompt/);
   assert.match(host, /onAttemptReceipt: recordAttempt/);
-  assert.match(host, /const phaseAAttempt = phaseACompilation\.actualMode === 'codegraph'/);
-  assert.match(host, /\.\.\.\(phaseAAttempt\s*\?\s*\{\s*phaseAAttempt,\s*onPhaseAAttemptReceipt: recordAttempt\s*\}/);
-  assert.match(host, /:\s*\{\s*onAttemptReceipt: recordAttempt\s*\}/);
+  assert.match(host, /phaseAAttemptOptions\(\{/);
+  assert.match(host, /actualMode:\s*phaseACompilation\.actualMode/);
+  assert.match(host, /\.\.\.attemptOptions/);
   assert.doesNotMatch(host, /Single-batch fallback|fallbackBatches|evidenceByBatch|buildPrompt\(/);
   assert.match(host, /REVIEW_EXECUTION_FAILED/);
 });
@@ -134,10 +134,9 @@ test('workflow compiles only the Phase A helper projection and binds each eviden
   assert.match(host, /const evidence = phaseACompilation\.evidence;/);
   assert.match(host, /compileReviewBatches\(\{\s*context,\s*evidence,/);
   assert.match(host, /validateBatchPlan\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,/);
-  assert.match(host, /phaseACompilation\.actualMode === 'codegraph'/);
-  assert.match(host, /batchId:\s*batch\.id/);
-  assert.match(host, /prompt:\s*batch\.prompt/);
-  assert.match(host, /promptSha256:\s*batch\.promptSha256/);
+  assert.match(host, /phaseAAttemptOptions\(\{/);
+  assert.match(host, /actualMode:\s*phaseACompilation\.actualMode/);
+  assert.match(host, /\.\.\.attemptOptions/);
   assert.match(host, /typeof phaseACompilation\.reason === 'string'/);
   assert.doesNotMatch(host, /evidence:\s*structural\.evidenceRecords/);
 });
