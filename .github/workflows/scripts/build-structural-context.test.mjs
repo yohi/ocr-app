@@ -1566,3 +1566,154 @@ test('ordinary range unavailability keeps the original fallback reason and the a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+function phaseAStructuralFor(evidenceRecords) {
+  return {
+    available: true,
+    status: 'complete',
+    reason: null,
+    cleanupComplete: true,
+    evidenceRecords,
+  };
+}
+
+function phaseAHeadSymbolClaim(overrides = {}) {
+  return {
+    kind: 'symbol',
+    snapshot: { side: 'head', commitSha: 'c'.repeat(40) },
+    location: { path: 'src/a.js', startLine: 1, endLine: 1 },
+    symbol: { name: 'resource-1', qualifiedName: 'a.resource-1' },
+    role: 'changed',
+    relations: [],
+    certainty: 'observed',
+    source: { mode: '100644', blobId: 'e'.repeat(40) },
+    ...overrides,
+  };
+}
+
+function phaseATokenlessSymbolClaim(overrides = {}) {
+  return phaseAHeadSymbolClaim({
+    location: { path: 'src/a.js', startLine: 4, endLine: 6 },
+    symbol: { name: 'transform', qualifiedName: 'a.transform' },
+    ...overrides,
+  });
+}
+
+function phaseARelationRecordFor(owner) {
+  return {
+    kind: 'relation',
+    snapshot: owner.snapshot,
+    location: owner.location,
+    symbol: owner.symbol,
+    role: 'changed',
+    relations: [{
+      kind: 'calls',
+      from: {
+        id: `function:${owner.symbol.name}`,
+        path: 'src/caller.js',
+        name: 'caller',
+        kind: 'function',
+        startLine: 20,
+        endLine: 20,
+      },
+      to: {
+        id: `symbol:${owner.symbol.name}`,
+        path: owner.location.path,
+        name: owner.symbol.name,
+        kind: 'function',
+        startLine: owner.location.startLine,
+        endLine: owner.location.endLine,
+      },
+      direction: 'outgoing',
+      depth: 1,
+      confidence: 0.9,
+    }],
+    certainty: 'observed',
+    source: { mode: '100644', blobId: 'e'.repeat(40) },
+  };
+}
+
+test('an ordinary body change without a token binding adopts partial evidence instead of stopping the review', () => {
+  const records = [
+    { id: 'add-1', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add', content: 'const resource-1 = 1;' },
+    { id: 'add-5', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 5, kind: 'add', content: '  return deepClone();' },
+  ];
+  const tokenlessClaim = phaseATokenlessSymbolClaim();
+  const prepared = preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(records),
+    structuralContext: phaseAStructuralFor([
+      phaseAHeadSymbolClaim(),
+      tokenlessClaim,
+      phaseARelationRecordFor(tokenlessClaim),
+    ]),
+  });
+
+  // Outcome A: non-adoptable evidence is discarded, the adopted symbol keeps
+  // CodeGraph-enhanced review, and the not-adopted file region stays covered by
+  // the Legacy context (no review stop, no security failure).
+  assert.equal(prepared.actualMode, 'codegraph');
+  assert.equal(prepared.downgraded, false);
+  assert.deepEqual(
+    prepared.evidence.map(record => [record.kind, record.symbol.name]),
+    [['symbol', 'resource-1']]);
+  assert.equal(prepared.acceptedEvidenceCount, 1);
+  assert.equal(prepared.droppedEvidenceCount, 2);
+  assert.equal(prepared.notAdoptableEvidenceCount, 2);
+});
+
+test('a fully non-adoptable structural result downgrades to the standalone Legacy review', () => {
+  const tokenlessClaim = phaseATokenlessSymbolClaim();
+  const prepared = preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor([
+      { id: 'add-5', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 5, kind: 'add', content: '  return deepClone();' },
+    ]),
+    structuralContext: phaseAStructuralFor([
+      tokenlessClaim,
+      phaseARelationRecordFor(tokenlessClaim),
+    ]),
+  });
+
+  // Outcome B: safe Legacy degradation with the existing fallback naming rule,
+  // no CodeGraph evidence or relation mixing, and no security failure.
+  assert.equal(prepared.actualMode, 'legacy');
+  assert.equal(prepared.downgraded, true);
+  assert.equal(prepared.reason, 'no_adoptable_structural_evidence');
+  assert.deepEqual(prepared.evidence, []);
+  assert.equal(prepared.notAdoptableEvidenceCount, 2);
+});
+
+test('a verified scope lie in the structural claims stays terminal even when other claims authorize', () => {
+  const records = [
+    { id: 'add-1', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add', content: 'const resource-1 = 1;' },
+  ];
+  assert.throws(() => preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor(records),
+    structuralContext: phaseAStructuralFor([
+      phaseAHeadSymbolClaim(),
+      phaseAHeadSymbolClaim({ location: { path: 'src/ghost.js', startLine: 1, endLine: 1 } }),
+    ]),
+  }), /PHASE_A_EVIDENCE_SCOPE_INVALID/);
+});
+
+test('a structural claim whose range overlaps no canonical change record stays terminal', () => {
+  assert.throws(() => preparePhaseACompilation({
+    requestedMode: 'enabled',
+    routingMode: 'enforce',
+    routingAuthorized: true,
+    context: phaseAContextFor([
+      { id: 'add-1', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 1, kind: 'add', content: 'const resource-1 = 1;' },
+    ]),
+    structuralContext: phaseAStructuralFor([
+      phaseAHeadSymbolClaim({ location: { path: 'src/a.js', startLine: 9, endLine: 10 } }),
+    ]),
+  }), /PHASE_A_EVIDENCE_SCOPE_INVALID/);
+});

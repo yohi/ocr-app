@@ -23,6 +23,7 @@ function result({
   evidence = [],
   acceptedEvidenceCount = 0,
   droppedEvidenceCount = 0,
+  notAdoptableEvidenceCount = 0,
   downgraded = false,
 }) {
   return Object.freeze({
@@ -34,6 +35,7 @@ function result({
     evidence,
     acceptedEvidenceCount,
     droppedEvidenceCount,
+    notAdoptableEvidenceCount,
     downgraded,
   });
 }
@@ -123,8 +125,52 @@ export function preparePhaseACompilation({
     snapshots,
     mode: 'real',
   });
-  if (projected.evidence.length !== normalizedSymbols.length) {
+  // Classification decides the outcome: verified security failures stay
+  // terminal, not-adoptable symbol claims are safely discarded, and whatever
+  // remains authorizes CodeGraph-enhanced review. The not-adopted regions keep
+  // their Legacy coverage, so a fully non-adoptable result degrades to the
+  // standalone Legacy route instead of stopping the review.
+  const securityDeniedCount = projected.dispositions
+    .filter(disposition => disposition === 'SECURITY_FAILURE').length;
+  if (securityDeniedCount > 0) {
     throw failure('PHASE_A_EVIDENCE_SCOPE_INVALID');
+  }
+  assertRecordItemAlignment(records, normalized.evidence);
+  const notAdoptableEvidenceCount = projected.dispositions
+    .filter(disposition => disposition === 'NOT_ADOPTABLE').length;
+  const authorizedSymbols = normalized.evidence
+    .map((item, index) => [item, index])
+    .filter(([item, index]) =>
+      item.kind === 'symbol' &&
+      projected.dispositions[index] === 'AUTHORIZED');
+  if (authorizedSymbols.length === 0) {
+    return result({
+      requestedMode: mode.mode,
+      actualMode: 'legacy',
+      analysisStatus: status,
+      structuralStatus: status,
+      reason: 'no_adoptable_structural_evidence',
+      downgraded: true,
+      notAdoptableEvidenceCount,
+    });
+  }
+  const adoptedOwners = new Set(authorizedSymbols.map(([item]) => evidenceOwnerKey(item)));
+  const evidenceRecords = [];
+  for (const [index, record] of records.entries()) {
+    if (projected.dispositions[index] === 'AUTHORIZED') {
+      evidenceRecords.push(record);
+      continue;
+    }
+    const item = normalized.evidence[index];
+    if (
+      item.kind === 'relation' &&
+      adoptedOwners.has(evidenceOwnerKey(item))
+    ) {
+      evidenceRecords.push(record);
+      continue;
+    }
+    // Not-adoptable symbol claims and relations not owned by an adopted
+    // symbol are discarded from the compilation input.
   }
 
   return result({
@@ -133,8 +179,26 @@ export function preparePhaseACompilation({
     analysisStatus: status,
     structuralStatus: status,
     reason: structuralReason ?? 'none',
-    evidence: records,
-    acceptedEvidenceCount: projected.evidence.length,
-    droppedEvidenceCount: projected.denied.length,
+    evidence: evidenceRecords,
+    acceptedEvidenceCount: evidenceRecords.length,
+    droppedEvidenceCount: records.length - evidenceRecords.length,
+    notAdoptableEvidenceCount,
   });
+}
+
+function assertRecordItemAlignment(records, items) {
+  if (!Array.isArray(records) || records.length !== items.length) {
+    throw failure('PHASE_A_EVIDENCE_IDENTITY_INVALID');
+  }
+}
+
+function evidenceOwnerKey(item) {
+  return [
+    item.snapshot.side,
+    item.snapshot.commitSha,
+    item.location.path,
+    item.location.startLine,
+    item.location.endLine,
+    item.symbol.name,
+  ].join('\0');
 }
