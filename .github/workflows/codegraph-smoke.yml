@@ -1,0 +1,33 @@
+name: CodeGraph Runtime Smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install locked workflow dependencies
+        run: npm ci --prefix .github/workflows --ignore-scripts --no-audit --no-fund
+      - name: Build trusted CodeGraph sandbox image
+        working-directory: .github/workflows
+        run: |
+          set -euo pipefail
+          docker build --pull=false \
+            --file scripts/codegraph-sandbox.Dockerfile \
+            --tag opencodereview-codegraph:1.6.7 .
+          image_id="$(docker image inspect --format='{{.Id}}' opencodereview-codegraph:1.6.7)"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'OCR_CODEGRAPH_IMAGE_ID=%s\n' "$image_id" >> "$GITHUB_ENV"
+      - name: Analyze fixed synthetic change in the production sandbox
+        run: node .github/workflows/scripts/codegraph-smoke.mjs
