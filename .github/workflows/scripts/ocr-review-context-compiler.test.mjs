@@ -596,10 +596,11 @@ test('batch validation rebuilds the same budget-pruned evidence set as compilati
   assert.deepEqual(compiled.batches[0].evidence.map(item => item.symbol.name), [
     'budgetSymbol00' + 'x'.repeat(80),
   ]);
-  assert.deepEqual(compiled.diagnostics, [{
-    code: 'EVIDENCE_BUDGET_DROPPED',
-    count: evidence.length - 1,
-  }]);
+  assert.deepEqual(compiled.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: evidence.length },
+    { code: 'EVIDENCE_BUDGET_DROPPED', count: evidence.length - 1 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 1 },
+  ]);
   assert.deepEqual(compiler.validateBatchPlan({
     ...input,
     batches: compiled.batches,
@@ -662,7 +663,9 @@ test('validated graph relations group related changed files without entering DTO
     ['src/b.js', 'src/c.js'],
   ]);
   assert.ok(result.batches.every(batch => batch.dto.evidence.length === 0));
-  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+  // A parsed relation claim is not adoptable model evidence, but it is regular
+  // analysis output: the breakdown names it as not adoptable, not refused.
+  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_NOT_ADOPTABLE', count: 1 }]);
 });
 
 test('offline synthetic evidence is reduced to the approved model projection', {
@@ -704,7 +707,9 @@ test('production compiler and DTO builder reject the offline fixture without the
 
   const compiled = compiler.compileReviewBatches(input);
   assert.deepEqual(compiled.batches[0].dto.evidence, []);
-  assert.deepEqual(compiled.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+  // The synthetic fixture is out of scope for the real entrypoint: it cannot
+  // bind to the canonical records, so it reports as non-projectable input.
+  assert.deepEqual(compiled.diagnostics, [{ code: 'EVIDENCE_NON_PROJECTABLE', count: 1 }]);
 
   const dto = compiler.buildModelReviewDTO({
     context,
@@ -834,7 +839,58 @@ test('bare projected symbols are rejected at compiler ingress', {
   });
 
   assert.deepEqual(result.batches[0].dto.evidence, []);
-  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_DROPPED', count: 1 }]);
+  // A claim with a broken provider identity shape never reaches the
+  // authorizer: it is unprovable input, reported as non-projectable.
+  assert.deepEqual(result.diagnostics, [{ code: 'EVIDENCE_NON_PROJECTABLE', count: 1 }]);
+});
+
+test('compiler diagnostics measure the security-denied and not-adoptable breakdown without subtraction', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [
+      // Necessary conditions all hold (normalized identity, verified scope,
+      // snapshot SHA, canonical record overlap) but the claimed symbol token
+      // is absent from the changed line: a safe non-adoptable claim.
+      allowedSymbol('src/a.js', 'changedA'),
+      // A well-formed claim on a path outside the verified selection: a
+      // verified security violation.
+      allowedSymbol('src/ghost.js', 'ghostSymbol'),
+    ],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 2, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  });
+  assert.equal(result.coverage.complete, true);
+  assert.deepEqual(result.batches.flatMap(batch => batch.dto.evidence), []);
+  assert.deepEqual(result.diagnostics, [
+    { code: 'EVIDENCE_NOT_ADOPTABLE', count: 1 },
+    { code: 'EVIDENCE_SECURITY_DENIED', count: 1 },
+  ]);
+});
+
+test('compiler diagnostics measure prompt inclusion and deduplication of authorized claims', {
+  skip: !hasCompilerApi,
+}, () => {
+  const { context } = makeContext();
+  const evidence = [
+    allowedSymbol('src/a.js', 'changedA'),
+    allowedSymbol('src/b.js', 'changedB'),
+  ];
+  authorizeSymbols(context, evidence);
+  const result = compiler.compileReviewBatches({
+    context,
+    evidence: [...evidence, ...evidence],
+    limits: { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 },
+    prNumber: 42,
+  });
+  assert.equal(result.coverage.complete, true);
+  assert.deepEqual(result.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: 4 },
+    { code: 'EVIDENCE_DEDUPLICATED', count: 2 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 2 },
+  ]);
 });
 
 test('batch plan validation reprojects evidence from the supplied raw records', {
