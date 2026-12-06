@@ -342,12 +342,6 @@ test('rejects an evidence plan when the raw evidence supplied at execution no lo
     certainty: 'observed',
     source: { mode: '100644', blobId: 'c'.repeat(40) },
   }];
-  context.legacyContext.symbols = [{
-    path: 'src/only.js',
-    startLine: 1,
-    endLine: 1,
-    name: 'changed',
-  }];
   const compiled = compileReviewBatches({
     context,
     evidence,

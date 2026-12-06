@@ -56,13 +56,6 @@ const context = {
 test('Phase A compilation requires enabled enforce authorization and projects only changed symbols', () => {
   assert.equal(typeof phaseAWorkflow.preparePhaseACompilation, 'function');
   const scopedContext = structuredClone(context);
-  scopedContext.legacyContext.symbols = [{
-    side: 'head',
-    path: paths[0],
-    startLine: 1,
-    endLine: 1,
-    name: 'service-1',
-  }];
   const evidence = [{
     provider: 'codegraph',
     providerVersion: '1.6.7',
@@ -173,13 +166,6 @@ test('Phase A refuses unauthorized routes, isolation or cleanup failures, and ch
   }), /PHASE_A_BOUNDARY_FAILURE/);
 
   const scopedContext = structuredClone(context);
-  scopedContext.legacyContext.symbols = [{
-    side: 'head',
-    path: paths[0],
-    startLine: 1,
-    endLine: 1,
-    name: 'service-1',
-  }];
   scopedContext.internalContext.verifiedSelection.reviewableFiles =
     scopedContext.internalContext.verifiedSelection.reviewableFiles.slice(1);
   scopedContext.internalContext.verifiedSelection.excludedFiles = [{

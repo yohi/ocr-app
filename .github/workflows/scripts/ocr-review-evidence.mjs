@@ -484,7 +484,6 @@ function matchesLegacySymbol(item, {
     verifiedSelection.excludedFiles.some(file => file?.path === item.location.path) ||
     !Array.isArray(legacyScope?.reviewable_files) ||
     !Array.isArray(legacyScope?.excluded_files) ||
-    !Array.isArray(legacyScope?.symbols) ||
     !legacyScope.reviewable_files.some(file => file?.path === item.location.path) ||
     legacyScope.excluded_files.some(file => file?.path === item.location.path)
   ) return false;
@@ -493,15 +492,13 @@ function matchesLegacySymbol(item, {
     : snapshots?.mergeBaseSha;
   if (item.snapshot.commitSha.toLowerCase() !== String(expectedSha ?? '').toLowerCase()) return false;
 
-  const matchingSymbols = legacyScope.symbols.filter(symbol =>
-    symbol &&
-    (symbol.side === undefined || symbol.side === item.snapshot.side) &&
-    symbol.path === item.location.path &&
-    symbol.startLine === item.location.startLine &&
-    symbol.endLine === item.location.endLine &&
-    symbol.name === item.symbol.name);
-  if (matchingSymbols.length !== 1) return false;
-
+  // Symbol identity and range are verified independently of the CodeGraph
+  // analysis boundary against the authoritative canonical change records:
+  // at least one add/delete record on the matching side and path must fall
+  // inside the claimed range and its changed-line content must contain the
+  // symbol name as a standalone token. Legacy production contexts carry no
+  // symbols inventory, so no separately supplied symbols list may widen this
+  // authorization.
   return changeRecords.some(record =>
     record &&
     record.side === item.snapshot.side &&

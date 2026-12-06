@@ -524,19 +524,13 @@ test('real evidence projection requires an exact changed-line binding within the
       records: changedRecords,
     },
     {
-      name: 'ambiguous symbol scope',
+      name: 'symbol name only on a changed line outside the claimed range',
       evidence: makeRecord(),
-      scope: { ...changedScope, symbols: [...changedScope.symbols, ...changedScope.symbols] },
-      records: changedRecords,
-    },
-    {
-      name: 'non-array symbol scope',
-      evidence: makeRecord(),
-      scope: {
-        ...changedScope,
-        symbols: { side: 'head', path: 'src/changed.js', startLine: 4, endLine: 8, name: 'update' },
-      },
-      records: changedRecords,
+      scope: changedScope,
+      records: [
+        { ...changedRecords[0], line: 2, content: '  update(value)' },
+        { ...changedRecords[0], line: 5, content: '  payload(value)' },
+      ],
     },
     {
       name: 'symbol name is not present as a changed-line token',
@@ -563,6 +557,78 @@ test('real evidence projection requires an exact changed-line binding within the
     assert.equal(result.denied.length, 1, item.name);
     assert.equal(result.denied[0].reason, 'ADDITIONAL_EGRESS_NOT_APPROVED', item.name);
   }
+});
+
+test('real evidence projection authorizes symbols bound to canonical change records without a legacy symbols inventory', {
+  skip: !hasEvidenceApi,
+}, () => {
+  // Production legacy contexts only contain base_ref, commit_sha, reviewable_files,
+  // excluded_files, rules, and diff; symbol authorization must derive from the
+  // supplied verified selection, canonical change records, and snapshots.
+  const normalized = evidenceModule.normalizeEvidence({ records: [makeRecord()], snapshots });
+  const productionScope = {
+    reviewable_files: changedScope.reviewable_files,
+    excluded_files: [],
+  };
+  const result = evidenceModule.projectAuthorizedEvidence({
+    evidence: normalized.evidence,
+    mode: 'real',
+    snapshots,
+    changeRecords: changedRecords,
+    legacyScope: productionScope,
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: changedScope.reviewable_files,
+      excludedFiles: [],
+    },
+  });
+
+  assert.equal(result.denied.length, 0);
+  assert.deepEqual(result.evidence, [{
+    kind: 'symbol',
+    location: { path: 'src/changed.js', startLine: 4, endLine: 8 },
+    symbol: { name: 'update' },
+    role: 'changed',
+    certainty: 'observed',
+  }]);
+});
+
+test('real evidence projection rejects symbols whose range excludes the changed line, even with a listed symbols inventory', {
+  skip: !hasEvidenceApi,
+}, () => {
+  const normalized = evidenceModule.normalizeEvidence({
+    records: [makeRecord({ location: { path: 'src/changed.js', startLine: 9, endLine: 10 } })],
+    snapshots,
+  });
+  const listedScope = {
+    reviewable_files: changedScope.reviewable_files,
+    excluded_files: [],
+    symbols: [{
+      side: 'head',
+      path: 'src/changed.js',
+      startLine: 9,
+      endLine: 10,
+      name: 'update',
+    }],
+  };
+  const result = evidenceModule.projectAuthorizedEvidence({
+    evidence: normalized.evidence,
+    mode: 'real',
+    snapshots,
+    // The listed inventory matches the claimed range [9,10], but the only
+    // canonical changed line (5) falls outside it: the symbols inventory must
+    // not authorize evidence that no changed line binds.
+    changeRecords: changedRecords,
+    legacyScope: listedScope,
+    verifiedSelection: {
+      complete: true,
+      reviewableFiles: changedScope.reviewable_files,
+      excludedFiles: [],
+    },
+  });
+  assert.deepEqual(result.evidence, []);
+  assert.equal(result.denied.length, 1);
+  assert.equal(result.denied[0].reason, 'ADDITIONAL_EGRESS_NOT_APPROVED');
 });
 
 test('real evidence projection cannot widen the canonical verified selection from Legacy scope', {

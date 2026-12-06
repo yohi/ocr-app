@@ -142,21 +142,10 @@ const allowedSymbol = (
 });
 
 function authorizeSymbols(context, evidence) {
-  const symbols = evidence
-    .filter(item => item?.kind === 'symbol')
-    .map(item => ({
-      side: item.snapshot.side,
-      path: item.location.path,
-      startLine: item.location.startLine,
-      endLine: item.location.endLine,
-      name: item.symbol.name,
-    }));
-  context.legacyContext.symbols = [
-    ...new Map(symbols.map(symbol => [
-      `${symbol.side}\0${symbol.path}\0${symbol.startLine}\0${symbol.endLine}\0${symbol.name}`,
-      symbol,
-    ])).values(),
-  ];
+  // Symbol authorization is derived from the supplied verified selection and
+  // canonical change records in production; no symbols inventory is injected
+  // here. The diff is rewritten so the changed line carries the claimed symbol
+  // names, and the canonical records are re-extracted from it.
   const namesByPath = new Map();
   for (const item of evidence) {
     if (item?.kind !== 'symbol') continue;
@@ -800,14 +789,22 @@ test('real evidence is snapshot-bound and projected only when its symbol matches
   assert.deepEqual(unchangedResult.batches[0].dto.evidence, []);
 
   authorizeSymbols(context, [authorized]);
-  context.legacyContext.symbols.push({ ...context.legacyContext.symbols[0] });
-  const ambiguousResult = compiler.compileReviewBatches({
+  // Duplicate claims collapse into one projected entry; symbol identity
+  // ambiguity is resolved independently by the structural resolver and by the
+  // canonical changed-line binding asserted above.
+  const duplicateClaimResult = compiler.compileReviewBatches({
     context,
-    evidence: [authorized],
+    evidence: [authorized, { ...authorized }],
     limits,
     prNumber: 42,
   });
-  assert.deepEqual(ambiguousResult.batches[0].dto.evidence, []);
+  assert.deepEqual(duplicateClaimResult.batches[0].dto.evidence, [{
+    kind: 'symbol',
+    location: { path: 'src/a.js', startLine: 1, endLine: 1 },
+    symbol: { name: 'changedA' },
+    role: 'changed',
+    certainty: 'observed',
+  }]);
 
   const excluded = allowedSymbol('src/excluded.js', 'changedA');
   context.internalContext.verifiedSelection.excludedFiles.push({
