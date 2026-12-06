@@ -2167,7 +2167,13 @@ test('quota pool state does not alter authorization denial handling', async () =
   assert.equal(poolState.evaluate('cert-primary').blocked, false);
 });
 
-test('an expired recovery probe is refunded when authorization fails before spawn', async () => {
+async function runExpiredRecoveryProbe({
+  fallbackModels = ['cert-fallback-a'],
+  authorizeBeforeSpawn,
+  executable = attestedExecutable(),
+  readCliIdentity,
+  spawn,
+}) {
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
   let clock = 1_000;
   const poolState = createQuotaPoolState({
@@ -2178,13 +2184,24 @@ test('an expired recovery probe is refunded when authorization fails before spaw
   poolState.observeRateLimited('cert-primary');
   clock += 101;
 
-  let spawnCount = 0;
-  const result = await runHost({
+  const options = {
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
-    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
-    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
-    onAttemptEvent: () => {}, authorizeBeforeSpawn: () => false,
+    model: 'cert-primary', fallbackModels,
+    modelCatalog: certifiedCatalog, ...executable, maxRetries: 0,
+    onAttemptEvent: () => {},
     quotaPoolState: poolState,
+    spawn,
+  };
+  if (authorizeBeforeSpawn) options.authorizeBeforeSpawn = authorizeBeforeSpawn;
+  if (readCliIdentity) options.readCliIdentity = readCliIdentity;
+  const result = await runHost(options);
+  return { result, poolState };
+}
+
+test('an expired recovery probe is refunded when authorization fails before spawn', async () => {
+  let spawnCount = 0;
+  const { result, poolState } = await runExpiredRecoveryProbe({
+    authorizeBeforeSpawn: () => false,
     spawn: () => { spawnCount += 1; return childFor(JSON.stringify(validReview)); },
   });
 
@@ -2196,27 +2213,14 @@ test('an expired recovery probe is refunded when authorization fails before spaw
 });
 
 test('an expired recovery probe is refunded when executable validation fails before spawn', async () => {
-  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  let clock = 1_000;
-  const poolState = createQuotaPoolState({
-    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
-    ttlMs: 100,
-    nowMs: () => clock,
-  });
-  poolState.observeRateLimited('cert-primary');
-  clock += 101;
-
   const executable = attestedExecutable();
   let spawnCount = 0;
-  const result = await runHost({
-    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
-    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
-    modelCatalog: certifiedCatalog, ...executable, maxRetries: 0,
+  const { result, poolState } = await runExpiredRecoveryProbe({
+    executable,
     readCliIdentity: () => ({
       resolvedPath: '/different/agy',
       binarySha256: executable.executableIdentity.binarySha256,
     }),
-    onAttemptEvent: () => {}, quotaPoolState: poolState,
     spawn: () => { spawnCount += 1; return childFor(JSON.stringify(validReview)); },
   });
 
@@ -2228,21 +2232,7 @@ test('an expired recovery probe is refunded when executable validation fails bef
 });
 
 test('an expired recovery probe is refunded when spawn fails synchronously before launch', async () => {
-  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  let clock = 1_000;
-  const poolState = createQuotaPoolState({
-    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
-    ttlMs: 100,
-    nowMs: () => clock,
-  });
-  poolState.observeRateLimited('cert-primary');
-  clock += 101;
-
-  const result = await runHost({
-    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
-    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
-    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
-    onAttemptEvent: () => {}, quotaPoolState: poolState,
+  const { result, poolState } = await runExpiredRecoveryProbe({
     spawn: () => { throw new Error('spawn failed'); },
   });
 
@@ -2253,21 +2243,8 @@ test('an expired recovery probe is refunded when spawn fails synchronously befor
 });
 
 test('an expired recovery probe is refunded when spawn emits an async error before launch', async () => {
-  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  let clock = 1_000;
-  const poolState = createQuotaPoolState({
-    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
-    ttlMs: 100,
-    nowMs: () => clock,
-  });
-  poolState.observeRateLimited('cert-primary');
-  clock += 101;
-
-  const result = await runHost({
-    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
-    model: 'cert-primary', fallbackModels: [],
-    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
-    onAttemptEvent: () => {}, quotaPoolState: poolState,
+  const { result, poolState } = await runExpiredRecoveryProbe({
+    fallbackModels: [],
     spawn: () => {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -2285,21 +2262,8 @@ test('an expired recovery probe is refunded when spawn emits an async error befo
 });
 
 test('an expired recovery probe stays consumed when the child errors after spawn', async () => {
-  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  let clock = 1_000;
-  const poolState = createQuotaPoolState({
-    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
-    ttlMs: 100,
-    nowMs: () => clock,
-  });
-  poolState.observeRateLimited('cert-primary');
-  clock += 101;
-
-  const result = await runHost({
-    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
-    model: 'cert-primary', fallbackModels: [],
-    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
-    onAttemptEvent: () => {}, quotaPoolState: poolState,
+  const { result, poolState } = await runExpiredRecoveryProbe({
+    fallbackModels: [],
     spawn: () => {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
