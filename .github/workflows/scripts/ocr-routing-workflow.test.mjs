@@ -148,6 +148,10 @@ test('workflow compiles only the Phase A helper projection and binds each eviden
   assert.match(host, /requestedMode:\s*process\.env\.OCR_CODEGRAPH_PHASE_A_MODE/);
   assert.match(host, /routingMode:\s*mode/);
   assert.match(host, /routingAuthorized:\s*process\.env\.ROUTING_START_AUTHORIZED === 'true'/);
+  assert.match(host, /decisionLlmEnabled,/);
+  assert.match(host, /routingPrepared:\s*process\.env\.ROUTING_PREPARE_SUCCEEDED === 'true'/);
+  assert.match(condition('Run Antigravity review host'), /env\.DECISION_ROUTING_MODE == 'off' && env\.DECISION_LLM_ENABLED == 'true' && steps\.prepare-routing\.outcome == 'success'/);
+  assert.match(host, /ROUTING_PREPARE_SUCCEEDED:.*steps\.prepare-routing\.outcome == 'success'/);
   // The shared host-preparation entrypoint owns compilation and validation;
   // its exact evidence array continues into batch execution.
   assert.match(host, /const \{ phaseACompilation, evidence, compiledPlan, planValidation \} = phaseAReview;/);

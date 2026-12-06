@@ -28,18 +28,30 @@ function normalizedSha256(value) {
 export async function authorizePhaseAAttempt(candidate, {
   requestedMode,
   routeMode,
+  decisionLlmEnabled,
   expectedBinding,
   repoIdentity,
   snapshots,
   sourceManifestSha256,
   phaseAAttempt,
   route,
+  authorizedTerminalModel,
   authorizeBeforeSpawn,
 } = {}) {
+  const globalOptIn = routeMode === 'off' && decisionLlmEnabled === true &&
+    expectedBinding?.decisionLlmEnabled === true;
+  const allowedRoute = routeMode === 'enforce' || globalOptIn;
+  const allowedModels = [route?.selected_model_id, ...(route?.fallback_models ?? [])];
+  // The terminal candidate comes only from runRoutingReview after its existing
+  // terminal approval/probe path. A terminal field in the route alone is insufficient.
+  if (globalOptIn && typeof authorizedTerminalModel === 'string' &&
+      authorizedTerminalModel === route?.terminal_model_id) {
+    allowedModels.push(authorizedTerminalModel);
+  }
   if (
     requestedMode !== 'enabled' ||
-    routeMode !== 'enforce' ||
-    expectedBinding?.mode !== 'enforce' ||
+    !allowedRoute ||
+    expectedBinding?.mode !== routeMode ||
     !candidate ||
     !phaseAAttempt ||
     typeof authorizeBeforeSpawn !== 'function' ||
@@ -48,7 +60,7 @@ export async function authorizePhaseAAttempt(candidate, {
     !sameSnapshots(candidate.snapshots, snapshots) ||
     !sameSnapshots(phaseAAttempt.snapshots, snapshots) ||
     candidate.snapshots?.headSha !== expectedBinding.headSha ||
-    candidate.mode !== 'enforce' ||
+    candidate.mode !== routeMode ||
     candidate.destination !== 'antigravity' ||
     phaseAAttempt.destination !== candidate.destination ||
     candidate.sourceManifestSha256 !== normalizedSha256(sourceManifestSha256) ||
@@ -58,7 +70,7 @@ export async function authorizePhaseAAttempt(candidate, {
     !SHA_PATTERN.test(candidate.snapshots?.headSha ?? '') ||
     !SHA256_PATTERN.test(normalizedSha256(sourceManifestSha256)) ||
     typeof candidate.modelId !== 'string' ||
-    ![route?.selected_model_id, ...(route?.fallback_models ?? [])].includes(candidate.modelId) ||
+    !allowedModels.includes(candidate.modelId) ||
     candidate.batchId !== phaseAAttempt.batchId ||
     !BATCH_PATTERN.test(candidate.batchId ?? '') ||
     typeof candidate.prompt !== 'string' ||

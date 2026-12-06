@@ -58,7 +58,7 @@ const context = {
   },
 };
 
-test('Phase A compilation requires enabled enforce authorization and projects only changed symbols', () => {
+test('Phase A compilation projects only changed symbols under enforce or prepared Global Opt-In', () => {
   assert.equal(typeof phaseAWorkflow.preparePhaseACompilation, 'function');
   const scopedContext = structuredClone(context);
   const evidence = [{
@@ -73,23 +73,27 @@ test('Phase A compilation requires enabled enforce authorization and projects on
     certainty: 'observed',
     source: null,
   }];
-  const result = phaseAWorkflow.preparePhaseACompilation({
-    requestedMode: 'enabled',
-    routingMode: 'enforce',
-    routingAuthorized: true,
-    context: scopedContext,
-    structuralContext: {
-      available: true,
-      status: 'complete',
-      reason: null,
-      cleanupComplete: true,
-      evidenceRecords: evidence,
-    },
-  });
-  assert.equal(result.actualMode, 'codegraph');
-  assert.deepEqual(result.evidence, evidence);
-  assert.equal(result.acceptedEvidenceCount, 1);
-  assert.equal(result.droppedEvidenceCount, 0);
+  for (const routing of [
+    { routingMode: 'enforce', routingAuthorized: true },
+    { routingMode: 'off', routingAuthorized: false, decisionLlmEnabled: true, routingPrepared: true },
+  ]) {
+    const result = phaseAWorkflow.preparePhaseACompilation({
+      requestedMode: 'enabled',
+      ...routing,
+      context: scopedContext,
+      structuralContext: {
+        available: true,
+        status: 'complete',
+        reason: null,
+        cleanupComplete: true,
+        evidenceRecords: evidence,
+      },
+    });
+    assert.equal(result.actualMode, 'codegraph');
+    assert.deepEqual(result.evidence, evidence);
+    assert.equal(result.acceptedEvidenceCount, 1);
+    assert.equal(result.droppedEvidenceCount, 0);
+  }
 });
 
 test('disabled Phase A compiles Legacy without evidence and ordinary analysis unavailability downgrades only under enforce authorization', () => {

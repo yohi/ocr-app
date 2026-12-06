@@ -104,6 +104,8 @@ export function preparePhaseACompilation({
   requestedMode,
   routingMode,
   routingAuthorized,
+  decisionLlmEnabled,
+  routingPrepared,
   context,
   structuralContext,
 } = {}) {
@@ -119,7 +121,11 @@ export function preparePhaseACompilation({
     });
   }
 
-  if (routingMode !== 'enforce' || routingAuthorized !== true) {
+  // Preparation allows local compilation only. The Host still revalidates the
+  // run-bound route and authorizes each model attempt before source egress.
+  const enforceAuthorized = routingMode === 'enforce' && routingAuthorized === true;
+  const globalOptInPrepared = routingMode === 'off' && decisionLlmEnabled === true && routingPrepared === true;
+  if (!enforceAuthorized && !globalOptInPrepared) {
     throw failure('PHASE_A_AUTHORIZATION_REQUIRED');
   }
   if (structuralContext?.cleanupComplete !== true) {
@@ -226,6 +232,8 @@ export function preparePhaseAHostReview({
   requestedMode,
   routingMode,
   routingAuthorized,
+  decisionLlmEnabled,
+  routingPrepared,
   context,
   structuralContext,
   limits,
@@ -235,6 +243,8 @@ export function preparePhaseAHostReview({
     requestedMode,
     routingMode,
     routingAuthorized,
+    decisionLlmEnabled,
+    routingPrepared,
     context,
     structuralContext,
   });

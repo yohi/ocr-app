@@ -178,12 +178,14 @@ export async function runRoutingReview({
         : candidate => authorizePhaseAAttemptThroughRoute(candidate, {
           requestedMode: resolvePhaseAMode(env?.OCR_CODEGRAPH_PHASE_A_MODE).mode,
           routeMode: mode,
+          decisionLlmEnabled,
           expectedBinding,
           repoIdentity,
           snapshots: phaseAAttempt.snapshots,
           sourceManifestSha256: trustedInputs?.sourceManifestSha256,
           phaseAAttempt,
           route,
+          authorizedTerminalModel: globalOptIn ? terminalDefault : null,
           authorizeBeforeSpawn: async modelId => {
             const authorized = await authorizeBeforeSpawn(modelId);
             if (!authorized) phaseRouteAuthorizationDenied = true;

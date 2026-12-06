@@ -940,3 +940,80 @@ test('off-mode terminal config must match the run-bound route while certified mo
     'OCR_TERMINAL_MODEL_SKIPPED reason=configuration_mismatch',
   ]);
 });
+
+test('enabled Phase A reuses Global Opt-In primary, fallback and terminal reauthorization', async () => {
+  const terminalModel = 'gemini-4-neon-high';
+  for (const probeAvailable of [true, false]) {
+    const scenario = offModeTerminalFixture({ terminalModel, ownerFlag: 'true', probeAvailable });
+    const args = scenario.fixture.args;
+    args.env.OCR_CODEGRAPH_PHASE_A_MODE = 'enabled';
+    args.phaseAAttempt = phaseAAttempt();
+    args.prompt = args.phaseAAttempt.prompt;
+    args.onPhaseAAttemptReceipt = () => {};
+    args.trustedInputs.sourceManifestSha256 = args.phaseAAttempt.sourceManifestSha256;
+    const quotaPoolState = {};
+    args.quotaPoolState = quotaPoolState;
+    let checks = 0;
+    const revalidate = args.revalidateExecutionContext;
+    args.revalidateExecutionContext = async options => {
+      checks++;
+      return revalidate(options);
+    };
+    let hostCalls = 0;
+    args.runHost = async options => {
+      hostCalls++;
+      assert.equal(options.quotaPoolState, quotaPoolState);
+      assert.equal(options.routingMode, 'off');
+      assert.equal(options.decisionLlmEnabled, true);
+      assert.equal(options.model, scenario.primary);
+      assert.deepEqual(options.fallbackModels, scenario.fallback);
+      assert.equal(options.terminalDefaultModel, probeAvailable ? terminalModel : undefined);
+      const attempt = { ...args.phaseAAttempt, mode: 'off' };
+      for (const modelId of [scenario.primary, ...scenario.fallback]) {
+        assert.equal(await options.authorizePhaseAAttempt({ ...attempt, modelId }), true);
+      }
+      assert.equal(await options.authorizePhaseAAttempt({ ...attempt, modelId: terminalModel }), probeAvailable);
+      assert.equal(await options.authorizePhaseAAttempt({ ...attempt, modelId: 'unselected-model' }), false);
+      assert.equal(await options.authorizePhaseAAttempt({
+        ...attempt, modelId: scenario.primary, prompt: 'tampered',
+      }), false);
+      // A subsequent loss of trusted route authority cannot be bypassed by Phase A.
+      args.env.OCR_CODEGRAPH_PHASE_A_MODE = 'off';
+      assert.equal(await options.authorizePhaseAAttempt({
+        ...attempt, modelId: scenario.primary,
+      }), false);
+      return { status: 'success' };
+    };
+    const result = await runRoutingReview(args);
+    assert.equal(result.status, 'success');
+    assert.equal(hostCalls, 1);
+    assert.equal(checks, 2 + scenario.fallback.length + Number(probeAvailable));
+  }
+});
+
+test('Global Opt-In Phase A does not spawn after fresh routing authority is lost', async () => {
+  const scenario = offModeTerminalFixture({ terminalModel: 'gemini-4-neon-high',
+    ownerFlag: 'true', probeAvailable: true });
+  const args = scenario.fixture.args;
+  args.env.OCR_CODEGRAPH_PHASE_A_MODE = 'enabled';
+  args.phaseAAttempt = phaseAAttempt();
+  args.prompt = args.phaseAAttempt.prompt;
+  args.onPhaseAAttemptReceipt = () => {};
+  args.trustedInputs.sourceManifestSha256 = args.phaseAAttempt.sourceManifestSha256;
+  const load = args.fetchCurrentAuthorization;
+  let reads = 0;
+  args.fetchCurrentAuthorization = async options => ++reads === 1 ? load(options) : null;
+  let spawns = 0;
+  args.runHost = runHost;
+  args.cwd = '/tmp/trusted';
+  args.maxRetries = 0;
+  args.spawn = () => {
+    spawns++;
+    return hostChild();
+  };
+  const result = await runRoutingReview(args);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED');
+  assert.equal(spawns, 0);
+  assert.equal(reads, 2);
+});
