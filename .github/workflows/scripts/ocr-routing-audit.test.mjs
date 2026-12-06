@@ -958,3 +958,88 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
     assert.deepEqual(audited.attempted_review_models, planned);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// Reproduce the production quota path from Run #2422, including an
+// independent terminal model, a failed batch and a recovery probe.
+test('quota-skipped candidates are auditable across batches without fabricated attempts', () => {
+  const terminal = 'gemini-4-neon-high';
+  const sonnet = 'claude-sonnet-5-5-high';
+  const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
+  const selected = { ...deepPublishRoute, fallback_models: [sonnet],
+    effective_mode: 'off', decision_llm_enabled: true,
+    workflow_run_id: run.workflowRunId, run_attempt: run.runAttempt, head_sha: run.headSha,
+    terminal_model_id: terminal };
+  const bundle = { catalog: realCatalog, evidence: pinnedEvidence(),
+    terminalAuthorization: { schema_version: '1', source: 'owner_configured_live_cli',
+      owner_configuration_explicitly_configured: true, model_id: terminal,
+      workflow_run_id: run.workflowRunId, run_attempt: run.runAttempt, head_sha: run.headSha,
+      effective_mode: 'off', decision_llm_enabled: true, cli_binary_sha256: pinnedInventory.cli_binary_sha256,
+      repo_id: 42, repo: 'owner/repo' } };
+  const start = Date.parse('2026-12-06T10:06:00.000Z');
+  const expiry = start + 300000;
+  const expiry2 = expiry + 300000;
+  const e = (batch, offset, fields) => event({
+    batch_index: batch, run_attempt_id: String(batch).padStart(32, '0'),
+    timestamp: new Date(start + offset).toISOString(), ...fields,
+  });
+  const q = (kind, marks, expires, remaining, probe = false) => ({
+    kind, marks, expires_at_ms: expires, expires_in_ms: remaining, recovery_probe: probe,
+  });
+  const attempt = (batch, offset, index, model, result, quota) => [
+    e(batch, offset, { attempt_index: index, model }),
+    e(batch, offset, { attempt_index: index, model, event: 'attempt_completed',
+      result, duration_ms: 1, ...(quota ? { quota } : {}) }),
+  ];
+  const skip = (batch, offset, model, marks, expires, remaining) =>
+    e(batch, offset, { attempt_index: null, model, event: 'candidate_skipped',
+      result: remaining ? 'pool_unavailable' : 'probes_exhausted',
+      quota: q('skipped', marks, expires, remaining) });
+  const done = (batch, offset, status) => e(batch, offset, {
+    attempt_index: null, model: null, event: 'host_completed', host_status: status,
+  });
+  const chain = [
+    ...attempt(1, 0, 1, deepModel, 'model_reported_failure', q('marked', 1, expiry, 300000)),
+    skip(1, 1, sonnet, 1, expiry, 299999),
+    ...attempt(1, 2, 2, terminal, 'host_validated_success'), done(1, 3, 'success'),
+    skip(2, 1000, deepModel, 1, expiry, 299000), skip(2, 1001, sonnet, 1, expiry, 298999),
+    ...attempt(2, 1002, 1, terminal, 'timeout'), done(2, 1003, 'failed'),
+    ...attempt(3, 300000, 1, deepModel, 'model_reported_failure', q('marked', 2, expiry2, 300000, true)),
+    skip(3, 300001, sonnet, 2, expiry2, 299999),
+    ...attempt(3, 300002, 2, terminal, 'host_validated_success'), done(3, 300003, 'success'),
+    skip(4, 600000, deepModel, 2, expiry2, 0), skip(4, 600001, sonnet, 2, expiry2, 0),
+    ...attempt(4, 600002, 1, terminal, 'host_validated_success'), done(4, 600003, 'success'),
+  ];
+  const validate = (attempts, certifiedBundle = bundle) =>
+    validateRoutingAttempts({ attempts, selectedRoute: selected, certifiedBundle });
+  assert.deepEqual(validate(chain), {
+    attemptedModels: [deepModel, terminal, terminal, deepModel, terminal, terminal],
+    successModel: terminal,
+  });
+  assert.equal(validateAttemptOrder(chain, run, false).completed.length, 6);
+  const replaceAt = (index, value) => chain.map((item, i) => i === index ? value : item);
+  for (const tampered of [
+    chain.filter((_, index) => index !== 2), // missing skip
+    replaceAt(2, { ...chain[2], quota: { ...chain[2].quota, marks: 2 } }),
+    replaceAt(2, { ...chain[2], quota: { ...chain[2].quota, expires_at_ms: expiry + 1 } }),
+    replaceAt(2, { ...chain[2], model: 'gemini-4-argon-high' }),
+    replaceAt(2, { ...chain[2], result: 'probes_exhausted', quota: { ...chain[2].quota, expires_in_ms: 0 } }),
+    replaceAt(1, { ...chain[1], quota: undefined }),
+    [chain[0], chain[1], chain[2], chain[2], ...chain.slice(3)],
+  ]) assert.throws(() => validate(tampered), /AUDIT_EVENT_INVALID/);
+  assert.throws(() => validate(chain, { catalog: realCatalog, evidence: pinnedEvidence() }), /AUDIT_EVENT_INVALID/);
+  const dir = mkdtempSync(join(tmpdir(), 'ocr-quota-audit-'));
+  try {
+    mkdirSync(join(dir, 'ocr-routing'));
+    writeFileSync(join(dir, 'ocr-routing', 'attempts.ndjson'), chain.map(JSON.stringify).join('\n') + '\n');
+    const record = createRoutingDecisionRecord({ runBinding: run, features,
+      decision: { latencyMs: null, cost: null }, egressStatus: 'denied', route, policyVersions: versions });
+    const audited = finalizeRoutingAudit({ decision: record, attempts: chain,
+      reviewResult: { status: 'failed' }, validation: { status: 'failed' }, headCheck: { status: 'passed' },
+      runBinding: run, policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
+        review_scope_gap: false, features_incomplete: false }, catalog: realCatalog,
+      selectedRoute: selected, certifiedBundle: bundle, runTemp: dir });
+    assert.equal(audited.executed_review_model, null);
+    assert.equal(audited.review_quality_measured, false);
+    assert.deepEqual(audited.attempted_review_models, [deepModel, terminal]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

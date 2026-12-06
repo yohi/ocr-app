@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { parseQuotaPoolConfig, MAX_POOL_TTL_MS } from './review-quota-pools.mjs';
 import { validatePinnedModelCertification } from './pinned-model-certification.mjs';
 import { independentTerminalForRoute, isSafeTerminalModelId, terminalModelDenialReason } from './terminal-model-authorization.mjs';
 
 const KEYS = ['schema_version', 'run_attempt_id', 'attempt_index', 'event', 'model', 'result', 'timestamp', 'duration_ms', 'host_status'];
-const OPTIONAL_KEYS = ['batch_index'];
+const OPTIONAL_KEYS = ['batch_index', 'quota'];
+const SKIP_REASONS = ['pool_unavailable', 'probes_exhausted'];
 const RESULTS = ['spawn_failed', 'timeout', 'transport_error', 'invalid_output', 'model_reported_failure', 'host_validated_success', 'host_skipped', 'other_failure'];
 const RANK = { fast: 0, deep: 1 };
 const invalid = () => { throw new Error('AUDIT_EVENT_INVALID'); };
@@ -15,22 +18,124 @@ export function validateAttemptEvent(event, runAttemptId, catalog, requireCertif
       || event.batch_index < 1 || event.batch_index > 100))
     || event.schema_version !== '1' || event.run_attempt_id !== runAttemptId
     || typeof runAttemptId !== 'string' || !/^[a-f0-9]{32}$/.test(runAttemptId)
-    || !['attempt_started', 'attempt_completed', 'host_completed'].includes(event.event)) invalid();
+    || !['attempt_started', 'attempt_completed', 'candidate_skipped', 'host_completed'].includes(event.event)) invalid();
   if (typeof event.timestamp !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(event.timestamp)
     || !Number.isFinite(Date.parse(event.timestamp)) || new Date(event.timestamp).toISOString() !== event.timestamp) invalid();
   if (event.duration_ms !== null && (!Number.isSafeInteger(event.duration_ms) || event.duration_ms < 0)) invalid();
+  validateQuotaEvent(event);
   if (event.event === 'host_completed') {
     if (event.attempt_index !== null || event.model !== null || event.result !== null
       || !['success', 'skipped', 'failed'].includes(event.host_status)) invalid();
   } else {
-    if (!Number.isSafeInteger(event.attempt_index) || event.attempt_index < 1 || event.host_status !== null) invalid();
+    if (event.host_status !== null || (event.event === 'candidate_skipped'
+      ? event.attempt_index !== null
+      : !Number.isSafeInteger(event.attempt_index) || event.attempt_index < 1)) invalid();
     if (typeof event.model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(event.model)
       || (catalog && !catalog.models?.some(model => model.model_id === event.model
         && (!requireCertified || model.certification_status === 'certified'))
         && !(event.model === independentTerminal && isSafeTerminalModelId(independentTerminal)))) throw new Error('AUDIT_MODEL_NOT_CERTIFIED');
-    if (event.event === 'attempt_started' ? event.result !== null || event.duration_ms !== null : !RESULTS.includes(event.result)) invalid();
+    if (event.event === 'candidate_skipped') {
+      if (!SKIP_REASONS.includes(event.result) || event.duration_ms !== null) invalid();
+    } else if (event.event === 'attempt_started' ? event.result !== null || event.duration_ms !== null : !RESULTS.includes(event.result)) invalid();
   }
   return event;
+}
+
+// Quota evidence is local, structured Host evidence, not a child log or an
+// additional execution authorization. Preserve the existing event shape when
+// quota control did not participate.
+function validateQuotaEvent(event) {
+  if (!Object.hasOwn(event, 'quota')) {
+    if (event.event === 'candidate_skipped') invalid();
+    return;
+  }
+  const q = event.quota;
+  const keys = ['kind', 'marks', 'expires_at_ms', 'expires_in_ms', 'recovery_probe'];
+  if (!q || Object.getPrototypeOf(q) !== Object.prototype ||
+      Reflect.ownKeys(q).length !== keys.length || keys.some(key => !Object.hasOwn(q, key)) ||
+      !Number.isSafeInteger(q.marks) || q.marks < 1 || q.marks > 9999 ||
+      !Number.isSafeInteger(q.expires_at_ms) || q.expires_at_ms <= 0 ||
+      !Number.isSafeInteger(q.expires_in_ms) || q.expires_in_ms < 0 ||
+      q.expires_in_ms > MAX_POOL_TTL_MS || typeof q.recovery_probe !== 'boolean') invalid();
+  const time = Date.parse(event.timestamp);
+  if (q.expires_at_ms - q.expires_in_ms > time) invalid();
+  if (event.event === 'candidate_skipped') {
+    if (q.kind !== 'skipped' || q.recovery_probe ||
+        (event.result === 'pool_unavailable' ? q.expires_in_ms <= 0 : q.expires_in_ms !== 0)) invalid();
+  } else if (event.event === 'attempt_completed') {
+    if (q.kind === 'marked') {
+      if (q.expires_in_ms <= 0 || ['host_validated_success', 'host_skipped', 'spawn_failed', 'timeout'].includes(event.result)) invalid();
+    } else if (q.kind !== 'probe_consumed' || !q.recovery_probe || q.expires_in_ms !== 0) invalid();
+  } else invalid();
+}
+
+function readTrustedQuotaPools() {
+  try {
+    return parseQuotaPoolConfig(JSON.parse(readFileSync(
+      new URL('../config/review-model-quota-pools.json', import.meta.url), 'utf8',
+    ))).modelPools;
+  } catch {
+    // Same safe model-specific fallback as the workflow on invalid config.
+    return new Map();
+  }
+}
+
+// The Host has already evaluated the quota gate. Verify that every skip is
+// backed by a preceding, uncleared rate-limit mark in the same trusted pool,
+// including the bounded recovery probe for an expired mark.
+function validateQuotaHistory(attempts) {
+  if (!attempts.some(event => Object.hasOwn(event, 'quota'))) return false;
+  const modelPools = readTrustedQuotaPools();
+  const poolFor = model => modelPools.get(model) ?? `model:${model}`;
+  const marks = new Map();
+  const consumedProbes = new Set();
+  let previousBatch = 0;
+  for (const event of attempts) {
+    const batch = event.batch_index ?? 1;
+    if (batch < previousBatch) invalid();
+    previousBatch = batch;
+    if (!['attempt_completed', 'candidate_skipped'].includes(event.event)) continue;
+    const pool = poolFor(event.model);
+    const previous = marks.get(pool);
+    const q = event.quota;
+    const matchesMark = () => previous && previous.marks === q.marks &&
+      previous.expires_at_ms === q.expires_at_ms;
+    if (event.event === 'candidate_skipped') {
+      if (!matchesMark()) invalid();
+      if (event.result === 'pool_unavailable') {
+        if (q.expires_at_ms - q.expires_in_ms < previous.observedAt) invalid();
+      } else if (!consumedProbes.has(pool)) invalid();
+      continue;
+    }
+    if (q?.kind === 'marked') {
+      const observedAt = q.expires_at_ms - q.expires_in_ms;
+      if (q.marks !== Math.min(9999, (previous?.marks ?? 0) + 1)) invalid();
+      if (q.recovery_probe) {
+        if (!previous || observedAt < previous.expires_at_ms || consumedProbes.has(pool)) invalid();
+        consumedProbes.add(pool);
+      } else if (previous) invalid();
+      marks.set(pool, { marks: q.marks, expires_at_ms: q.expires_at_ms, observedAt });
+    } else if (q?.kind === 'probe_consumed') {
+      if (!matchesMark() || consumedProbes.has(pool)) invalid();
+      consumedProbes.add(pool);
+    }
+    if (event.result === 'host_validated_success') marks.delete(pool);
+  }
+  return true;
+}
+
+// Quota-enabled streams record every traversed candidate, whether attempted
+// or skipped. Consecutive real attempts of one model remain valid retries.
+function validateQuotaSequence(events, allowed, terminal) {
+  const candidates = terminal ? [...allowed, terminal] : allowed;
+  let position = -1;
+  let last = null;
+  for (const event of events) {
+    if (!(last?.event === 'attempt_completed' && event.event === 'attempt_completed' &&
+        candidates[position] === event.model)) position++;
+    if (event.model !== candidates[position]) invalid();
+    last = event;
+  }
 }
 
 export function validateAttemptOrder(attempts, _binding, allowEmpty, _grouped = false) {
@@ -73,6 +178,8 @@ export function validateAttemptOrder(attempts, _binding, allowEmpty, _grouped = 
         if (!active || active.attempt_index !== event.attempt_index || active.model !== event.model) invalid();
         completed.push(event);
         active = null;
+      } else if (event.event === 'candidate_skipped') {
+        if (active || completed.some(item => item.result === 'host_validated_success')) invalid();
       } else {
         if (active || (completed.length === 0 && event.host_status !== 'failed')) invalid();
         terminal = true;
@@ -107,6 +214,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   const indices = [...groups.keys()].sort((left, right) => left - right);
   if (indices.some((index, position) => index !== position + 1)) invalid();
   const batchOrders = [...groups.values()].map(group => validateAttemptOrder(group, null, false, true));
+  const quotaEnabled = validateQuotaHistory(attempts);
   const available = certifiedBundle?.evidence?.cli_available_models;
   const evidence = certifiedBundle?.evidence;
   const pinnedEvidence = {
@@ -146,7 +254,12 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
       }
     }
   };
-  for (const batchOrder of batchOrders) validateSequence(batchOrder.completed.map(event => event.model));
+  for (const group of groups.values()) {
+    const candidates = group.filter(event => ['attempt_completed', 'candidate_skipped'].includes(event.event));
+    if (quotaEnabled) validateQuotaSequence(candidates, allowed, terminal);
+    // Skipped candidates satisfy traversal, never attempted/success model accounting.
+    validateSequence(candidates.map(event => event.model));
+  }
   const attemptedModels = batchOrders.flatMap(order => order.completed.map(event => event.model));
   if (advisory) {
     for (const modelId of new Set(attemptedModels)) {

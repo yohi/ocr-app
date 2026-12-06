@@ -1993,8 +1993,17 @@ test('quota pool rate limit skips same-pool fallback and continues with a differ
   });
   assert.equal(result.status, 'success');
   assert.deepEqual(seen, ['cert-primary', 'cert-fallback-b']);
-  // Skipped model evidence: never attempted, never in audit events.
+  // A skipped candidate is auditable without fabricating a model attempt.
   assert.deepEqual(events.filter(item => item.event === 'attempt_completed').map(item => item.model), seen);
+  const skipped = events.find(item => item.event === 'candidate_skipped');
+  assert.equal(skipped?.model, 'cert-fallback-a');
+  assert.equal(skipped?.attempt_index, null);
+  assert.equal(skipped?.result, 'pool_unavailable');
+  const marked = events.find(item => item.event === 'attempt_completed' && item.model === 'cert-primary');
+  assert.equal(marked.quota.kind, 'marked');
+  assert.equal(skipped.quota.kind, 'skipped');
+  assert.equal(skipped.quota.expires_at_ms, marked.quota.expires_at_ms);
+  assert.equal(skipped.quota.marks, marked.quota.marks);
   const poolDiagnostics = diagnostics.filter(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC'));
   assert.match(poolDiagnostics[0] ?? '', /^OCR_QUOTA_POOL_DIAGNOSTIC event=attempt_started pool=alpha model=cert-primary reason=available marks=0 expires_in_ms=na$/);
   assert.match(poolDiagnostics[1] ?? '', /^OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=alpha model=cert-primary reason=rate_limited marks=1 expires_in_ms=[0-9]+$/);
@@ -2049,7 +2058,8 @@ test('opus and sonnet rate limits both skip the other claude model and use only 
     assert.equal(result.status, 'success', primary);
     assert.deepEqual(seen, [primary, modelIds.gemini], primary);
     assert.equal(events.filter(event => event.event === 'attempt_completed').length, 2, primary);
-    assert.equal(events.some(event => event.model === samePoolFallback), false, primary);
+    assert.equal(events.filter(event => event.model === samePoolFallback).length, 1, primary);
+    assert.equal(events.find(event => event.model === samePoolFallback).event, 'candidate_skipped', primary);
     assert.equal(events.at(-1).event, 'host_completed', primary);
     assert.equal(events.at(-1).host_status, 'success', primary);
   }
