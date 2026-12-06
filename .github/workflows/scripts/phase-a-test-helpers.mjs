@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runHost } from './antigravity-host.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
+import { phaseAAttemptOptions } from './ocr-phase-a-workflow.mjs';
 
 export function createPhaseAChangeRecords(count = 1) {
   return Array.from({ length: count }, (_, index) => {
@@ -110,6 +111,7 @@ export async function runAuthorizedPhaseAAttempt({
   fileCount,
   onAttemptReceipt,
   spawn,
+  actualMode = 'codegraph',
 }) {
   const tempDirectory = await mkdtemp(join(tmpdir(), 'ocr-phase-a-test-'));
   const { expectedBinding, decision } = createRoutingScenario(snapshots, fileCount);
@@ -123,8 +125,14 @@ export async function runAuthorizedPhaseAAttempt({
     },
     context,
     prompt: batch.prompt,
-    phaseAAttempt: createPhaseAAttempt(batch, snapshots),
-    onPhaseAAttemptReceipt: onAttemptReceipt,
+    ...phaseAAttemptOptions({
+      actualMode,
+      batch,
+      repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
+      snapshots,
+      sourceManifestSha256: 'c'.repeat(64),
+      onAttemptReceipt,
+    }),
     cwd: tempDirectory,
     maxRetries: 0,
     expectedBinding,

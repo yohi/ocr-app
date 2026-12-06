@@ -502,7 +502,7 @@ jobs:
             const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const { compileReviewBatches, validateBatchPlan } = await import('./self-repo/.github/workflows/scripts/ocr-review-context-compiler.mjs');
             const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
-            const { preparePhaseACompilation } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
+            const { preparePhaseACompilation, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
             const legacyContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             const internalContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-internal-context.json`, 'utf8'));
             const context = { internalContext, legacyContext };
@@ -676,25 +676,19 @@ jobs:
               limits,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
               invokeBatch: async (batch, index, { recordAttempt }) => {
-                const phaseAAttempt = phaseACompilation.actualMode === 'codegraph'
-                  ? {
-                    repoIdentity,
-                    snapshots: internalContext.snapshots,
-                    destination: 'antigravity',
-                    sourceManifestSha256: sourceManifestSha256.replace(/^sha256:/, ''),
-                    batchId: batch.id,
-                    prompt: batch.prompt,
-                    promptBytes: batch.promptBytes,
-                    promptSha256: batch.promptSha256,
-                  }
-                  : undefined;
+                const attemptOptions = phaseAAttemptOptions({
+                  actualMode: phaseACompilation.actualMode,
+                  batch,
+                  repoIdentity,
+                  snapshots: internalContext.snapshots,
+                  sourceManifestSha256: sourceManifestSha256.replace(/^sha256:/, ''),
+                  onAttemptReceipt: recordAttempt,
+                });
                 return runRoutingReview({
                   env: process.env,
                   context,
                   prompt: batch.prompt,
-                  ...(phaseAAttempt
-                    ? { phaseAAttempt, onPhaseAAttemptReceipt: recordAttempt }
-                    : { onAttemptReceipt: recordAttempt }),
+                  ...attemptOptions,
                   cwd: 'target-repo',
                   runHost: options => runHost({
                     cwd: 'target-repo',

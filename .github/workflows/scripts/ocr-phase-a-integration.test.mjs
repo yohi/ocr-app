@@ -9,7 +9,10 @@ import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { readChangedFiles } from './ocr-diff-files.mjs';
 import { buildStructuralContext } from './build-structural-context.mjs';
-import { preparePhaseACompilation } from './ocr-phase-a-workflow.mjs';
+import {
+  preparePhaseACompilation,
+  phaseAAttemptOptions,
+} from './ocr-phase-a-workflow.mjs';
 import {
   buildInternalReviewContext, resolveReviewSnapshots,
 } from './prepare-ocr-review-context.mjs';
@@ -37,6 +40,14 @@ const OCR_CLI_SKIP_REASON = ocrCliSkipReason(
 test('missing ocr CLI is reported as an explicit integration-test skip reason', () => {
   assert.equal(ocrCliSkipReason({ error: { code: 'ENOENT' } }), 'requires the ocr CLI on PATH');
   assert.equal(ocrCliSkipReason({ status: 1 }), false);
+});
+
+test('Legacy mode uses batch receipts without a Phase A attempt binding', () => {
+  const onAttemptReceipt = () => {};
+  assert.deepEqual(phaseAAttemptOptions({
+    actualMode: 'legacy',
+    onAttemptReceipt,
+  }), { onAttemptReceipt });
 });
 
 test('ocr-engine.yml propagates the same authorized evidence through compilation, validation, and execution', () => {
@@ -417,6 +428,7 @@ test('production-equivalent offline integration: real context generation drives 
           batch,
           snapshots,
           fileCount: paths.length,
+          actualMode: prepared.actualMode,
           onAttemptReceipt: recordAttempt,
           spawn: () => {
             const child = createMockedHostChild(fakeHostResult);
@@ -723,6 +735,7 @@ test('E2E-02 ordinary body change without a token binding degrades to a complete
           batch,
           snapshots,
           fileCount: 1,
+          actualMode: prepared.actualMode,
           onAttemptReceipt: recordAttempt,
           spawn: () => {
             const child = createMockedHostChild(fakeHostResult);
@@ -731,8 +744,7 @@ test('E2E-02 ordinary body change without a token binding degrades to a complete
           },
         });
         assert.equal(routed.status, 'success', JSON.stringify(routed));
-        assert.equal(phaseGateResults.length, 1);
-        assert.equal(phaseGateResults[0].allowed, true);
+        assert.equal(phaseGateResults.length, 0, 'Legacy must not require Phase A authorization');
         return routed;
       },
     });

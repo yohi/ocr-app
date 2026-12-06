@@ -72,6 +72,30 @@ function selectEvidenceRecords(records, evidence, dispositions, adoptedOwners) {
   });
 }
 
+export function phaseAAttemptOptions({
+  actualMode,
+  batch,
+  repoIdentity,
+  snapshots,
+  sourceManifestSha256,
+  onAttemptReceipt,
+}) {
+  if (actualMode !== 'codegraph') return { onAttemptReceipt };
+  return {
+    phaseAAttempt: {
+      repoIdentity,
+      snapshots,
+      destination: 'antigravity',
+      sourceManifestSha256,
+      batchId: batch.id,
+      prompt: batch.prompt,
+      promptBytes: batch.promptBytes,
+      promptSha256: batch.promptSha256,
+    },
+    onPhaseAAttemptReceipt: onAttemptReceipt,
+  };
+}
+
 export function preparePhaseACompilation({
   requestedMode,
   routingMode,
