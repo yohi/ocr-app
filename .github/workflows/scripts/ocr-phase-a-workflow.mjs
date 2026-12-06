@@ -1,42 +1,13 @@
 import { resolvePhaseAMode } from './ocr-phase-a-config.mjs';
 import {
+  BOUNDARY_REASONS,
+  FALLBACK_REASONS,
+} from './ocr-phase-a-reasons.mjs';
+import {
   normalizeEvidence,
   projectAuthorizedEvidence,
 } from './ocr-review-evidence.mjs';
 
-const FALLBACK_REASONS = new Set([
-  'image_unavailable',
-  'structural_context_unavailable',
-  'internal_context_unavailable',
-  'runner_error',
-  'docker_unavailable',
-  'timeout',
-  'output_limit',
-  'container_create_failed',
-  'total_timeout',
-  'snapshot_unavailable',
-  'snapshot_partial',
-  'index_unavailable',
-  'side_unavailable',
-  'file_limit',
-  'target_blob_unavailable',
-  'symbol_inventory_unavailable',
-  'symbols_unavailable',
-  'evidence_partial',
-  'structural_evidence_partial',
-]);
-const BOUNDARY_REASONS = new Set([
-  'cleanup_failed',
-  'image_identity_mismatch',
-  'isolation_mismatch',
-  'isolation_unverified',
-  'probe_failed',
-  'input_invalid',
-  'cli_args_invalid',
-  'probe_input_invalid',
-  'probe_output_invalid',
-  'runner_result_invalid',
-]);
 const STATUS_VALUES = new Set(['complete', 'partial', 'unavailable']);
 
 function failure(code) {

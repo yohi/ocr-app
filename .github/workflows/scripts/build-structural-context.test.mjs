@@ -1354,3 +1354,215 @@ test('runIsolatedCodeGraph reports cleanup failure after an inspect mismatch', a
   assert.ok(calls.some(args => args[0] === 'rm' && args.includes('--force')));
   assert.ok(!calls.some(args => args[0] === 'start'));
 });
+
+import { preparePhaseACompilation } from './ocr-phase-a-workflow.mjs';
+
+function phaseAContextFor(records) {
+  const headSha = 'c'.repeat(40);
+  return {
+    internalContext: {
+      snapshots: { baseTipSha: 'a'.repeat(40), mergeBaseSha: 'b'.repeat(40), headSha },
+      verifiedSelection: {
+        complete: true,
+        reviewableFiles: [{ path: 'src/a.js', status: 'modified' }],
+        excludedFiles: [],
+      },
+      records,
+      fallbackDiff: '',
+    },
+    legacyContext: {
+      base_ref: 'master',
+      commit_sha: headSha,
+      reviewable_files: [{ path: 'src/a.js', status: 'modified' }],
+      excluded_files: [],
+      rules: { schema_version: '1', groups: [] },
+      diff: 'diff --git a/src/a.js b/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n+const target = 1;',
+    },
+  };
+}
+
+function nodeOutputFor(name, startLine, endLine) {
+  const content = [];
+  for (let line = startLine; line <= endLine; line += 1) {
+    content.push(`${line}\tconst ${name} = ${line};`);
+  }
+  return [
+    `**${name}** (function)`,
+    `**Location:** src/a.js:${startLine}`,
+    '```js',
+    ...content,
+    '```',
+    '',
+  ].join('\n');
+}
+
+function boundaryViolationFixture(failingRangeCommand) {
+  return {
+    isolationProbe: async () => ({ status: 'complete', stdout: '', reason: null, cleanupComplete: true }),
+    runCommand: async (_cliPath, args, _options) => {
+      if (args[0] === 'init') return { status: 'complete', stdout: '', reason: null, cleanupComplete: true };
+      if (args[0] === 'node' && args.includes('--symbols-only')) {
+        return {
+          status: 'complete',
+          stdout: '- `target` (function) (value) — :3\n- `other` (function) (value) — :7\n',
+          reason: null,
+          cleanupComplete: true,
+        };
+      }
+      return failingRangeCommand(args);
+    },
+  };
+}
+
+test('a boundary violation during symbol range resolution stays terminal instead of collapsing to evidence_partial', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-range-boundary-test-'));
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { baseTipSha: 'a'.repeat(40), mergeBaseSha: 'b'.repeat(40), headSha: 'c'.repeat(40) },
+        verifiedSelection: { complete: true, reviewableFiles: [{ path: 'src/a.js', status: 'modified' }], excludedFiles: [] },
+        records: [
+          { id: 'add-3', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [{ mode: '100644', type: 'blob', objectId: '2'.repeat(40), path: 'src/a.js' }],
+      readBlob: async () => Buffer.from('synthetic source\n'),
+      ...boundaryViolationFixture(() =>
+        ({ status: 'unavailable', stdout: '', reason: 'runner_result_invalid', cleanupComplete: true })),
+    });
+
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'runner_result_invalid');
+    assert.equal(result.reason, 'runner_result_invalid');
+    // Terminal classification: the boundary reason must abort compilation with
+    // no model execution and no Legacy fallback.
+    assert.throws(() => preparePhaseACompilation({
+      requestedMode: 'enabled',
+      routingMode: 'enforce',
+      routingAuthorized: true,
+      context: phaseAContextFor([
+        { id: 'add-3', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+      ]),
+      structuralContext: result,
+    }), /PHASE_A_BOUNDARY_FAILURE/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a boundary violation during impact analysis stays terminal after partial symbol success', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-impact-boundary-test-'));
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { baseTipSha: 'a'.repeat(40), mergeBaseSha: 'b'.repeat(40), headSha: 'c'.repeat(40) },
+        verifiedSelection: { complete: true, reviewableFiles: [{ path: 'src/a.js', status: 'modified' }], excludedFiles: [] },
+        records: [
+          { id: 'add-3', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [{ mode: '100644', type: 'blob', objectId: '2'.repeat(40), path: 'src/a.js' }],
+      readBlob: async () => Buffer.from('synthetic source\n'),
+      ...boundaryViolationFixture(args => (args[0] === 'impact'
+        ? { status: 'unavailable', stdout: '', reason: 'runner_result_invalid', cleanupComplete: true }
+        : { status: 'complete', stdout: nodeOutputFor('target', 3, 4), reason: null, cleanupComplete: true })),
+    });
+
+    assert.equal(result.available, true);
+    assert.equal(result.status, 'partial');
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'runner_result_invalid');
+    // Partially successful evidence acquisition must not mask the boundary
+    // violation: compilation still refuses to run and no fallback proceeds.
+    assert.throws(() => preparePhaseACompilation({
+      requestedMode: 'enabled',
+      routingMode: 'enforce',
+      routingAuthorized: true,
+      context: phaseAContextFor([
+        { id: 'add-3', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+      ]),
+      structuralContext: result,
+    }), /PHASE_A_BOUNDARY_FAILURE/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a boundary violation after other symbols resolved keeps selected evidence but stays terminal', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-partial-boundary-test-'));
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { baseTipSha: 'a'.repeat(40), mergeBaseSha: 'b'.repeat(40), headSha: 'c'.repeat(40) },
+        verifiedSelection: { complete: true, reviewableFiles: [{ path: 'src/a.js', status: 'modified' }], excludedFiles: [] },
+        records: [
+          { id: 'add-3', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+          { id: 'add-7', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 7, kind: 'add', content: 'const other = 7;' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [{ mode: '100644', type: 'blob', objectId: '2'.repeat(40), path: 'src/a.js' }],
+      readBlob: async () => Buffer.from('synthetic source\n'),
+      ...boundaryViolationFixture(args => (args[1] === 'other'
+        ? { status: 'unavailable', stdout: '', reason: 'runner_result_invalid', cleanupComplete: true }
+        : { status: 'complete', stdout: nodeOutputFor(args[1], 3, 4), reason: null, cleanupComplete: true })),
+    });
+
+    assert.equal(result.available, true);
+    assert.equal(result.evidenceRecords.some(record =>
+      record.kind === 'symbol' && record.symbol.name === 'target'), true);
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'runner_result_invalid');
+    assert.throws(() => preparePhaseACompilation({
+      requestedMode: 'enabled',
+      routingMode: 'enforce',
+      routingAuthorized: true,
+      context: phaseAContextFor([
+        { id: 'add-3', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+      ]),
+      structuralContext: result,
+    }), /PHASE_A_BOUNDARY_FAILURE/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('ordinary range unavailability keeps the original fallback reason and the authorized Legacy downgrade', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codegraph-range-fallback-test-'));
+  try {
+    const result = await buildStructuralContext({
+      context: {
+        snapshots: { baseTipSha: 'a'.repeat(40), mergeBaseSha: 'b'.repeat(40), headSha: 'c'.repeat(40) },
+        verifiedSelection: { complete: true, reviewableFiles: [{ path: 'src/a.js', status: 'modified' }], excludedFiles: [] },
+        records: [
+          { id: 'add-3', path: 'src/a.js', oldPath: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+        ],
+      },
+      root,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      readTree: async () => [{ mode: '100644', type: 'blob', objectId: '2'.repeat(40), path: 'src/a.js' }],
+      readBlob: async () => Buffer.from('synthetic source\n'),
+      ...boundaryViolationFixture(() => ({ status: 'unavailable', stdout: '', reason: 'timeout', cleanupComplete: true })),
+    });
+
+    assert.equal(result.cleanupComplete, true);
+    assert.equal(result.statusByFile['src/a.js'].bySide.head.reason, 'timeout');
+    assert.equal(result.reason, 'timeout');
+    const downgraded = preparePhaseACompilation({
+      requestedMode: 'enabled',
+      routingMode: 'enforce',
+      routingAuthorized: true,
+      context: phaseAContextFor([
+        { id: 'add-3', path: 'src/a.js', newPath: 'src/a.js', side: 'head', line: 3, kind: 'add', content: 'const target = 3;' },
+      ]),
+      structuralContext: result,
+    });
+    assert.equal(downgraded.actualMode, 'legacy');
+    assert.equal(downgraded.downgraded, true);
+    assert.equal(downgraded.reason, 'timeout');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
