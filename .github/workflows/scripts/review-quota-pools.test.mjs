@@ -129,6 +129,22 @@ test('an expired pool allows one bounded recovery probe and blocks after the pro
   assert.equal(exhausted.recoveryProbe, false);
 });
 
+test('cancelRecoveryProbe refunds an unstarted recovery probe reservation', () => {
+  const { state, clock } = createTestState({ ttlMs: 100_000 });
+  state.observeRateLimited('claude-opus-test-high');
+  clock.now = 101_000;
+
+  const reserved = state.evaluate('claude-opus-test-high');
+  assert.equal(reserved.recoveryProbe, true);
+  assert.equal(typeof state.cancelRecoveryProbe, 'function');
+  const cancelled = state.cancelRecoveryProbe('claude-opus-test-high');
+  assert.equal(cancelled.cancelled, true);
+
+  const retried = state.evaluate('claude-sonnet-test-high');
+  assert.equal(retried.blocked, false);
+  assert.equal(retried.recoveryProbe, true);
+});
+
 test('recovery probes are disabled entirely when the budget is zero', () => {
   const { state, clock } = createTestState({ ttlMs: 100_000, maxRecoveryProbes: 0 });
   state.observeRateLimited('claude-opus-test-high');
@@ -145,6 +161,24 @@ test('a validated response from a pool member clears the temporary pool state', 
   assert.equal(cleared.poolId, 'claude');
   assert.equal(cleared.cleared, true);
   assert.equal(state.evaluate('claude-opus-test-high').blocked, false);
+});
+
+test('quota pool usage survives cooldown clearing across same-pool models', () => {
+  const { state, clock } = createTestState({ ttlMs: 100_000 });
+  state.observeRateLimited('claude-opus-test-high');
+  clock.now = 101_000;
+
+  const recoveryProbe = state.evaluate('claude-opus-test-high');
+  assert.equal(recoveryProbe.recoveryProbe, true);
+  assert.equal(state.observeSuccess('claude-sonnet-test-high').cleared, true);
+  assert.equal(state.evaluate('claude-opus-test-high').recoveryProbe, false);
+
+  state.observeRateLimited('claude-sonnet-test-high');
+  clock.now = 202_000;
+  const exhausted = state.evaluate('claude-opus-test-high');
+  assert.equal(exhausted.blocked, true);
+  assert.equal(exhausted.reason, 'probes_exhausted');
+  assert.equal(exhausted.recoveryProbe, false);
 });
 
 test('pool state stays empty when no observation ever happened', () => {
@@ -172,4 +206,9 @@ test('resolvePoolTtlMs falls back to the documented default and clamps owner val
   assert.equal(resolvePoolTtlMs({ OCR_QUOTA_POOL_TTL_MS: '0' }), 1);
   assert.equal(resolvePoolTtlMs({ OCR_QUOTA_POOL_TTL_MS: '-5' }), 1);
   assert.equal(resolvePoolTtlMs({ OCR_QUOTA_POOL_TTL_MS: '9999999999' }), MAX_POOL_TTL_MS);
+});
+
+test('TTL parsing clamps unsafe negative and positive integers to opposite bounds', () => {
+  assert.equal(resolvePoolTtlMs({ OCR_QUOTA_POOL_TTL_MS: '-9007199254740992' }), 1);
+  assert.equal(resolvePoolTtlMs({ OCR_QUOTA_POOL_TTL_MS: '9007199254740992' }), MAX_POOL_TTL_MS);
 });

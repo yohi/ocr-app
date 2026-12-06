@@ -67,8 +67,8 @@ export function resolvePoolTtlMs(env = process.env) {
   const value = env?.OCR_QUOTA_POOL_TTL_MS;
   if (typeof value !== 'string' || !/^-?\d+$/.test(value)) return DEFAULT_POOL_TTL_MS;
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed)) return MAX_POOL_TTL_MS;
   if (parsed <= 0) return 1;
+  if (!Number.isSafeInteger(parsed)) return MAX_POOL_TTL_MS;
   return Math.min(parsed, MAX_POOL_TTL_MS);
 }
 
@@ -84,6 +84,7 @@ export function createQuotaPoolState({
   if (typeof nowMs !== 'function') throw new Error('REVIEW_QUOTA_POOL_CLOCK_INVALID');
 
   const states = new Map();
+  const recoveryProbeUsage = new Map();
   const poolFor = modelId => parsed.modelPools.get(modelId) ?? `model:${modelId}`;
   const knownModel = modelId => typeof modelId === 'string' && parsed.modelPools.has(modelId);
   const clearPool = modelId => {
@@ -139,7 +140,8 @@ export function createQuotaPoolState({
           knownPool: knownModel(modelId),
         });
       }
-      if (entry.recoveryProbes >= probeBudget) {
+      const probesUsed = recoveryProbeUsage.get(poolId) ?? 0;
+      if (probesUsed >= probeBudget) {
         return Object.freeze({
           blocked: true,
           recoveryProbe: false,
@@ -152,7 +154,7 @@ export function createQuotaPoolState({
         });
       }
 
-      entry.recoveryProbes += 1;
+      recoveryProbeUsage.set(poolId, probesUsed + 1);
       entry.probePending = true;
       return Object.freeze({
         blocked: false,
@@ -176,7 +178,6 @@ export function createQuotaPoolState({
       const entry = {
         expiresAtMs: now + ttl,
         marks,
-        recoveryProbes: prior?.recoveryProbes ?? 0,
         probePending: false,
       };
       states.set(poolId, entry);
@@ -185,7 +186,7 @@ export function createQuotaPoolState({
         marks,
         expiresAtMs: entry.expiresAtMs,
         expiresInMs: ttl,
-        recoveryProbe: entry.recoveryProbes > 0,
+        recoveryProbe: (recoveryProbeUsage.get(poolId) ?? 0) > 0,
         knownPool: knownModel(modelId),
       });
     },
@@ -206,6 +207,30 @@ export function createQuotaPoolState({
       return Object.freeze({
         poolId,
         cleared: false,
+        marks: entry.marks,
+        expiresAtMs: entry.expiresAtMs,
+      });
+    },
+
+    cancelRecoveryProbe(modelId) {
+      if (typeof modelId !== 'string' || !modelId) throw new Error('REVIEW_QUOTA_POOL_MODEL_INVALID');
+      const poolId = poolFor(modelId);
+      const entry = states.get(poolId);
+      if (!entry?.probePending) {
+        return Object.freeze({
+          poolId,
+          cancelled: false,
+          marks: entry?.marks ?? 0,
+          expiresAtMs: entry?.expiresAtMs ?? null,
+        });
+      }
+      const probesUsed = recoveryProbeUsage.get(poolId) ?? 0;
+      if (probesUsed <= 1) recoveryProbeUsage.delete(poolId);
+      else recoveryProbeUsage.set(poolId, probesUsed - 1);
+      entry.probePending = false;
+      return Object.freeze({
+        poolId,
+        cancelled: true,
         marks: entry.marks,
         expiresAtMs: entry.expiresAtMs,
       });

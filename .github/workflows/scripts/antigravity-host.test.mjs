@@ -2166,6 +2166,91 @@ test('quota pool state does not alter authorization denial handling', async () =
   assert.equal(poolState.evaluate('cert-primary').blocked, false);
 });
 
+test('an expired recovery probe is refunded when authorization fails before spawn', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+    ttlMs: 100,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 101;
+
+  let spawnCount = 0;
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, authorizeBeforeSpawn: () => false,
+    quotaPoolState: poolState,
+    spawn: () => { spawnCount += 1; return childFor(JSON.stringify(validReview)); },
+  });
+
+  assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED');
+  assert.equal(spawnCount, 0);
+  const retry = poolState.evaluate('cert-fallback-a');
+  assert.equal(retry.blocked, false);
+  assert.equal(retry.recoveryProbe, true);
+});
+
+test('an expired recovery probe is refunded when executable validation fails before spawn', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+    ttlMs: 100,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 101;
+
+  const executable = attestedExecutable();
+  let spawnCount = 0;
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...executable, maxRetries: 0,
+    readCliIdentity: () => ({
+      resolvedPath: '/different/agy',
+      binarySha256: executable.executableIdentity.binarySha256,
+    }),
+    onAttemptEvent: () => {}, quotaPoolState: poolState,
+    spawn: () => { spawnCount += 1; return childFor(JSON.stringify(validReview)); },
+  });
+
+  assert.equal(result.message, 'ROUTING_EXECUTABLE_NOT_ATTESTED');
+  assert.equal(spawnCount, 0);
+  const retry = poolState.evaluate('cert-fallback-a');
+  assert.equal(retry.blocked, false);
+  assert.equal(retry.recoveryProbe, true);
+});
+
+test('an expired recovery probe is refunded when spawn fails synchronously before launch', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+    ttlMs: 100,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 101;
+
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, quotaPoolState: poolState,
+    spawn: () => { throw new Error('spawn failed'); },
+  });
+
+  assert.equal(result.status, 'failed');
+  const retry = poolState.evaluate('cert-fallback-a');
+  assert.equal(retry.blocked, false);
+  assert.equal(retry.recoveryProbe, true);
+});
+
 test('when every authorized candidate pool is exhausted the review fails without fabricated success', async () => {
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
   const poolState = createQuotaPoolState({

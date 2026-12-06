@@ -249,6 +249,15 @@ export function extractPayload(raw) {
   throw new Error('Invalid payload format');
 }
 
+function cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, modelId) {
+  if (quotaGate?.recoveryProbe !== true || typeof quotaPoolState?.cancelRecoveryProbe !== 'function') return;
+  try {
+    quotaPoolState.cancelRecoveryProbe(modelId);
+  } catch {
+    // Pool accounting is best-effort and must not change review outcomes.
+  }
+}
+
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
   authorizeBeforeSpawn, authorizePhaseAAttempt = denyPhaseAAttempt, phaseAAttempt,
@@ -257,6 +266,7 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
   if (phaseAAttempt !== undefined) {
     if (mode !== REVIEW_MODE || !matchesPhaseAAttempt(phaseAAttempt, prompt)
       || typeof authorizePhaseAAttempt !== 'function') {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       return { error: new Error('PHASE_A_ATTEMPT_DENIED'), failureKind: 'authorization_denied' };
     }
     try {
@@ -275,22 +285,27 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         promptSha256,
         now: new Date().toISOString(),
       }) !== true) {
+        cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
         return { error: new Error('PHASE_A_ATTEMPT_DENIED'), failureKind: 'authorization_denied' };
       }
     } catch {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       return { error: new Error('PHASE_A_ATTEMPT_DENIED'), failureKind: 'authorization_denied' };
     }
   }
   if (typeof authorizeBeforeSpawn === 'function') {
     try {
       if (await authorizeBeforeSpawn(model) !== true) {
+        cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
         return { error: new Error('ROUTING_ACTIVATION_DENIED'), failureKind: 'authorization_denied' };
       }
     } catch {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       return { error: new Error('ROUTING_AUTHORITY_UNAVAILABLE'), failureKind: 'authorization_denied' };
     }
   }
   if (certifiedRoute && typeof executablePath !== 'string') {
+    cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
     return { error: new Error('ROUTING_EXECUTABLE_NOT_ATTESTED'), failureKind: 'spawn_failed' };
   }
   if (certifiedRoute) {
@@ -298,10 +313,12 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     try {
       currentIdentity = await readCliIdentity({ env, targetRoot });
     } catch (error) {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       return { error, failureKind: 'spawn_failed' };
     }
     if (currentIdentity?.resolvedPath !== executablePath
       || currentIdentity?.binarySha256 !== executableIdentity?.binarySha256) {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       return { error: new Error('ROUTING_EXECUTABLE_NOT_ATTESTED'), failureKind: 'spawn_failed' };
     }
   }
@@ -352,6 +369,7 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         detached: true,
       });
     } catch (error) {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       resolve({ error, failureKind: 'spawn_failed' });
       return;
     }
@@ -595,6 +613,7 @@ async function runMode({
     && typeof quotaPoolState.observeRateLimited === 'function'
     && typeof quotaPoolState.observeSuccess === 'function'
     && typeof quotaPoolState.observeOtherFailure === 'function'
+    && typeof quotaPoolState.cancelRecoveryProbe === 'function'
     && typeof quotaPoolState.diagnosticIdentity === 'function'
     ? quotaPoolState
     : null;
@@ -752,6 +771,7 @@ async function runMode({
       const independent = independentTerminalModel === currentModel && isSafeTerminalModelId(currentModel) &&
         typeof authorizeBeforeSpawn === 'function';
       if (!independent && (entry?.certification_status !== 'certified' || !['fast', 'deep'].includes(entry.capability_tier))) {
+        cancelQuotaRecoveryProbe(usableQuotaPoolState, quotaGate, currentModel);
         return fixedFailure('INVALID_FALLBACK_MODELS');
       }
     }
@@ -762,7 +782,10 @@ async function runMode({
       const startedAt = Date.now();
       if (routingMode === 'shadow' || certifiedRoute) {
         emitEvent('attempt_started', currentIndex, normalizeAntigravityModel(currentModel), null, null, null);
-        if (certifiedRoute && auditIncomplete) return fixedFailure('AUDIT_INCOMPLETE');
+        if (certifiedRoute && auditIncomplete) {
+          cancelQuotaRecoveryProbe(usableQuotaPoolState, quotaGate, currentModel);
+          return fixedFailure('AUDIT_INCOMPLETE');
+        }
       }
       let childResult;
       try {
