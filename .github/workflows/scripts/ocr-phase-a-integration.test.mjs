@@ -829,11 +829,11 @@ test('E2E-03 tampered structural claim stops the chain terminally with zero host
           ? { ...record, location: { ...record.location, path: 'src/ghost.js' } }
           : record),
     };
-    // Production chain order (engine.yml): prepare → compile → batch review.
-    // A security-classified claim must stop the chain at prepare before any
-    // later production step runs, giving the host zero invocations.
-    const executedSteps = [];
-    try {
+    // Follow the production ordering (engine.yml): prepare → compile/validate
+    // → batched host execution. A security-classified claim must reject before
+    // the downstream host callback can run.
+    let hostCalls = 0;
+    await assert.rejects(async () => {
       const prepared = preparePhaseACompilation({
         requestedMode: 'enabled',
         routingMode: 'enforce',
@@ -841,13 +841,25 @@ test('E2E-03 tampered structural claim stops the chain terminally with zero host
         context,
         structuralContext: tampered,
       });
-      executedSteps.push('prepare', prepared.actualMode);
-    } catch (error) {
-      // engine.yml catches the terminal code at step level; nothing after
-      // prepare runs.
-      assert.equal(error.message, 'PHASE_A_EVIDENCE_SCOPE_INVALID');
-    }
-    assert.deepEqual(executedSteps, []);
+      const compiled = compileReviewBatches({
+        context,
+        evidence: prepared.evidence,
+        limits: resolveBatchLimits({}),
+        prNumber: 1,
+      });
+      return runBatchedReview({
+        context,
+        batches: compiled.batches,
+        evidence: prepared.evidence,
+        limits: resolveBatchLimits({}),
+        prNumber: 1,
+        invokeBatch: async () => {
+          hostCalls += 1;
+          return createSuccessfulHostResult();
+        },
+      });
+    }, error => error.message === 'PHASE_A_EVIDENCE_SCOPE_INVALID');
+    assert.equal(hostCalls, 0, 'terminal evidence-scope failure must precede every host call');
   } finally {
     await fixture.cleanup;
   }
