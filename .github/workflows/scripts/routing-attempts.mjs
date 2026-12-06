@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { parseQuotaPoolConfig, MAX_POOL_TTL_MS } from './review-quota-pools.mjs';
+import { parseQuotaPoolConfig, MAX_POOL_TTL_MS, DEFAULT_MAX_RECOVERY_PROBES } from './review-quota-pools.mjs';
 import { validatePinnedModelCertification } from './pinned-model-certification.mjs';
 import { independentTerminalForRoute, isSafeTerminalModelId, terminalModelDenialReason } from './terminal-model-authorization.mjs';
 
@@ -66,7 +66,7 @@ function validateQuotaEvent(event) {
         (event.result === 'pool_unavailable' ? q.expires_in_ms <= 0 : q.expires_in_ms !== 0)) invalid();
   } else if (event.event === 'attempt_completed') {
     if (q.kind === 'marked') {
-      if (q.expires_in_ms <= 0 || ['host_validated_success', 'host_skipped', 'spawn_failed', 'timeout'].includes(event.result)) invalid();
+      if (q.expires_in_ms <= 0 || ['host_validated_success', 'host_skipped', 'spawn_failed'].includes(event.result)) invalid();
     } else if (q.kind !== 'probe_consumed' || !q.recovery_probe || q.expires_in_ms !== 0 ||
         q.evaluated_at_ms < q.expires_at_ms) invalid();
   } else invalid();
@@ -114,9 +114,11 @@ function validateQuotaHistory(attempts) {
       if (!matchesMark()) invalid();
       if (event.result === 'pool_unavailable') {
         if (q.evaluated_at_ms < previous.observedAt || q.evaluated_at_ms >= q.expires_at_ms) invalid();
-      } else if (!consumedProbes.has(pool)) invalid();
+      } else if (DEFAULT_MAX_RECOVERY_PROBES > 0 && !consumedProbes.has(pool)) invalid();
       continue;
     }
+    if (previous && event.result !== 'spawn_failed' &&
+        q?.kind !== 'probe_consumed' && !(q?.kind === 'marked' && q.recovery_probe)) invalid();
     if (q?.kind === 'marked') {
       const observedAt = q.evaluated_at_ms;
       if (q.marks !== Math.min(9999, (previous?.marks ?? 0) + 1)) invalid();

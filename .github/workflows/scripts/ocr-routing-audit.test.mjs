@@ -1023,6 +1023,8 @@ test('quota-skipped candidates are auditable across batches without fabricated a
     attemptedModels: [deepModel, terminal, terminal, deepModel, terminal, terminal],
     successModel: terminal,
   });
+  assert.doesNotThrow(() => validate(chain.map((item, index) =>
+    index === 1 ? { ...item, result: 'timeout' } : item)));
   assert.equal(validateAttemptOrder(chain, run, false).completed.length, 6);
   const replaceAt = (index, value) => chain.map((item, i) => i === index ? value : item);
   for (const tampered of [
@@ -1034,6 +1036,7 @@ test('quota-skipped candidates are auditable across batches without fabricated a
       quota: { ...chain[17].quota, evaluated_at_ms: expiry2 + 1, expires_in_ms: 1 } }),
     replaceAt(6, { ...chain[6], quota: { ...chain[6].quota,
       evaluated_at_ms: start, expires_in_ms: 300_000 } }),
+    replaceAt(12, (({ quota, ...eventWithoutQuota }) => eventWithoutQuota)(chain[12])),
     replaceAt(2, { ...chain[2], model: 'gemini-4-argon-high' }),
     replaceAt(2, { ...chain[2], result: 'probes_exhausted', quota: { ...chain[2].quota, expires_in_ms: 0 } }),
     replaceAt(1, { ...chain[1], quota: undefined }),
