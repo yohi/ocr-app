@@ -4,7 +4,6 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
@@ -21,6 +20,12 @@ import { runBatchedReview } from './run-batched-review.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
 import { validateReviewResult } from './validate-ocr-result.mjs';
 import { test } from 'node:test';
+import {
+  createMockedHostChild,
+  createPhaseAAttempt,
+  createRoutingScenario,
+  createSuccessfulHostResult,
+} from './phase-a-test-helpers.mjs';
 
 test('ocr-engine.yml propagates the same authorized evidence through compilation, validation, and execution', () => {
   const workflow = readFileSync(new URL('../ocr-engine.yml', import.meta.url), 'utf8');
@@ -128,23 +133,6 @@ async function shell(command, cwd) {
     maxBuffer: 10 * 1024 * 1024,
   });
   return stdout;
-}
-
-function mockedHostChild(output) {
-  const child = new EventEmitter();
-  child.stdout = new EventEmitter();
-  child.stderr = new EventEmitter();
-  child.stdin = {
-    write: chunk => { child.input = (child.input ?? '') + chunk; },
-    once: () => {},
-    end: () => {},
-  };
-  child.kill = () => child.emit('close', null, 'SIGTERM');
-  queueMicrotask(() => {
-    child.stdout.emit('data', output);
-    child.emit('close', 0, null);
-  });
-  return child;
 }
 
 async function buildIntegrationFixture({ files = FIXTURE_FILES } = {}) {
@@ -402,75 +390,8 @@ test('production-equivalent offline integration: real context generation drives 
     const routedResults = [];
     const receipts = [];
     const capturedInputs = [];
-    const fakeHostResult = JSON.stringify({
-      schema_version: '1.0',
-      mode: 'review',
-      status: 'success',
-      coverage: 1,
-      findings: [],
-      message: '',
-    });
-    const expectedBinding = {
-      workflowRunId: '123',
-      runAttempt: 1,
-      headSha: snapshots.headSha,
-      mode: 'enforce',
-      decisionLlmEnabled: false,
-    };
-    const decision = {
-      schema_version: '1',
-      effective_mode: 'enforce',
-      decision_llm_enabled: false,
-      head_sha: snapshots.headSha,
-      workflow_run_id: '123',
-      run_attempt: 1,
-      classification_status: 'unclassified_code',
-      risk_floor: 'deep',
-      reviewable_file_count: paths.length,
-      proposed_strategy: 'deep',
-      selected_strategy: 'deep',
-      route_source: 'deterministic_fallback',
-      decision_status: 'unavailable',
-      egress_status: 'denied',
-      observer_status: 'not_started',
-      decision_latency_ms: null,
-      decision_api_cost: null,
-      policy_version: 'v1',
-      feature_schema_version: '3',
-      decision_state_version: '1',
-      model_catalog_version: 'v1',
-    };
-
-    function mockedHostChild(output) {
-      const child = new EventEmitter();
-      child.stdout = new EventEmitter();
-      child.stderr = new EventEmitter();
-      child.stdin = {
-        write: chunk => { child.input = (child.input ?? '') + chunk; },
-        once: () => {},
-        end: () => {},
-      };
-      child.kill = () => child.emit('close', null, 'SIGTERM');
-      queueMicrotask(() => {
-        child.stdout.emit('data', output);
-        child.emit('close', 0, null);
-      });
-      return child;
-    }
-
-    function phaseAAttempt(batch) {
-      return {
-        activation: null,
-        repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
-        snapshots,
-        destination: 'antigravity',
-        sourceManifestSha256: 'c'.repeat(64),
-        batchId: batch.id,
-        prompt: batch.prompt,
-        promptBytes: batch.promptBytes,
-        promptSha256: batch.promptSha256,
-      };
-    }
+    const fakeHostResult = createSuccessfulHostResult();
+    const { expectedBinding, decision } = createRoutingScenario(snapshots, paths.length);
 
     const result = await runBatchedReview({
       context,
@@ -489,7 +410,7 @@ test('production-equivalent offline integration: real context generation drives 
           },
           context,
           prompt: batch.prompt,
-          phaseAAttempt: phaseAAttempt(batch),
+          phaseAAttempt: createPhaseAAttempt(batch, snapshots),
           onPhaseAAttemptReceipt: recordAttempt,
           cwd: '/tmp/review',
           maxRetries: 0,
@@ -553,7 +474,7 @@ test('production-equivalent offline integration: real context generation drives 
               return allowed;
             },
             spawn: () => {
-              const child = mockedHostChild(fakeHostResult);
+              const child = createMockedHostChild(fakeHostResult);
               capturedInputs.push(child);
               return child;
             },
@@ -844,44 +765,8 @@ test('E2E-02 ordinary body change without a token binding degrades to a complete
     // Legacy review continuation through the real routing/host code.
     const receipts = [];
     const capturedInputs = [];
-    const fakeHostResult = JSON.stringify({
-      schema_version: '1.0',
-      mode: 'review',
-      status: 'success',
-      coverage: 1,
-      findings: [],
-      message: '',
-    });
-    const expectedBinding = {
-      workflowRunId: '123',
-      runAttempt: 1,
-      headSha: snapshots.headSha,
-      mode: 'enforce',
-      decisionLlmEnabled: false,
-    };
-    const decision = {
-      schema_version: '1',
-      effective_mode: 'enforce',
-      decision_llm_enabled: false,
-      head_sha: snapshots.headSha,
-      workflow_run_id: '123',
-      run_attempt: 1,
-      classification_status: 'unclassified_code',
-      risk_floor: 'deep',
-      reviewable_file_count: 1,
-      proposed_strategy: 'deep',
-      selected_strategy: 'deep',
-      route_source: 'deterministic_fallback',
-      decision_status: 'unavailable',
-      egress_status: 'denied',
-      observer_status: 'not_started',
-      decision_latency_ms: null,
-      decision_api_cost: null,
-      policy_version: 'v1',
-      feature_schema_version: '3',
-      decision_state_version: '1',
-      model_catalog_version: 'v1',
-    };
+    const fakeHostResult = createSuccessfulHostResult();
+    const { expectedBinding, decision } = createRoutingScenario(snapshots, 1);
     const result = await runBatchedReview({
       context,
       batches: compiledPlan.batches,
@@ -973,7 +858,7 @@ test('E2E-02 ordinary body change without a token binding degrades to a complete
               return allowed;
             },
             spawn: () => {
-              const child = mockedHostChild(fakeHostResult);
+              const child = createMockedHostChild(fakeHostResult);
               capturedInputs.push(child);
               return child;
             },

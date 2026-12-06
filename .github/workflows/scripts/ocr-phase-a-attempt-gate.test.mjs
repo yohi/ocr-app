@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { authorizePhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
+import { createPhaseAAttemptBinding } from './phase-a-test-helpers.mjs';
 
 const prompt = 'fixed verified prompt';
 const validAttempt = {
@@ -55,16 +56,7 @@ test('Phase A accepts only a prompt-bound model on the enabled enforce route', a
     mode: 'enforce',
     modelId: 'review-model',
   };
-  const binding = {
-    requestedMode: 'enabled',
-    routeMode: 'enforce',
-    expectedBinding: { mode: 'enforce', headSha: validAttempt.snapshots.headSha },
-    repoIdentity: validAttempt.repoIdentity,
-    snapshots: validAttempt.snapshots,
-    sourceManifestSha256: validAttempt.sourceManifestSha256,
-    phaseAAttempt: validAttempt,
-    route: { selected_model_id: 'review-model', fallback_models: ['fallback-model'] },
-  };
+  const binding = createPhaseAAttemptBinding(validAttempt);
   const authorizeBeforeSpawn = async modelId => modelId === 'review-model';
 
   assert.equal(await authorizePhaseAAttempt(attempt, { ...binding, authorizeBeforeSpawn }), true);
@@ -84,16 +76,7 @@ test('Phase A accepts only a prompt-bound model on the enabled enforce route', a
 
 test('Phase A fails closed when the repository identity is absent', async () => {
   const attempt = { ...validAttempt, mode: 'enforce' };
-  const binding = {
-    requestedMode: 'enabled',
-    routeMode: 'enforce',
-    expectedBinding: { mode: 'enforce', headSha: validAttempt.snapshots.headSha },
-    repoIdentity: validAttempt.repoIdentity,
-    snapshots: validAttempt.snapshots,
-    sourceManifestSha256: validAttempt.sourceManifestSha256,
-    phaseAAttempt: attempt,
-    route: { selected_model_id: 'review-model', fallback_models: ['fallback-model'] },
-  };
+  const binding = createPhaseAAttemptBinding(attempt);
   const authorizeBeforeSpawn = async modelId => modelId === 'review-model';
 
   for (const repoIdentity of [undefined, {}, 'owner/repo']) {

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { extractChangeRecords } from './ocr-diff-files.mjs';
@@ -9,6 +8,12 @@ import { runBatchedReview } from './run-batched-review.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
 import { validateReviewResult } from './validate-ocr-result.mjs';
 import { validateRoutingAttempts } from './routing-attempts.mjs';
+import {
+  createMockedHostChild,
+  createPhaseAAttempt,
+  createRoutingScenario,
+  createSuccessfulHostResult,
+} from './phase-a-test-helpers.mjs';
 
 let phaseAWorkflow = {};
 try {
@@ -217,80 +222,13 @@ function setup(evidence = [{
   return compiled.batches;
 }
 
-function mockedChild(output) {
-  const child = new EventEmitter();
-  child.stdout = new EventEmitter();
-  child.stderr = new EventEmitter();
-  child.stdin = {
-    write: chunk => { child.input = (child.input ?? '') + chunk; },
-    once: () => {},
-    end: () => {},
-  };
-  child.kill = () => child.emit('close', null, 'SIGTERM');
-  queueMicrotask(() => {
-    child.stdout.emit('data', output);
-    child.emit('close', 0, null);
-  });
-  return child;
-}
-
-function phaseAAttempt(batch) {
-  return {
-    activation: null,
-    repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
-    snapshots,
-    destination: 'antigravity',
-    sourceManifestSha256: 'c'.repeat(64),
-    batchId: batch.id,
-    prompt: batch.prompt,
-    promptBytes: batch.promptBytes,
-    promptSha256: batch.promptSha256,
-  };
-}
-
 test('24-file offline fixture uses one compiled plan through routing and exact Host stdin', async () => {
   const batches = setup();
   const capturedInputs = [];
   const receipts = [];
   const routingResults = [];
-  const fakeResult = JSON.stringify({
-    schema_version: '1.0',
-    mode: 'review',
-    status: 'success',
-    coverage: 1,
-    findings: [],
-    message: '',
-  });
-  const expectedBinding = {
-    workflowRunId: '123',
-    runAttempt: 1,
-    headSha: snapshots.headSha,
-    mode: 'enforce',
-    decisionLlmEnabled: false,
-  };
-  const decision = {
-    schema_version: '1',
-    effective_mode: 'enforce',
-    decision_llm_enabled: false,
-    head_sha: snapshots.headSha,
-    workflow_run_id: '123',
-    run_attempt: 1,
-    classification_status: 'unclassified_code',
-    risk_floor: 'deep',
-    reviewable_file_count: paths.length,
-    proposed_strategy: 'deep',
-    selected_strategy: 'deep',
-    route_source: 'deterministic_fallback',
-    decision_status: 'unavailable',
-    egress_status: 'denied',
-    observer_status: 'not_started',
-    decision_latency_ms: null,
-    decision_api_cost: null,
-    policy_version: 'v1',
-    feature_schema_version: '3',
-    decision_state_version: '1',
-    model_catalog_version: 'v1',
-  };
+  const fakeResult = createSuccessfulHostResult();
+  const { expectedBinding, decision } = createRoutingScenario(snapshots, paths.length);
   const result = await runBatchedReview({
     context,
     batches,
@@ -306,7 +244,7 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
       },
       context,
       prompt: batch.prompt,
-      phaseAAttempt: phaseAAttempt(batch),
+      phaseAAttempt: createPhaseAAttempt(batch, snapshots),
       onPhaseAAttemptReceipt: recordAttempt,
       cwd: '/tmp/review',
       maxRetries: 0,
@@ -362,7 +300,7 @@ test('24-file offline fixture uses one compiled plan through routing and exact H
           return allowed;
         },
         spawn: () => {
-          const child = mockedChild(fakeResult);
+          const child = createMockedHostChild(fakeResult);
           capturedInputs.push(child);
           return child;
         },
@@ -418,14 +356,7 @@ test('normal workflow keeps Phase A out of Legacy prompts and reaches Host witho
   const batches = setup([]);
   const capturedInputs = [];
   const receipts = [];
-  const fakeResult = JSON.stringify({
-    schema_version: '1.0',
-    mode: 'review',
-    status: 'success',
-    coverage: 1,
-    findings: [],
-    message: '',
-  });
+  const fakeResult = createSuccessfulHostResult();
   const result = await runBatchedReview({
     context,
     batches,
@@ -443,7 +374,7 @@ test('normal workflow keeps Phase A out of Legacy prompts and reaches Host witho
         ...options,
         onAttemptReceipt: options.onAttemptReceipt,
         spawn: () => {
-          const child = mockedChild(fakeResult);
+          const child = createMockedHostChild(fakeResult);
           capturedInputs.push(child);
           return child;
         },
@@ -475,7 +406,7 @@ test('a denied Phase A attempt never falls through to the Legacy Host', async ()
       env: { DECISION_ROUTING_MODE: 'off', ANTIGRAVITY_FALLBACK_MODEL: 'fallback-model' },
       context,
       prompt: batch.prompt,
-      phaseAAttempt: phaseAAttempt(batch),
+      phaseAAttempt: createPhaseAAttempt(batch, snapshots),
       onPhaseAAttemptReceipt: recordAttempt,
       cwd: '/tmp/review',
       model: 'offline-mock',
@@ -484,7 +415,7 @@ test('a denied Phase A attempt never falls through to the Legacy Host', async ()
         ...options,
         spawn: () => {
           spawnCount += 1;
-          return mockedChild('{}');
+          return createMockedHostChild('{}');
         },
       }),
     }),

@@ -40,6 +40,38 @@ function result({
   });
 }
 
+function hasBoundaryFailure(structuralContext) {
+  const analysisReasons = new Set(
+    [
+      structuralContext.reason ?? null,
+      ...Object.values(structuralContext.statusByFile ?? {}).flatMap(fileStatus => [
+        fileStatus?.reason,
+        ...Object.values(fileStatus?.bySide ?? {}).map(sideStatus => sideStatus?.reason),
+      ]),
+    ].filter(reason => typeof reason === 'string' && reason.length > 0),
+  );
+  return [...analysisReasons].some(reason =>
+    BOUNDARY_REASONS.has(reason) || !FALLBACK_REASONS.has(reason),
+  );
+}
+
+function selectAuthorizedSymbols(evidence, dispositions) {
+  return evidence
+    .map((item, index) => [item, index])
+    .filter(([item, index]) =>
+      item.kind === 'symbol' && dispositions[index] === 'AUTHORIZED',
+    );
+}
+
+function selectEvidenceRecords(records, evidence, dispositions, adoptedOwners) {
+  return records.filter((_, index) => {
+    if (dispositions[index] === 'AUTHORIZED') return true;
+    const item = evidence[index];
+    return item.kind === 'relation' &&
+      adoptedOwners.has(evidenceOwnerKey(item));
+  });
+}
+
 export function preparePhaseACompilation({
   requestedMode,
   routingMode,
@@ -62,23 +94,11 @@ export function preparePhaseACompilation({
   if (routingMode !== 'enforce' || routingAuthorized !== true) {
     throw failure('PHASE_A_AUTHORIZATION_REQUIRED');
   }
-  if (!structuralContext || structuralContext.cleanupComplete !== true) {
+  if (structuralContext?.cleanupComplete !== true) {
     throw failure('PHASE_A_BOUNDARY_FAILURE');
   }
   const structuralReason = structuralContext.reason ?? null;
-  const analysisReasons = new Set(
-    [
-      structuralReason,
-      ...Object.values(structuralContext.statusByFile ?? {}).flatMap(fileStatus => [
-        fileStatus?.reason,
-        ...Object.values(fileStatus?.bySide ?? {}).map(sideStatus => sideStatus?.reason),
-      ]),
-    ].filter(reason => typeof reason === 'string' && reason.length > 0),
-  );
-  if (
-    [...analysisReasons].some(reason =>
-      BOUNDARY_REASONS.has(reason) || !FALLBACK_REASONS.has(reason))
-  ) {
+  if (hasBoundaryFailure(structuralContext)) {
     throw failure('PHASE_A_BOUNDARY_FAILURE');
   }
 
@@ -106,8 +126,7 @@ export function preparePhaseACompilation({
     !Array.isArray(records) ||
     expectedSymbols <= 0 ||
     !snapshots ||
-    !selection ||
-    selection.complete !== true
+    selection?.complete !== true
   ) throw failure('PHASE_A_EVIDENCE_IDENTITY_INVALID');
 
   const normalized = normalizeEvidence({ records, snapshots });
@@ -138,11 +157,7 @@ export function preparePhaseACompilation({
   assertRecordItemAlignment(records, normalized.evidence);
   const notAdoptableEvidenceCount = projected.dispositions
     .filter(disposition => disposition === 'NOT_ADOPTABLE').length;
-  const authorizedSymbols = normalized.evidence
-    .map((item, index) => [item, index])
-    .filter(([item, index]) =>
-      item.kind === 'symbol' &&
-      projected.dispositions[index] === 'AUTHORIZED');
+  const authorizedSymbols = selectAuthorizedSymbols(normalized.evidence, projected.dispositions);
   if (authorizedSymbols.length === 0) {
     return result({
       requestedMode: mode.mode,
@@ -155,23 +170,12 @@ export function preparePhaseACompilation({
     });
   }
   const adoptedOwners = new Set(authorizedSymbols.map(([item]) => evidenceOwnerKey(item)));
-  const evidenceRecords = [];
-  for (const [index, record] of records.entries()) {
-    if (projected.dispositions[index] === 'AUTHORIZED') {
-      evidenceRecords.push(record);
-      continue;
-    }
-    const item = normalized.evidence[index];
-    if (
-      item.kind === 'relation' &&
-      adoptedOwners.has(evidenceOwnerKey(item))
-    ) {
-      evidenceRecords.push(record);
-      continue;
-    }
-    // Not-adoptable symbol claims and relations not owned by an adopted
-    // symbol are discarded from the compilation input.
-  }
+  const evidenceRecords = selectEvidenceRecords(
+    records,
+    normalized.evidence,
+    projected.dispositions,
+    adoptedOwners,
+  );
 
   return result({
     requestedMode: mode.mode,
