@@ -17,10 +17,28 @@ import {
   validateRoutingAudit,
   validateRoutingAttempts,
 } from './ocr-routing-audit.mjs';
-import { validateAttemptOrder } from './routing-attempts.mjs';
+import { validateAttemptOrder, validateQuotaHistory } from './routing-attempts.mjs';
+import { parseQuotaPoolConfig } from './review-quota-pools.mjs';
 import { resolveRetryDelay } from './antigravity-host.mjs';
 
 const finalizeRoutingAudit = input => finalizeRoutingAuditCore({ resultSha256: 'a'.repeat(64), ...input });
+
+test('quota history applies the trusted recovery-probe budget', () => {
+  const expiresAt = 100_000;
+  const attempts = [
+    { event: 'attempt_completed', batch_index: 1, model: deepModel, result: 'model_reported_failure',
+      quota: { kind: 'marked', marks: 1, expires_at_ms: expiresAt, expires_in_ms: 99_000,
+        evaluated_at_ms: 1_000, recovery_probe: false } },
+    { event: 'candidate_skipped', batch_index: 2, model: deepModel, result: 'probes_exhausted',
+      quota: { kind: 'skipped', marks: 1, expires_at_ms: expiresAt, expires_in_ms: 0,
+        evaluated_at_ms: expiresAt, recovery_probe: false } },
+  ];
+  const config = maxRecoveryProbes => parseQuotaPoolConfig({
+    schema_version: '1', max_recovery_probes: maxRecoveryProbes, pools: [],
+  });
+  assert.doesNotThrow(() => validateQuotaHistory(attempts, config(0)));
+  assert.throws(() => validateQuotaHistory(attempts, config(1)), /AUDIT_EVENT_INVALID/);
+});
 
 function finalizeStoredAttemptChain({ attempts, runBinding, selectedRoute, certifiedBundle, reviewStatus }) {
   const dir = mkdtempSync(join(tmpdir(), 'ocr-stored-attempts-'));

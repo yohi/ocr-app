@@ -13,6 +13,7 @@ import {
 
 const POOL_CONFIG = {
   schema_version: '1',
+  max_recovery_probes: 1,
   pools: [
     { pool_id: 'claude', models: ['claude-opus-test-high', 'claude-sonnet-test-high'] },
     { pool_id: 'gemini', models: ['gemini-4-test-neon-high'] },
@@ -22,9 +23,8 @@ const POOL_CONFIG = {
 function createTestState({ config = POOL_CONFIG, ttlMs = 300_000, maxRecoveryProbes, nowMs } = {}) {
   const clock = { now: 1_000 };
   const state = createQuotaPoolState({
-    config,
+    config: maxRecoveryProbes === undefined ? config : { ...config, max_recovery_probes: maxRecoveryProbes },
     ttlMs,
-    ...(maxRecoveryProbes === undefined ? {} : { maxRecoveryProbes }),
     nowMs: nowMs ?? (() => clock.now),
   });
   return { state, clock };
@@ -32,6 +32,7 @@ function createTestState({ config = POOL_CONFIG, ttlMs = 300_000, maxRecoveryPro
 
 test('parseQuotaPoolConfig maps each model to its pool by exact id', () => {
   const parsed = parseQuotaPoolConfig(POOL_CONFIG);
+  assert.equal(parsed.maxRecoveryProbes, 1);
   assert.equal(parsed.modelPools.get('claude-opus-test-high'), 'claude');
   assert.equal(parsed.modelPools.get('claude-sonnet-test-high'), 'claude');
   assert.equal(parsed.modelPools.get('gemini-4-test-neon-high'), 'gemini');
@@ -54,6 +55,8 @@ test('parseQuotaPoolConfig rejects invalid pool configurations', () => {
     { schema_version: '1', pools: [{ pool_id: 'a', models: ['m1'] }, { pool_id: 'b', models: ['m1'] }] },
     { schema_version: '1', pools: [{ pool_id: 'a', models: ['../escape'] }] },
     { schema_version: '1', pools: [{ pool_id: 'a', models: [`sk-${'a'.repeat(24)}`] }] },
+    { schema_version: '1', max_recovery_probes: -1, pools: [] },
+    { schema_version: '1', max_recovery_probes: 2, pools: [] },
   ];
   for (const config of invalid) {
     assert.throws(() => parseQuotaPoolConfig(config), undefined, JSON.stringify(config) ?? 'null');
@@ -61,7 +64,8 @@ test('parseQuotaPoolConfig rejects invalid pool configurations', () => {
 });
 
 test('parseQuotaPoolConfig accepts an empty pool list', () => {
-  const parsed = parseQuotaPoolConfig({ schema_version: '1', pools: [] });
+  const parsed = parseQuotaPoolConfig({ schema_version: '1', max_recovery_probes: 0, pools: [] });
+  assert.equal(parsed.maxRecoveryProbes, 0);
   assert.equal(parsed.modelPools.size, 0);
 });
 
@@ -192,9 +196,9 @@ test('createQuotaPoolState rejects malformed options', () => {
   assert.throws(() => createQuotaPoolState({ config: POOL_CONFIG, ttlMs: -1 }));
   assert.throws(() => createQuotaPoolState({ config: POOL_CONFIG, ttlMs: MAX_POOL_TTL_MS + 1 }));
   assert.throws(() => createQuotaPoolState({ config: POOL_CONFIG, ttlMs: Number.NaN }));
+  assert.throws(() => createQuotaPoolState({ config: POOL_CONFIG, maxRecoveryProbes: 0 }));
   assert.throws(() => createQuotaPoolState({ config: POOL_CONFIG, maxRecoveryProbes: -1 }));
-  assert.throws(() => createQuotaPoolState({ config: POOL_CONFIG, maxRecoveryProbes: 6 }));
-  assert.throws(() => createQuotaPoolState({ config: POOL_CONFIG, maxRecoveryProbes: 1.5 }));
+  assert.throws(() => createQuotaPoolState({ config: { ...POOL_CONFIG, max_recovery_probes: 1.5 } }));
 });
 
 test('resolvePoolTtlMs falls back to the documented default and clamps owner values', () => {

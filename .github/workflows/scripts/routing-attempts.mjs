@@ -72,23 +72,23 @@ function validateQuotaEvent(event) {
   } else invalid();
 }
 
-function readTrustedQuotaPools() {
+function readTrustedQuotaConfig() {
   try {
     return parseQuotaPoolConfig(JSON.parse(readFileSync(
       new URL('../config/review-model-quota-pools.json', import.meta.url), 'utf8',
-    ))).modelPools;
+    )));
   } catch {
-    // Same safe model-specific fallback as the workflow on invalid config.
-    return new Map();
+    // Same safe model-specific, default-budget fallback as the workflow.
+    return { modelPools: new Map(), maxRecoveryProbes: DEFAULT_MAX_RECOVERY_PROBES };
   }
 }
 
 // The Host has already evaluated the quota gate. Verify that every skip is
 // backed by a preceding, uncleared rate-limit mark in the same trusted pool,
 // including the bounded recovery probe for an expired mark.
-function validateQuotaHistory(attempts) {
+export function validateQuotaHistory(attempts, trustedQuotaConfig = readTrustedQuotaConfig()) {
   if (!attempts.some(event => Object.hasOwn(event, 'quota'))) return false;
-  const modelPools = readTrustedQuotaPools();
+  const { modelPools, maxRecoveryProbes } = trustedQuotaConfig;
   const poolFor = model => modelPools.get(model) ?? `model:${model}`;
   const marks = new Map();
   const consumedProbes = new Set();
@@ -114,7 +114,7 @@ function validateQuotaHistory(attempts) {
       if (!matchesMark()) invalid();
       if (event.result === 'pool_unavailable') {
         if (q.evaluated_at_ms < previous.observedAt || q.evaluated_at_ms >= q.expires_at_ms) invalid();
-      } else if (DEFAULT_MAX_RECOVERY_PROBES > 0 && !consumedProbes.has(pool)) invalid();
+      } else if (maxRecoveryProbes > 0 && !consumedProbes.has(pool)) invalid();
       continue;
     }
     if (previous && event.result !== 'spawn_failed' &&
