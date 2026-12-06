@@ -130,17 +130,34 @@ async function shell(command, cwd) {
   return stdout;
 }
 
-async function buildIntegrationFixture() {
+function mockedHostChild(output) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = {
+    write: chunk => { child.input = (child.input ?? '') + chunk; },
+    once: () => {},
+    end: () => {},
+  };
+  child.kill = () => child.emit('close', null, 'SIGTERM');
+  queueMicrotask(() => {
+    child.stdout.emit('data', output);
+    child.emit('close', 0, null);
+  });
+  return child;
+}
+
+async function buildIntegrationFixture({ files = FIXTURE_FILES } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'ocr-phase-a-integration-'));
   const seed = join(root, 'origin-seed');
   const target = join(root, 'target');
   fs.mkdirSync(join(seed, 'src'), { recursive: true });
-  for (const [path, sides] of Object.entries(FIXTURE_FILES)) {
+  for (const [path, sides] of Object.entries(files)) {
     fs.writeFileSync(join(seed, path), `${sides.base}\n`);
   }
   await shell('git init -q -b master && git add -A && git commit -q -m base', seed);
   await shell('git clone -q --no-local "$PWD/origin-seed" target', root);
-  for (const [path, sides] of Object.entries(FIXTURE_FILES)) {
+  for (const [path, sides] of Object.entries(files)) {
     fs.writeFileSync(join(target, path), `${sides.head}\n`);
   }
   await shell('git commit -qam head', target);
@@ -151,17 +168,20 @@ async function buildIntegrationFixture() {
   };
 }
 
-function codegraphSandboxMock() {
+function codegraphSandboxMock({
+  files = FIXTURE_FILES,
+  spans = FIXTURE_SPANS,
+} = {}) {
   const rangeOutputFor = (side, path, name) => {
-    const [startLine, endLine] = FIXTURE_SPANS[path][name];
-    const lines = (side === 'head' ? FIXTURE_FILES[path].head : FIXTURE_FILES[path].base).split('\n');
+    const [startLine, endLine] = spans[path][name];
+    const lines = (side === 'head' ? files[path].head : files[path].base).split('\n');
     const body = lines.slice(startLine - 1, endLine)
       .map((content, index) => `${startLine + index}\t${content}`)
       .join('\n');
     return `**${name}** (function)\n**Location:** ${path}:${startLine}\n\`\`\`js\n${body}\n\`\`\`\n`;
   };
-  const inventoryFor = path => Object.keys(FIXTURE_SPANS[path])
-    .map(name => `- \`${name}\` (function) (value) — :${FIXTURE_SPANS[path][name][0]}\n`)
+  const inventoryFor = path => Object.keys(spans[path])
+    .map(name => `- \`${name}\` (function) (value) — :${spans[path][name][0]}\n`)
     .join('');
   const impactFor = (side, path, name) => JSON.stringify({
     symbol: name,
@@ -691,5 +711,381 @@ test('deferred integration gate: enabled without routing authorization declines 
       structuralContext: null,
       ...variant,
     }), error => error instanceof Error && error.message === 'PHASE_A_AUTHORIZATION_REQUIRED');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// E2E-02: an ordinary body change whose changed line carries no symbol token
+// (the repoB failure class of the previous validation). Production argument
+// construction runs end to end: real git context generation through the real
+// ocr CLI, real structural builder, real compilation and batched review; only
+// the CodeGraph sandbox protocol edge and the LLM host child are mocked. The
+// classification must degrade safely to the standalone Legacy review instead
+// of stopping the OCR review — and the Legacy result must stay free of any
+// CodeGraph evidence or relation.
+// ---------------------------------------------------------------------------
+const ORDINARY_BODY_FILES = {
+  'src/math.js': {
+    head: [
+      'export function computeTotal(value) {',
+      '  return value * 3;',
+      '}',
+    ].join('\n'),
+    base: [
+      'export function computeTotal(value) {',
+      '  return value * 2;',
+      '}',
+    ].join('\n'),
+  },
+};
+const ORDINARY_BODY_SPANS = {
+  'src/math.js': { computeTotal: [1, 3] },
+};
+
+test('E2E-02 ordinary body change without a token binding degrades to a complete Legacy review', { timeout: 90_000 }, async () => {
+  const fixture = await buildIntegrationFixture({ files: ORDINARY_BODY_FILES });
+  try {
+    const target = fixture.target;
+    const headRev = (await shell('git rev-parse HEAD', target)).trim();
+    const snapshots = await resolveReviewSnapshots({
+      baseRef: 'master',
+      commitSha: headRev,
+      cwd: target,
+    });
+    const preview = JSON.parse((await promisify(nodeExecFile)('ocr', [
+      'delegate', 'preview', '--format', 'json',
+      '--from', snapshots.baseTipSha,
+      '--to', snapshots.headSha,
+    ], { cwd: target, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })).stdout);
+    const changedFiles = await readChangedFiles({ snapshots, cwd: target });
+    const ruleDigest = createHash('sha256')
+      .update(fs.readFileSync(new URL('../config/markdown-review-rules.json', import.meta.url)))
+      .digest('hex');
+    const selection = validateBoundPreview({ preview, snapshots, changedFiles, ruleDigest });
+    assert.equal(selection.complete, true, JSON.stringify(selection));
+    assert.deepEqual(selection.reviewableFiles, [{ path: 'src/math.js', status: 'modified' }]);
+
+    const context = await buildInternalReviewContext({
+      selection,
+      snapshots,
+      changedFiles,
+      ruleDigest,
+      baseRef: 'master',
+      commitSha: snapshots.headSha,
+      rulePath: new URL('../config/markdown-review-rules.json', import.meta.url).pathname,
+      cwd: target,
+    });
+    // The changed line itself carries no symbol token: the F-003 false-negative
+    // class. Canonical records stay the authority for authorization.
+    assert.equal(context.internalContext.records.length, 2);
+    for (const record of context.internalContext.records) {
+      assert.equal(record.line, 2);
+      assert.equal(/value \* [23];/.test(record.content), true, record.content);
+      assert.equal(record.content.includes('computeTotal'), false);
+    }
+
+    const structural = await buildStructuralContext({
+      context,
+      root: target,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      isolationProbe: async () => ({ status: 'complete', stdout: '', reason: null, cleanupComplete: true }),
+      runCommand: codegraphSandboxMock({
+        files: ORDINARY_BODY_FILES,
+        spans: ORDINARY_BODY_SPANS,
+      }).runCommand,
+    });
+    assert.equal(structural.available, true, JSON.stringify(structural.statusByFile));
+    assert.deepEqual(
+      structural.evidenceRecords.filter(record => record.kind === 'symbol')
+        .map(record => [record.symbol.name, record.snapshot.side]),
+      [['computeTotal', 'head'], ['computeTotal', 'base']],
+    );
+
+    // Safe degradation (Outcome B): all symbol claims are not adoptable, no
+    // manual injection, and the review continues on the Legacy context alone.
+    const prepared = preparePhaseACompilation({
+      requestedMode: 'enabled',
+      routingMode: 'enforce',
+      routingAuthorized: true,
+      context,
+      structuralContext: structural,
+    });
+    assert.equal(prepared.actualMode, 'legacy');
+    assert.equal(prepared.downgraded, true);
+    assert.equal(prepared.reason, 'no_adoptable_structural_evidence');
+    assert.deepEqual(prepared.evidence, [], 'no CodeGraph evidence or relation may ride along');
+    assert.equal(prepared.notAdoptableEvidenceCount, 2);
+
+    // The standalone Legacy compilation and its full coverage (1.0).
+    const limits = {
+      ...resolveBatchLimits({ ANTIGRAVITY_MAX_FILES_PER_BATCH: '1' }),
+      maxPromptBytes: 60_000,
+    };
+    const prNumber = 42;
+    const compiledPlan = compileReviewBatches({
+      context,
+      evidence: prepared.evidence,
+      limits,
+      prNumber,
+    });
+    assert.equal(compiledPlan.coverage.complete, true, JSON.stringify(compiledPlan.diagnostics));
+    assert.deepEqual(compiledPlan.diagnostics, []);
+    assert.deepEqual(compiledPlan.batches.map(batch => batch.files).flat(), ['src/math.js']);
+    assert.equal(compiledPlan.batches.every(batch => batch.evidence.length === 0), true);
+    const planValidation = validateBatchPlan({
+      context,
+      batches: compiledPlan.batches,
+      evidence: prepared.evidence,
+      limits,
+      prNumber,
+    });
+    assert.equal(planValidation.complete, true, JSON.stringify(planValidation));
+
+    // Legacy review continuation through the real routing/host code.
+    const receipts = [];
+    const capturedInputs = [];
+    const fakeHostResult = JSON.stringify({
+      schema_version: '1.0',
+      mode: 'review',
+      status: 'success',
+      coverage: 1,
+      findings: [],
+      message: '',
+    });
+    const expectedBinding = {
+      workflowRunId: '123',
+      runAttempt: 1,
+      headSha: snapshots.headSha,
+      mode: 'enforce',
+      decisionLlmEnabled: false,
+    };
+    const decision = {
+      schema_version: '1',
+      effective_mode: 'enforce',
+      decision_llm_enabled: false,
+      head_sha: snapshots.headSha,
+      workflow_run_id: '123',
+      run_attempt: 1,
+      classification_status: 'unclassified_code',
+      risk_floor: 'deep',
+      reviewable_file_count: 1,
+      proposed_strategy: 'deep',
+      selected_strategy: 'deep',
+      route_source: 'deterministic_fallback',
+      decision_status: 'unavailable',
+      egress_status: 'denied',
+      observer_status: 'not_started',
+      decision_latency_ms: null,
+      decision_api_cost: null,
+      policy_version: 'v1',
+      feature_schema_version: '3',
+      decision_state_version: '1',
+      model_catalog_version: 'v1',
+    };
+    const result = await runBatchedReview({
+      context,
+      batches: compiledPlan.batches,
+      evidence: prepared.evidence,
+      prNumber,
+      limits,
+      onExecutionReceipt: receipt => receipts.push(receipt),
+      invokeBatch: async (batch, _index, { recordAttempt }) => {
+        const phaseGateResults = [];
+        const routed = await runRoutingReview({
+          env: {
+            DECISION_ROUTING_MODE: 'enforce',
+            OCR_CODEGRAPH_PHASE_A_MODE: 'enabled',
+            RUNNER_TEMP: '/tmp/run',
+          },
+          context,
+          prompt: batch.prompt,
+          phaseAAttempt: {
+            activation: null,
+            repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
+            snapshots,
+            destination: 'antigravity',
+            sourceManifestSha256: 'c'.repeat(64),
+            batchId: batch.id,
+            prompt: batch.prompt,
+            promptBytes: batch.promptBytes,
+            promptSha256: batch.promptSha256,
+          },
+          onPhaseAAttemptReceipt: recordAttempt,
+          cwd: '/tmp/review',
+          maxRetries: 0,
+          expectedBinding,
+          repoIdentity: { repo_id: 1, full_name: 'owner/repo' },
+          readRoute: async () => ({
+            selected_model_id: 'certified-primary',
+            selected_strategy: 'deep',
+            fallback_models: ['certified-fallback'],
+            reviewable_file_count: 1,
+            status: 'prepared',
+          }),
+          readDecision: async () => decision,
+          readExecutionContext: async () => ({
+            binding: expectedBinding,
+            repo_identity: { repoId: 1, fullName: 'owner/repo', headSha: snapshots.headSha },
+          }),
+          revalidateExecutionContext: async () => ({
+            certifiedBundle: {
+              catalog: {},
+              evidence: {
+                certification_refs: [],
+                cli_available_models: ['certified-primary', 'certified-fallback'],
+              },
+            },
+          }),
+          fetchCurrentAuthorization: async () => ({ registry: {}, operationalDossiers: {} }),
+          evaluateStartup: () => ({ authorized: true }),
+          resolveModels: () => ({
+            primaryModelId: 'certified-primary',
+            allowedFallbackModels: ['certified-fallback'],
+          }),
+          readInstalledCliIdentity: async () => ({
+            binarySha256: '0'.repeat(64),
+            resolvedPath: '/attested/bin/agy',
+          }),
+          trustedInputs: {
+            sourceManifestSha256: 'c'.repeat(64),
+            catalog: {
+              models: [
+                {
+                  model_id: 'certified-primary',
+                  certification_status: 'certified',
+                  capability_tier: 'deep',
+                  allowed_fallbacks: ['certified-fallback'],
+                },
+                { model_id: 'certified-fallback', certification_status: 'certified', capability_tier: 'deep' },
+              ],
+            },
+          },
+          createRecorder: async () => ({
+            onAttemptEvent: () => {},
+            runAttemptId: 'a'.repeat(32),
+            seal: () => {},
+          }),
+          runHost: options => runHost({
+            ...options,
+            authorizePhaseAAttempt: async candidate => {
+              const allowed = await options.authorizePhaseAAttempt(candidate);
+              phaseGateResults.push({ allowed, candidate });
+              return allowed;
+            },
+            spawn: () => {
+              const child = mockedHostChild(fakeHostResult);
+              capturedInputs.push(child);
+              return child;
+            },
+          }),
+        });
+        assert.equal(routed.status, 'success', JSON.stringify(routed));
+        assert.equal(phaseGateResults.length, 1);
+        assert.equal(phaseGateResults[0].allowed, true);
+        return routed;
+      },
+    });
+
+    // Legacy review continuation succeeded end to end with full coverage.
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.equal(result.coverage, 1);
+    assert.equal(validateReviewResult({
+      expectedReviewableFiles: 1,
+      expectedReviewablePaths: ['src/math.js'],
+      result,
+    }).status, 'success');
+    assert.equal(capturedInputs.length, 1, 'the legacy review still runs the real host path');
+    assert.equal(receipts.length, 1);
+    const decoded = JSON.parse(capturedInputs[0].input);
+    const dto = JSON.parse(
+      decoded.message.content.match(/<ocr_review_context>\n([\s\S]*?)\n<\/ocr_review_context>/)[1]);
+    // Legacy degradation keeps the model prompt free of CodeGraph evidence.
+    assert.deepEqual(dto.evidence, []);
+    const prompt = decoded.message.content;
+    assert.doesNotMatch(prompt, /qualifiedName|providerVersion|symbolInventory/);
+    const legacyDiffLine = prompt.includes('return value * 3;');
+    assert.equal(legacyDiffLine, true, 'the legacy diff is the review source');
+  } finally {
+    await fixture.cleanup;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// E2E-03: a verified security violation inside the structural claims stops the
+// review terminally — the production chain never reaches the LLM host.
+// ---------------------------------------------------------------------------
+test('E2E-03 tampered structural claim stops the chain terminally with zero host invocations', { timeout: 90_000 }, async () => {
+  const fixture = await buildIntegrationFixture();
+  try {
+    const target = fixture.target;
+    const headRev = (await shell('git rev-parse HEAD', target)).trim();
+    const snapshots = await resolveReviewSnapshots({
+      baseRef: 'master',
+      commitSha: headRev,
+      cwd: target,
+    });
+    const preview = JSON.parse((await promisify(nodeExecFile)('ocr', [
+      'delegate', 'preview', '--format', 'json',
+      '--from', snapshots.baseTipSha,
+      '--to', snapshots.headSha,
+    ], { cwd: target, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })).stdout);
+    const changedFiles = await readChangedFiles({ snapshots, cwd: target });
+    const ruleDigest = createHash('sha256')
+      .update(fs.readFileSync(new URL('../config/markdown-review-rules.json', import.meta.url)))
+      .digest('hex');
+    const selection = validateBoundPreview({ preview, snapshots, changedFiles, ruleDigest });
+    assert.equal(selection.complete, true, JSON.stringify(selection));
+
+    const context = await buildInternalReviewContext({
+      selection,
+      snapshots,
+      changedFiles,
+      ruleDigest,
+      baseRef: 'master',
+      commitSha: snapshots.headSha,
+      rulePath: new URL('../config/markdown-review-rules.json', import.meta.url).pathname,
+      cwd: target,
+    });
+    const structural = await buildStructuralContext({
+      context,
+      root: target,
+      imageIdentity: `sha256:${'d'.repeat(64)}`,
+      isolationProbe: async () => ({ status: 'complete', stdout: '', reason: null, cleanupComplete: true }),
+      runCommand: codegraphSandboxMock().runCommand,
+    });
+    assert.equal(structural.available, true);
+    assert.equal(structural.cleanupComplete, true);
+
+    // Simulate the evidence-channel tamper window: one claim moves its scope
+    // while everything else stays honest. The claim then lies about its place
+    // in the verified selection, which is a verified security violation.
+    const tampered = {
+      ...structural,
+      evidenceRecords: structural.evidenceRecords.map(record =>
+        record.kind === 'symbol' && record.symbol.name === 'reviewTarget'
+          ? { ...record, location: { ...record.location, path: 'src/ghost.js' } }
+          : record),
+    };
+    // Production chain order (engine.yml): prepare → compile → batch review.
+    // A security-classified claim must stop the chain at prepare before any
+    // later production step runs, giving the host zero invocations.
+    const executedSteps = [];
+    try {
+      const prepared = preparePhaseACompilation({
+        requestedMode: 'enabled',
+        routingMode: 'enforce',
+        routingAuthorized: true,
+        context,
+        structuralContext: tampered,
+      });
+      executedSteps.push('prepare', prepared.actualMode);
+    } catch (error) {
+      // engine.yml catches the terminal code at step level; nothing after
+      // prepare runs.
+      assert.equal(error.message, 'PHASE_A_EVIDENCE_SCOPE_INVALID');
+    }
+    assert.deepEqual(executedSteps, []);
+  } finally {
+    await fixture.cleanup;
   }
 });
