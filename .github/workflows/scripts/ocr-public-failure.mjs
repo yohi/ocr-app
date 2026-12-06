@@ -58,6 +58,15 @@ function fixed(value, set) {
 
 const MODEL_ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const MODEL_ATTEMPT_LINE = /^OCR_MODEL_ATTEMPT model=([A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}|unavailable) attempt=([1-9][0-9]{0,3}) phase=start$/;
+const QUOTA_POOL_EVENTS = new Set([
+  'attempt_started', 'pool_marked', 'candidate_skipped',
+  'recovery_probe', 'pool_cleared', 'pool_disabled',
+]);
+const QUOTA_POOL_REASONS = new Set([
+  'available', 'rate_limited', 'pool_unavailable', 'probes_exhausted',
+  'expired', 'recovered', 'probe_non_rate_limited', 'config_invalid',
+]);
+const QUOTA_POOL_LINE = /^OCR_QUOTA_POOL_DIAGNOSTIC event=([a-z_]+) pool=([a-z][a-z0-9_-]{0,31}|unavailable) model=([A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}|unavailable) reason=([a-z_]+) marks=([0-9]{1,4}) expires_in_ms=(na|[0-9]{1,7})$/;
 
 export function formatModelAttemptDiagnostic({ model, attempt, trustedModelIds = [] } = {}) {
   const trustedIds = trustedModelIds instanceof Set
@@ -77,6 +86,42 @@ export function parseModelAttemptDiagnostic(line) {
   const match = MODEL_ATTEMPT_LINE.exec(line);
   if (!match) return null;
   return { model: match[1], attempt: match[2], phase: 'start' };
+}
+
+export function formatQuotaPoolDiagnostic({
+  event, pool, model, reason, marks, expiresInMs,
+} = {}) {
+  if (!QUOTA_POOL_EVENTS.has(event) || !QUOTA_POOL_REASONS.has(reason)) return null;
+  const safePool = typeof pool === 'string' && /^(?:[a-z][a-z0-9_-]{0,31}|unavailable)$/.test(pool)
+    ? pool
+    : 'unavailable';
+  const safeModel = typeof model === 'string' && MODEL_ATTEMPT_ID.test(model)
+    && !isCredentialShapedModelId(model)
+    ? model
+    : 'unavailable';
+  const safeMarks = Number.isSafeInteger(marks) && marks >= 0 && marks <= 9999 ? marks : 0;
+  const safeExpiry = expiresInMs === null ? 'na'
+    : Number.isSafeInteger(expiresInMs) && expiresInMs >= 0 && expiresInMs <= 1_800_000
+      ? String(expiresInMs)
+      : 'na';
+  return `OCR_QUOTA_POOL_DIAGNOSTIC event=${event} pool=${safePool} model=${safeModel} reason=${reason} marks=${safeMarks} expires_in_ms=${safeExpiry}`;
+}
+
+export function parseQuotaPoolDiagnostic(line) {
+  if (typeof line !== 'string' || line.length > 384) return null;
+  const match = QUOTA_POOL_LINE.exec(line);
+  if (!match || !QUOTA_POOL_EVENTS.has(match[1]) || !QUOTA_POOL_REASONS.has(match[4])
+    || Number(match[5]) > 9999
+    || (match[6] !== 'na' && Number(match[6]) > 1_800_000)
+    || (match[3] !== 'unavailable' && isCredentialShapedModelId(match[3]))) return null;
+  return {
+    event: match[1],
+    pool: match[2],
+    model: match[3],
+    reason: match[4],
+    marks: match[5],
+    expiresInMs: match[6],
+  };
 }
 
 export function parseTerminalModelDiagnostic(line) {

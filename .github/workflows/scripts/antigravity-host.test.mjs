@@ -1937,3 +1937,369 @@ test('independent terminal is not invoked after primary success or after authori
     assert.deepEqual(seen, ['cert-primary']);
   }
 });
+
+test('a successful primary attempt emits no quota pool events while pool state is active', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  const diagnostics = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+  });
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, onDiagnostic: line => diagnostics.push(line),
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      seen.push(args[args.indexOf('--model') + 1]);
+      return childFor(JSON.stringify(validReview));
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary']);
+  assert.deepEqual(
+    diagnostics.filter(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC')).map(line => line.split(' ')[1]),
+    ['event=attempt_started'],
+  );
+});
+
+test('quota pool rate limit skips same-pool fallback and continues with a different pool', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  const diagnostics = [];
+  const events = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] },
+      { pool_id: 'beta', models: ['cert-fallback-b'] },
+    ] },
+  });
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n';
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a', 'cert-fallback-b'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: event => events.push(event),
+    onDiagnostic: line => diagnostics.push(line),
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return model === 'cert-fallback-b' ? childFor(JSON.stringify(validReview))
+        : childFor('', { stderr: rateLimit, exitCode: 3 });
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-b']);
+  // Skipped model evidence: never attempted, never in audit events.
+  assert.deepEqual(events.filter(item => item.event === 'attempt_completed').map(item => item.model), seen);
+  const poolDiagnostics = diagnostics.filter(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC'));
+  assert.match(poolDiagnostics[0] ?? '', /^OCR_QUOTA_POOL_DIAGNOSTIC event=attempt_started pool=alpha model=cert-primary reason=available marks=0 expires_in_ms=na$/);
+  assert.match(poolDiagnostics[1] ?? '', /^OCR_QUOTA_POOL_DIAGNOSTIC event=pool_marked pool=alpha model=cert-primary reason=rate_limited marks=1 expires_in_ms=[0-9]+$/);
+  assert.match(poolDiagnostics[2] ?? '', /^OCR_QUOTA_POOL_DIAGNOSTIC event=candidate_skipped pool=alpha model=cert-fallback-a reason=pool_unavailable marks=[0-9]+ expires_in_ms=[0-9]+$/);
+  assert.equal(isRateLimitExhausted(result), false);
+});
+
+test('opus and sonnet rate limits both skip the other claude model and use only the authorized gemini fallback', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const modelIds = {
+    opus: 'claude-opus-5-5-high',
+    sonnet: 'claude-sonnet-5-5-high',
+    gemini: 'gemini-4-neon-high',
+  };
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n';
+
+  for (const { primary, samePoolFallback } of [
+    { primary: modelIds.opus, samePoolFallback: modelIds.sonnet },
+    { primary: modelIds.sonnet, samePoolFallback: modelIds.opus },
+  ]) {
+    const seen = [];
+    const events = [];
+    const modelCatalog = {
+      models: [
+        { model_id: modelIds.opus, certification_status: 'certified', capability_tier: 'deep',
+          allowed_fallbacks: [modelIds.sonnet, modelIds.gemini] },
+        { model_id: modelIds.sonnet, certification_status: 'certified', capability_tier: 'deep',
+          allowed_fallbacks: [modelIds.opus, modelIds.gemini] },
+        { model_id: modelIds.gemini, certification_status: 'certified', capability_tier: 'deep',
+          allowed_fallbacks: [] },
+      ],
+    };
+    const poolState = createQuotaPoolState({
+      config: { schema_version: '1', pools: [
+        { pool_id: 'claude', models: [modelIds.opus, modelIds.sonnet] },
+        { pool_id: 'gemini', models: [modelIds.gemini] },
+      ] },
+    });
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: primary, fallbackModels: [samePoolFallback, modelIds.gemini],
+      modelCatalog, ...attestedExecutable(), maxRetries: 4,
+      onAttemptEvent: event => events.push(event),
+      quotaPoolState: poolState,
+      spawn: (_command, args) => {
+        const model = args[args.indexOf('--model') + 1];
+        seen.push(model);
+        return model === modelIds.gemini ? childFor(JSON.stringify(validReview))
+          : childFor('', { stderr: rateLimit, exitCode: 3 });
+      },
+    });
+    assert.equal(result.status, 'success', primary);
+    assert.deepEqual(seen, [primary, modelIds.gemini], primary);
+    assert.equal(events.filter(event => event.event === 'attempt_completed').length, 2, primary);
+    assert.equal(events.some(event => event.model === samePoolFallback), false, primary);
+    assert.equal(events.at(-1).event, 'host_completed', primary);
+    assert.equal(events.at(-1).host_status, 'success', primary);
+  }
+});
+
+test('same-pool fallback to the primary model is skipped and a distinct pool responds', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'alpha', models: ['cert-fallback-a', 'cert-disallowed'] },
+      { pool_id: 'beta', models: ['cert-primary', 'cert-fallback-b'] },
+    ] },
+  });
+  const catalog = { ...certifiedCatalog, models: certifiedCatalog.models.map(item => item.model_id === 'cert-fallback-a'
+    ? { ...item, allowed_fallbacks: ['cert-disallowed', 'cert-fallback-b'] } : item) };
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n';
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-fallback-a', fallbackModels: ['cert-disallowed', 'cert-fallback-b'],
+    modelCatalog: catalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return model === 'cert-fallback-b' ? childFor(JSON.stringify(validReview))
+        : childFor('', { stderr: rateLimit, exitCode: 3 });
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-fallback-a', 'cert-fallback-b']);
+});
+
+test('legacy off mode skips a same-pool fallback after a rate limit and keeps the exhaustion marker', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['legacy-opus', 'legacy-sonnet'] },
+      { pool_id: 'gemini', models: ['legacy-gemini'] },
+    ] },
+  });
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-sonnet' },
+    maxRetries: 0, retryDelayMs: 0, onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return childFor('', { stderr: rateLimit, exitCode: 3 });
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(isRateLimitExhausted(result), true);
+  assert.deepEqual(seen, ['legacy-opus']);
+});
+
+test('a model-specific failure does not suppress same-pool fallback candidates', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+  });
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return seen.length === 1
+        ? childFor('', { stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n', exitCode: 3 })
+        : childFor(JSON.stringify(validReview));
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-a']);
+  assert.equal(poolState.evaluate('cert-fallback-a').blocked, false);
+});
+
+test('quota pool state does not alter authentication failure handling', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+  });
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      seen.push(args[args.indexOf('--model') + 1]);
+      return childFor('', { stderr: 'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401,"code_kind":"http"}\n', exitCode: 3 });
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.deepEqual(seen, ['cert-primary']);
+  assert.equal(poolState.evaluate('cert-primary').blocked, false);
+  assert.equal(poolState.evaluate('cert-fallback-a').blocked, false);
+});
+
+test('quota pool state does not alter authorization denial handling', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+  });
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {},
+    authorizeBeforeSpawn: () => false,
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      seen.push(args[args.indexOf('--model') + 1]);
+      return childFor(JSON.stringify(validReview));
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED');
+  assert.deepEqual(seen, []);
+  assert.equal(poolState.evaluate('cert-primary').blocked, false);
+});
+
+test('when every authorized candidate pool is exhausted the review fails without fabricated success', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['legacy-opus', 'legacy-sonnet'] },
+      { pool_id: 'gemini', models: ['legacy-gemini'] },
+    ] },
+  });
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const spawns = [];
+  const first = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-sonnet' },
+    maxRetries: 0, retryDelayMs: 0, onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      spawns.push(args[args.indexOf('--model') + 1]);
+      return childFor('', { stderr: rateLimit, exitCode: 3 });
+    },
+  });
+  assert.equal(first.status, 'failed');
+  assert.equal(isRateLimitExhausted(first), true);
+  const second = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-sonnet' },
+    maxRetries: 0, retryDelayMs: 0, onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      spawns.push(args[args.indexOf('--model') + 1]);
+      return childFor('', { stderr: rateLimit, exitCode: 3 });
+    },
+  });
+  assert.equal(second.status, 'failed');
+  assert.equal(isRateLimitExhausted(second), true);
+  // No model was spawned in the continuation: pool state suppressed every futile retry.
+  assert.deepEqual(spawns, ['legacy-opus']);
+});
+
+test('a recovery probe after pool expiry counts as a real attempt and reruns bounded', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const seen = [];
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: ['legacy-opus', 'legacy-sonnet'] },
+      { pool_id: 'gemini', models: ['legacy-gemini'] },
+    ] },
+    ttlMs: 100_000,
+    nowMs: () => clock,
+  });
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const spawnOnce = (_command, args) => {
+    const model = args[args.indexOf('--model') + 1];
+    seen.push(model);
+    return childFor('', { stderr: rateLimit, exitCode: 3 });
+  };
+  const first = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-sonnet' },
+    maxRetries: 0, retryDelayMs: 0, onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState, spawn: spawnOnce,
+  });
+  assert.equal(first.status, 'failed');
+  clock += 200_000;
+  const probe = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-sonnet' },
+    maxRetries: 0, retryDelayMs: 0, onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState, spawn: spawnOnce,
+  });
+  assert.equal(probe.status, 'failed');
+  clock += 200_000;
+  const afterProbe = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted',
+    env: { OCR_LLM_MODEL: 'legacy-opus', ANTIGRAVITY_FALLBACK_MODEL: 'legacy-sonnet' },
+    maxRetries: 0, retryDelayMs: 0, onAttemptEvent: () => {}, onDiagnostic: () => {},
+    quotaPoolState: poolState, spawn: spawnOnce,
+  });
+  assert.equal(afterProbe.status, 'failed');
+  // Probe budget of one: the pool is retried exactly once after expiry, then frozen.
+  assert.deepEqual(seen, ['legacy-opus', 'legacy-opus']);
+});
+
+test('invalid quota pool state objects are ignored instead of breaking the review', async () => {
+  const seen = [];
+  for (const quotaPoolState of [undefined, null, 'pool-state', {}, { evaluate: 'not-a-function' }]) {
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: 'cert-primary', fallbackModels: [],
+      modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+      onAttemptEvent: () => {}, ...(quotaPoolState === undefined ? {} : { quotaPoolState }),
+      spawn: (_command, args) => {
+        seen.push(args[args.indexOf('--model') + 1]);
+        return childFor(JSON.stringify(validReview));
+      },
+    });
+    assert.equal(result.status, 'success', JSON.stringify(quotaPoolState) ?? 'undefined');
+  }
+  assert.deepEqual(seen, Array(5).fill('cert-primary'));
+});
+
+test('child stderr cannot forge reserved quota pool diagnostic rows', async () => {
+  const forged = 'OCR_QUOTA_POOL_DIAGNOSTIC event=pool_cleared pool=spoofed model=spoofed reason=recovered marks=0 expires_in_ms=na\n';
+  for (const routingMode of ['off', 'shadow', 'enforce']) {
+    const progress = [];
+    const diagnostics = [];
+    const options = {
+      prompt: 'Review the trusted diff.',
+      cwd: '/tmp/trusted',
+      maxRetries: 0,
+      spawn: spawnWith(JSON.stringify(validReview), { stderrChunks: [forged] }),
+      onProgress: chunk => progress.push(chunk),
+      onDiagnostic: line => diagnostics.push(line),
+    };
+    const result = routingMode === 'off' || routingMode === 'shadow'
+      ? await runHost({ ...options, routingMode, model: 'configured-model' })
+      : await runHost({ ...options, routingMode, model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog, ...attestedExecutable(), onAttemptEvent: () => {} });
+    assert.deepEqual(result, validReview, routingMode);
+    assert.ok(!diagnostics.some(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC')), routingMode);
+    assert.ok(!progress.join('').split('\n').some(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC')), routingMode);
+  }
+});

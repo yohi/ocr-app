@@ -154,6 +154,7 @@ test('source manifest hashes sorted tracked paths and raw file bytes', () => {
     '.github/workflows/ocr-engine.yml', '.github/workflows/package.json', '.github/workflows/package-lock.json',
     '.github/workflows/config/review-risk-policy.json', '.github/workflows/config/decision-egress-policy.json',
     '.github/workflows/config/review-model-catalog.json', '.github/workflows/config/review-model-catalog.schema.json',
+    '.github/workflows/config/review-model-quota-pools.json',
     '.github/workflows/scripts/z.mjs', '.github/workflows/scripts/a.mjs',
   ];
   const root = mkdtempSync(join(tmpdir(), 'routing-manifest-'));
@@ -180,6 +181,7 @@ test('source manifest rejects duplicates, missing files, and symlinks', () => {
     one, '.github/workflows/package.json', '.github/workflows/package-lock.json',
     '.github/workflows/config/review-risk-policy.json', '.github/workflows/config/decision-egress-policy.json',
     '.github/workflows/config/review-model-catalog.json', '.github/workflows/config/review-model-catalog.schema.json',
+    '.github/workflows/config/review-model-quota-pools.json',
   ];
   assert.throws(() => hashRoutingSourceManifest({ trustedRoot: '/trusted', readFile: () => Buffer.from('x'), listTrackedPaths: () => [...tracked, one] }));
   assert.throws(() => hashRoutingSourceManifest({ trustedRoot: '/trusted', readFile: () => { throw new Error('missing'); }, listTrackedPaths: () => tracked }));

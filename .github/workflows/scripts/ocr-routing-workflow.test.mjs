@@ -67,6 +67,18 @@ test('workflow supplies one variable-backed catalog pair and routing stages use 
   assert.doesNotMatch(prepare, /readTrusted\('\.github\/workflows\/config\/review-model-catalog\.json'\)/);
 });
 
+test('host creates one run-scoped quota pool state and forwards bounded diagnostics', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /OCR_QUOTA_POOL_TTL_MS:\s*\$\{\{\s*vars\.OCR_QUOTA_POOL_TTL_MS\s*\|\|\s*''\s*\}\}/);
+  assert.match(host, /review-model-quota-pools\.json/);
+  assert.match(host, /const quotaPoolConfigPath/);
+  assert.match(host, /const result = await runBatchedReview\(/);
+  assert.ok(host.indexOf('let quotaPoolState;') < host.indexOf('const result = await runBatchedReview('));
+  assert.match(host, /quotaPoolState,\s*\.\.\.attemptOptions/);
+  assert.match(host, /parseQuotaPoolDiagnostic\(line\)/);
+  assert.match(host, /!quotaPool/);
+});
+
 test('off mode retains legacy Host and skips routing steps', () => {
   assert.match(workflow, /DECISION_ROUTING_MODE/);
   assert.match(step('Run Antigravity review host'), /runRoutingReview/);
@@ -172,7 +184,7 @@ test('Host step logs the model used by every attempt', () => {
   assert.match(host, /parseModelAttemptDiagnostic, parseAgyErrorDiagnostic/);
   assert.match(host, /const modelAttempt = parseModelAttemptDiagnostic\(line\)/);
   assert.match(host, /parseTerminalModelDiagnostic/);
-  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !terminalModel\) return;/);
+  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !quotaPool && !terminalModel\) return;/);
   assert.match(host, /console\.error\(line\)/);
   assert.doesNotMatch(host, /HOST_MODEL_ATTEMPT=/);
 });
@@ -182,7 +194,7 @@ test('unapproved terminal skip records only a fixed status in the routing summar
   const finalize = step('Finalize routing audit');
   assert.match(host, /parseTerminalModelDiagnostic/);
   assert.match(host, /const terminalModel = parseTerminalModelDiagnostic\(line\)/);
-  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !terminalModel\) return;/);
+  assert.match(host, /if \(!diagnostic && !agy && !modelAttempt && !quotaPool && !terminalModel\) return;/);
   assert.match(host, /TERMINAL_MODEL_STATUS=' \+ terminalModel\.reason/);
   assert.match(finalize, /process\.env\.TERMINAL_MODEL_STATUS \?\? null/);
 });

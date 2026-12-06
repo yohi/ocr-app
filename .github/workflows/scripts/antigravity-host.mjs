@@ -3,7 +3,7 @@ import { resolve as resolvePath } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
-import { formatModelAttemptDiagnostic } from './ocr-public-failure.mjs';
+import { formatModelAttemptDiagnostic, formatQuotaPoolDiagnostic } from './ocr-public-failure.mjs';
 import { isSafeTerminalModelId } from './terminal-model-authorization.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
 import { isRateLimitExhausted, markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
@@ -90,7 +90,7 @@ function sanitizeProgress(value) {
   // Child output shares the Actions log stream with host-owned diagnostics.
   // Escape reserved prefixes so a child cannot forge an indistinguishable row.
   return sanitize(cleaned.replace(
-    /^(OCR_MODEL_ATTEMPT|ANTIGRAVITY_HOST_DIAGNOSTIC|AGY_ERROR_DIAGNOSTIC|ROUTING_AUDIT_DIAGNOSTIC)\b/gm,
+    /^(OCR_MODEL_ATTEMPT|OCR_QUOTA_POOL_DIAGNOSTIC|ANTIGRAVITY_HOST_DIAGNOSTIC|AGY_ERROR_DIAGNOSTIC|ROUTING_AUDIT_DIAGNOSTIC)\b/gm,
     '[agy-progress] $1',
   ));
 }
@@ -252,7 +252,7 @@ export function extractPayload(raw) {
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
   authorizeBeforeSpawn, authorizePhaseAAttempt = denyPhaseAAttempt, phaseAAttempt,
-  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel }) {
+  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   if (phaseAAttempt !== undefined) {
     if (mode !== REVIEW_MODE || !matchesPhaseAAttempt(phaseAAttempt, prompt)
@@ -320,6 +320,18 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         ? modelCatalog.models.map(entry => entry?.model_id)
         : [];
       if (independentTerminalModel === effectiveModel && isSafeTerminalModelId(effectiveModel)) trustedModelIds.push(effectiveModel);
+      if (quotaPoolState && quotaGate && typeof quotaPoolState.diagnosticIdentity === 'function') {
+        const identity = quotaPoolState.diagnosticIdentity(effectiveModel);
+        const event = quotaGate.recoveryProbe ? 'recovery_probe' : 'attempt_started';
+        onDiagnostic(formatQuotaPoolDiagnostic({
+          event,
+          pool: identity?.poolId,
+          model: identity?.modelId,
+          reason: quotaGate.recoveryProbe ? 'expired' : 'available',
+          marks: quotaGate.marks,
+          expiresInMs: quotaGate.expiresInMs,
+        }));
+      }
       onDiagnostic(formatModelAttemptDiagnostic({
         model: effectiveModel, attempt: attemptIndex, trustedModelIds,
       }));
@@ -513,6 +525,7 @@ async function runMode({
   phaseAAttempt,
   onPhaseAAttemptReceipt,
   decisionLlmEnabled = false,
+  quotaPoolState,
 }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   const auditId = typeof runAttemptId === 'string' && /^[a-f0-9]{32}$/i.test(runAttemptId)
@@ -575,6 +588,31 @@ async function runMode({
       return true;
     } catch {
       return false;
+    }
+  };
+  const usableQuotaPoolState = quotaPoolState
+    && typeof quotaPoolState.evaluate === 'function'
+    && typeof quotaPoolState.observeRateLimited === 'function'
+    && typeof quotaPoolState.observeSuccess === 'function'
+    && typeof quotaPoolState.observeOtherFailure === 'function'
+    && typeof quotaPoolState.diagnosticIdentity === 'function'
+    ? quotaPoolState
+    : null;
+  const emitQuotaPoolEvent = ({ event, modelId, reason, marks = 0, expiresInMs = null } = {}) => {
+    if (!usableQuotaPoolState) return;
+    try {
+      const identity = usableQuotaPoolState.diagnosticIdentity(modelId);
+      const line = formatQuotaPoolDiagnostic({
+        event,
+        pool: identity?.poolId,
+        model: identity?.modelId,
+        reason,
+        marks,
+        expiresInMs,
+      });
+      if (line) onDiagnostic(line);
+    } catch {
+      // Pool diagnostics are best-effort and must never change review outcomes.
     }
   };
 
@@ -688,6 +726,25 @@ async function runMode({
         ? markRateLimitExhausted(result)
         : result;
     };
+    let quotaGate = null;
+    if (usableQuotaPoolState) {
+      try {
+        quotaGate = usableQuotaPoolState.evaluate(currentModel);
+      } catch {
+        quotaGate = null;
+      }
+      if (quotaGate?.blocked === true) {
+        candidateRateLimited = true;
+        emitQuotaPoolEvent({
+          event: 'candidate_skipped',
+          modelId: currentModel,
+          reason: quotaGate.reason === 'probes_exhausted' ? 'probes_exhausted' : 'pool_unavailable',
+          marks: quotaGate.marks,
+          expiresInMs: quotaGate.expiresInMs,
+        });
+        continue;
+      }
+    }
     // Model approval is required before, not after, the last-resort attempt.
     if (certifiedRoute && terminalCandidateEnabled && modelIndex === models.length - 1) {
       const entry = modelCatalog?.models?.find(item => item?.model_id === currentModel);
@@ -731,6 +788,8 @@ async function runMode({
           attemptIndex: currentIndex,
           modelCatalog,
           independentTerminalModel,
+          quotaPoolState: usableQuotaPoolState,
+          quotaGate,
         });
       } catch (error) {
         childResult = { error };
@@ -784,6 +843,43 @@ async function runMode({
         || agyError?.status === 'RESOURCE_EXHAUSTED'
         || (agyError?.codeKind === 'http' && agyError?.errorCode === '429'));
       candidateRateLimited = rateLimited;
+      if (usableQuotaPoolState) {
+        try {
+          if (rateLimited) {
+            const marked = usableQuotaPoolState.observeRateLimited(currentModel);
+            emitQuotaPoolEvent({
+              event: 'pool_marked',
+              modelId: currentModel,
+              reason: 'rate_limited',
+              marks: marked.marks,
+              expiresInMs: marked.expiresInMs,
+            });
+          } else if (validatedResult?.status === 'success') {
+            const cleared = usableQuotaPoolState.observeSuccess(currentModel);
+            if (cleared.cleared) {
+              emitQuotaPoolEvent({
+                event: 'pool_cleared',
+                modelId: currentModel,
+                reason: 'recovered',
+                marks: cleared.marks,
+              });
+            }
+          } else {
+            const cleared = usableQuotaPoolState.observeOtherFailure(currentModel);
+            if (cleared.cleared) {
+              emitQuotaPoolEvent({
+                event: 'pool_cleared',
+                modelId: currentModel,
+                reason: 'probe_non_rate_limited',
+                marks: cleared.marks,
+              });
+            }
+          }
+        } catch {
+          // Pool accounting cannot authorize, fabricate, or invalidate a review.
+        }
+      }
+      allCandidatesRateLimited = allCandidatesRateLimited && rateLimited;
       if (routingMode === 'shadow' || certifiedRoute) {
         emitEvent('attempt_completed', currentIndex, normalizeAntigravityModel(currentModel), attemptResult, Date.now() - startedAt, null);
         if (certifiedRoute && auditIncomplete) return complete(candidateFailure('AUDIT_INCOMPLETE'));
@@ -806,6 +902,13 @@ async function runMode({
       }
 
       const errorMessage = childResult.error?.message ?? validationMessage ?? 'Antigravity host returned invalid output';
+      if (rateLimited && usableQuotaPoolState) {
+        if (modelIndex < models.length - 1) {
+          shouldFallback = true;
+          break;
+        }
+        return complete(candidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));
+      }
       if (isFallbackError(errorMessage)) {
         attemptResult = 'model_reported_failure';
         if (modelIndex < models.length - 1) {
@@ -837,7 +940,8 @@ async function runMode({
       continue;
     }
   }
-  return complete(failure(mode, certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : 'Antigravity host failed without a response'));
+  const exhausted = failure(mode, certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : 'Antigravity host failed without a response');
+  return complete(allCandidatesRateLimited ? markRateLimitExhausted(exhausted) : exhausted);
 }
 
 export function runHost(options) {

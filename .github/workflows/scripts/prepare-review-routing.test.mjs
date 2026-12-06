@@ -125,6 +125,7 @@ const CENTRAL_MANIFEST_PATHS = [
   '.github/workflows/ocr-engine.yml', '.github/workflows/package.json', '.github/workflows/package-lock.json',
   '.github/workflows/config/review-risk-policy.json', '.github/workflows/config/decision-egress-policy.json',
   '.github/workflows/config/review-model-catalog.json', '.github/workflows/config/review-model-catalog.schema.json',
+  '.github/workflows/config/review-model-quota-pools.json',
 ];
 function createCentralCheckout(root, registry, overrides = {}) {
   const configDir = join(root, '.github/workflows/config');
@@ -138,6 +139,7 @@ function createCentralCheckout(root, registry, overrides = {}) {
     '.github/workflows/config/decision-egress-policy.json': JSON.stringify(overrides.egressPolicy ?? egressPolicyFixture),
     '.github/workflows/config/review-model-catalog.json': JSON.stringify(overrides.catalog ?? catalogFixture),
     '.github/workflows/config/review-model-catalog.schema.json': '{}\n',
+    '.github/workflows/config/review-model-quota-pools.json': JSON.stringify({ schema_version: '1', pools: [] }),
     '.github/workflows/config/routing-authorization.json': JSON.stringify(registry),
     '.github/workflows/config/review-certification-index.json': JSON.stringify(overrides.index ?? { schema_version: '1', certifications: [], cli_inventory: {} }),
   };

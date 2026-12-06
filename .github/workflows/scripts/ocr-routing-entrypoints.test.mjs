@@ -99,6 +99,7 @@ function fixture(count = 1) {
   const hostInputs = [];
   const fakeFs = { readFileSync: file => {
     if (files.has(file)) return file === '/tmp/ocr-result.json' ? Buffer.from(files.get(file)) : files.get(file);
+    if (file.includes('review-model-quota-pools.json')) return JSON.stringify({ schema_version: '1', pools: [] });
     if (file.includes('review-model-catalog.json')) return JSON.stringify(catalog);
     if (file.includes('review-certification-index.json')) return '{}';
     if (file.includes('review-risk-policy.json')) return '{}';
@@ -181,7 +182,19 @@ function fixture(count = 1) {
       }),
     },
     'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
+      parseQuotaPoolDiagnostic: () => null,
       parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
+    'review-quota-pools.mjs': {
+      parseQuotaPoolConfig: config => config,
+      createQuotaPoolState: () => ({
+        evaluate: () => ({ blocked: false, recoveryProbe: false, reason: 'available', marks: 0, expiresInMs: null }),
+        observeRateLimited: () => ({ marks: 1, expiresInMs: 300_000 }),
+        observeSuccess: () => ({ cleared: false, marks: 0 }),
+        observeOtherFailure: () => ({ cleared: false, marks: 0 }),
+        diagnosticIdentity: () => ({ poolId: 'unavailable', modelId: 'unavailable' }),
+      }),
+      resolvePoolTtlMs: () => 300_000,
+    },
     'ocr-diff-files.mjs': { parseReviewDiff, validateDiffCoverage },
     'ocr-prompt-budget.mjs': { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES },
     'ocr-structural-context.mjs': { buildBatchEvidence },

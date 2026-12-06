@@ -470,6 +470,7 @@ jobs:
           ANTIGRAVITY_FALLBACK_MODEL: ${{ vars.ANTIGRAVITY_FALLBACK_MODEL || 'claude-opus-4-6-thinking' }}
           ANTIGRAVITY_PRINT_TIMEOUT_MS: ${{ vars.ANTIGRAVITY_PRINT_TIMEOUT_MS || '300000' }}
           ANTIGRAVITY_MAX_RETRIES: ${{ vars.ANTIGRAVITY_MAX_RETRIES || '1' }}
+          OCR_QUOTA_POOL_TTL_MS: ${{ vars.OCR_QUOTA_POOL_TTL_MS || '' }}
           OCR_MAX_PROMPT_BYTES: ${{ vars.OCR_MAX_PROMPT_BYTES || '60000' }}
           DECISION_ROUTING_MODE: ${{ env.DECISION_ROUTING_MODE }}
           DECISION_LLM_ENABLED: ${{ env.DECISION_LLM_ENABLED }}
@@ -499,9 +500,25 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseQuotaPoolDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
             const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
+            const { createQuotaPoolState, resolvePoolTtlMs } = await import('./self-repo/.github/workflows/scripts/review-quota-pools.mjs');
+            const quotaPoolConfigPath = './self-repo/.github/workflows/config/review-model-quota-pools.json';
+            let quotaPoolState;
+            let quotaPoolConfigInvalid = false;
+            try {
+              quotaPoolState = createQuotaPoolState({
+                config: JSON.parse(fs.readFileSync(quotaPoolConfigPath, 'utf8')),
+                ttlMs: resolvePoolTtlMs(process.env),
+              });
+            } catch {
+              quotaPoolConfigInvalid = true;
+              quotaPoolState = createQuotaPoolState({
+                config: { schema_version: '1', pools: [] },
+                ttlMs: resolvePoolTtlMs(process.env),
+              });
+            }
             const legacyContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             const internalContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-internal-context.json`, 'utf8'));
             const context = { internalContext, legacyContext };
@@ -653,6 +670,9 @@ jobs:
             let rateLimitExhausted = false;
             let rateLimitBatchStopped = false;
             let terminalModelSkipped = false;
+            if (quotaPoolConfigInvalid) {
+              console.error('OCR_QUOTA_POOL_DIAGNOSTIC event=pool_disabled pool=unavailable model=unavailable reason=config_invalid marks=0 expires_in_ms=na');
+            }
             const result = await runBatchedReview({
               context,
               batches: compiledPlan.batches,
@@ -673,6 +693,7 @@ jobs:
                   env: process.env,
                   context,
                   prompt: batch.prompt,
+                  quotaPoolState,
                   ...attemptOptions,
                   cwd: 'target-repo',
                   runHost: options => runHost({
@@ -715,7 +736,8 @@ jobs:
                     const agy = parseAgyErrorDiagnostic(line);
                     const modelAttempt = parseModelAttemptDiagnostic(line);
                     const terminalModel = parseTerminalModelDiagnostic(line);
-                    if (!diagnostic && !agy && !modelAttempt && !terminalModel) return;
+                    const quotaPool = parseQuotaPoolDiagnostic(line);
+                    if (!diagnostic && !agy && !modelAttempt && !quotaPool && !terminalModel) return;
                     console.error(line);
                     try {
                       if (terminalModel) {
