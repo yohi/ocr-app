@@ -32,6 +32,7 @@ function childFor(output, { stderr = '', stderrChunks = [], exitCode = 0, delayM
     child.emit('close', null, 'SIGTERM');
   };
   queueMicrotask(() => {
+    child.emit('spawn');
     setTimeout(() => {
       if (output !== undefined) child.stdout.emit('data', output);
       for (const chunk of stderrChunks) child.stderr.emit('data', chunk);
@@ -2243,6 +2244,38 @@ test('an expired recovery probe is refunded when spawn fails synchronously befor
     modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
     onAttemptEvent: () => {}, quotaPoolState: poolState,
     spawn: () => { throw new Error('spawn failed'); },
+  });
+
+  assert.equal(result.status, 'failed');
+  const retry = poolState.evaluate('cert-fallback-a');
+  assert.equal(retry.blocked, false);
+  assert.equal(retry.recoveryProbe, true);
+});
+
+test('an expired recovery probe is refunded when spawn emits an async error before launch', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] }] },
+    ttlMs: 100,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 101;
+
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: [],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    onAttemptEvent: () => {}, quotaPoolState: poolState,
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = { write: () => {}, once: () => {}, end: () => {} };
+      queueMicrotask(() => child.emit('error', new Error('spawn failed asynchronously')));
+      return child;
+    },
   });
 
   assert.equal(result.status, 'failed');

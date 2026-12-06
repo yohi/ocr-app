@@ -332,6 +332,7 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     const workspace = resolvePath(cwd);
     let timer;
     let child;
+    let childSpawned = false;
     try {
       const trustedModelIds = Array.isArray(modelCatalog?.models)
         ? modelCatalog.models.map(entry => entry?.model_id)
@@ -441,8 +442,12 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
 
     child.stdout?.on('data', onStdout);
     child.stderr?.on('data', onStderr);
+    child.once('spawn', () => {
+      childSpawned = true;
+    });
     child.once('error', error => {
       if (settled) return;
+      if (!childSpawned) cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       flushProgress();
       finish({ error, failureKind: 'spawn_failed' });
     });
