@@ -500,9 +500,8 @@ jobs:
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
             const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
-            const { compileReviewBatches, validateBatchPlan } = await import('./self-repo/.github/workflows/scripts/ocr-review-context-compiler.mjs');
             const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
-            const { preparePhaseACompilation, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
+            const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
             const legacyContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-review-context.json`, 'utf8'));
             const internalContext = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/ocr-internal-context.json`, 'utf8'));
             const context = { internalContext, legacyContext };
@@ -529,20 +528,16 @@ jobs:
                 reason: imageAvailable ? 'structural_output_missing' : (process.env.OCR_CODEGRAPH_IMAGE_REASON || 'image_unavailable'),
                 evidenceRecords: [],
               };
-            const phaseACompilation = preparePhaseACompilation({
+            const phaseAReview = preparePhaseAHostReview({
               requestedMode: process.env.OCR_CODEGRAPH_PHASE_A_MODE,
               routingMode: mode,
               routingAuthorized: process.env.ROUTING_START_AUTHORIZED === 'true',
               context,
               structuralContext: structural,
-            });
-            const evidence = phaseACompilation.evidence;
-            const compiledPlan = compileReviewBatches({
-              context,
-              evidence,
               limits,
               prNumber,
             });
+            const { phaseACompilation, evidence, compiledPlan, planValidation } = phaseAReview;
             // Full Phase A authorization breakdown: every count is measured
             // directly from the compiler diagnostics (no subtraction). The
             // legacy route contributes no evidence, so all evidence counters
@@ -576,16 +571,6 @@ jobs:
               `budget_dropped=${budgetDroppedEvidenceCount}`,
               `included_in_prompt=${includedInPromptEvidenceCount}`,
             ];
-            const planValidation = validateBatchPlan({
-              context,
-              batches: compiledPlan.batches,
-              evidence,
-              limits,
-              prNumber,
-            });
-            if (!compiledPlan.coverage.complete || !planValidation.complete) {
-              throw new Error('BATCH_PLAN_INVALID');
-            }
             const { loadReviewModelCatalogForDiagnosticsFromEnv } = await import('./self-repo/.github/workflows/scripts/review-model-catalog-metadata.mjs');
             const loadReviewModelCatalogFromEnv = routingEnabled
               ? (await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs')).loadReviewModelCatalogFromEnv

@@ -7,6 +7,10 @@ import {
   normalizeEvidence,
   projectAuthorizedEvidence,
 } from './ocr-review-evidence.mjs';
+import {
+  compileReviewBatches,
+  validateBatchPlan,
+} from './ocr-review-context-compiler.mjs';
 
 const STATUS_VALUES = new Set(['complete', 'partial', 'unavailable']);
 
@@ -211,6 +215,51 @@ export function preparePhaseACompilation({
     acceptedEvidenceCount: evidenceRecords.length,
     droppedEvidenceCount: records.length - evidenceRecords.length,
     notAdoptableEvidenceCount,
+  });
+}
+
+/**
+ * Shared workflow boundary for Phase A preparation and batch-plan validation.
+ * Errors propagate to the caller, whose workflow catch marks the review failed.
+ */
+export function preparePhaseAHostReview({
+  requestedMode,
+  routingMode,
+  routingAuthorized,
+  context,
+  structuralContext,
+  limits,
+  prNumber,
+} = {}) {
+  const phaseACompilation = preparePhaseACompilation({
+    requestedMode,
+    routingMode,
+    routingAuthorized,
+    context,
+    structuralContext,
+  });
+  const evidence = phaseACompilation.evidence;
+  const compiledPlan = compileReviewBatches({
+    context,
+    evidence,
+    limits,
+    prNumber,
+  });
+  const planValidation = validateBatchPlan({
+    context,
+    batches: compiledPlan.batches,
+    evidence,
+    limits,
+    prNumber,
+  });
+  if (!compiledPlan.coverage.complete || !planValidation.complete) {
+    throw failure('BATCH_PLAN_INVALID');
+  }
+  return Object.freeze({
+    phaseACompilation,
+    evidence,
+    compiledPlan,
+    planValidation,
   });
 }
 

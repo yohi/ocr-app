@@ -13,6 +13,7 @@ import {
   preparePhaseACompilation,
   phaseAAttemptOptions,
 } from './ocr-phase-a-workflow.mjs';
+import * as phaseAWorkflow from './ocr-phase-a-workflow.mjs';
 import {
   buildInternalReviewContext, resolveReviewSnapshots,
 } from './prepare-ocr-review-context.mjs';
@@ -77,14 +78,13 @@ test('ocr-engine.yml propagates the same authorized evidence through compilation
   assert.notEqual(hostStepEnd, -1);
   const hostStep = workflow.slice(hostStepStart, hostStepEnd);
 
-  assert.match(hostStep, /const evidence = phaseACompilation\.evidence;/);
   assert.match(
     hostStep,
-    /const compiledPlan = compileReviewBatches\(\{\s*context,\s*evidence,\s*limits,\s*prNumber,\s*\}\);/,
+    /const phaseAReview = preparePhaseAHostReview\(\{[\s\S]*?context,[\s\S]*?structuralContext: structural,[\s\S]*?limits,[\s\S]*?prNumber,[\s\S]*?\}\);/,
   );
   assert.match(
     hostStep,
-    /const planValidation = validateBatchPlan\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,\s*limits,\s*prNumber,\s*\}\);/,
+    /const \{ phaseACompilation, evidence, compiledPlan, planValidation \} = phaseAReview;/,
   );
   assert.match(
     hostStep,
@@ -374,42 +374,32 @@ test('production-equivalent offline integration: real context generation drives 
 
     // --- Phase A Compilation (real): evidence authorized from canonical
     // change records without any symbols inventory. ---
-    const prepared = preparePhaseACompilation({
-      requestedMode: 'enabled',
-      routingMode: 'enforce',
-      routingAuthorized: true,
-      context,
-      structuralContext: structural,
-    });
-    assert.equal(prepared.actualMode, 'codegraph');
-    assert.equal(prepared.acceptedEvidenceCount, 4);
-    assert.equal(prepared.droppedEvidenceCount, 0);
-    assert.equal(prepared.reason, 'none');
-
-    // --- Batch Plan Compilation + Validation (real, same evidence array — F-001). ---
     const limits = {
       ...resolveBatchLimits({ ANTIGRAVITY_MAX_FILES_PER_BATCH: '1' }),
       maxPromptBytes: 60_000,
     };
     const prNumber = 42;
-    const compiledPlan = compileReviewBatches({
+    const phaseAReview = phaseAWorkflow.preparePhaseAHostReview({
+      requestedMode: 'enabled',
+      routingMode: 'enforce',
+      routingAuthorized: true,
       context,
-      evidence: prepared.evidence,
+      structuralContext: structural,
       limits,
       prNumber,
     });
+    const { phaseACompilation, evidence, compiledPlan, planValidation } = phaseAReview;
+    assert.equal(phaseACompilation.actualMode, 'codegraph');
+    assert.equal(phaseACompilation.acceptedEvidenceCount, 4);
+    assert.equal(phaseACompilation.droppedEvidenceCount, 0);
+    assert.equal(phaseACompilation.reason, 'none');
+
+    // --- Batch Plan Compilation + Validation (real, same evidence array — F-001). ---
     assert.equal(compiledPlan.coverage.complete, true, JSON.stringify(compiledPlan.diagnostics));
     assert.equal(compiledPlan.batches.length, 2);
     assert.deepEqual(compiledPlan.batches.map(batch => batch.files[0]).sort(), [
       'src/other.js', 'src/service.js',
     ]);
-    const planValidation = validateBatchPlan({
-      context,
-      batches: compiledPlan.batches,
-      evidence: prepared.evidence,
-      limits,
-      prNumber,
-    });
     assert.equal(planValidation.complete, true, JSON.stringify(planValidation));
 
     // All four accepted evidence records were authorized (accepted 4 /
@@ -437,7 +427,7 @@ test('production-equivalent offline integration: real context generation drives 
     const result = await runBatchedReview({
       context,
       batches: compiledPlan.batches,
-      evidence: prepared.evidence,
+      evidence,
       prNumber,
       limits,
       onExecutionReceipt: receipt => receipts.push(receipt),
@@ -447,7 +437,7 @@ test('production-equivalent offline integration: real context generation drives 
           batch,
           snapshots,
           fileCount: paths.length,
-          actualMode: prepared.actualMode,
+          actualMode: phaseACompilation.actualMode,
           onAttemptReceipt: recordAttempt,
           spawn: () => {
             const child = createMockedHostChild(fakeHostResult);
@@ -540,8 +530,8 @@ test('production-equivalent offline integration: real context generation drives 
       manual_legacy_symbols_injection: false,
       structural_evidence: {
         valid_records: symbolRecords.length,
-        authorized_records: prepared.acceptedEvidenceCount,
-        dropped_records: prepared.droppedEvidenceCount,
+        authorized_records: phaseACompilation.acceptedEvidenceCount,
+        dropped_records: phaseACompilation.droppedEvidenceCount,
         included_in_prompt: true,
       },
       compilation: { status: 'success', batches: compiledPlan.batches.length },
@@ -848,25 +838,23 @@ test('E2E-03 tampered structural claim stops the chain terminally with zero host
           ? { ...record, location: { ...record.location, path: 'src/ghost.js' } }
           : record),
     };
-    // Follow the production ordering (engine.yml): prepare → compile/validate
-    // → batched host execution. A security-classified claim must reject before
-    // the downstream host callback can run.
+    // Exercise the exact orchestration entrypoint used by engine.yml. A
+    // security-classified claim must reject before the downstream host callback
+    // can run; the workflow's catch must then keep this failure terminal.
     let hostCalls = 0;
-    await assert.rejects(async () => {
-      const prepared = preparePhaseACompilation({
+    let failure;
+    try {
+      const prepared = phaseAWorkflow.preparePhaseAHostReview({
         requestedMode: 'enabled',
         routingMode: 'enforce',
         routingAuthorized: true,
         context,
         structuralContext: tampered,
-      });
-      const compiled = compileReviewBatches({
-        context,
-        evidence: prepared.evidence,
         limits: resolveBatchLimits({}),
         prNumber: 1,
       });
-      return runBatchedReview({
+      const compiled = prepared.compiledPlan;
+      return await runBatchedReview({
         context,
         batches: compiled.batches,
         evidence: prepared.evidence,
@@ -877,7 +865,10 @@ test('E2E-03 tampered structural claim stops the chain terminally with zero host
           return createSuccessfulHostResult();
         },
       });
-    }, error => error.message === 'PHASE_A_EVIDENCE_SCOPE_INVALID');
+    } catch (error) {
+      failure = error;
+    }
+    assert.equal(failure?.message, 'PHASE_A_EVIDENCE_SCOPE_INVALID');
     assert.equal(hostCalls, 0, 'terminal evidence-scope failure must precede every host call');
   } finally {
     await fixture.cleanup;

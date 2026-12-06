@@ -92,8 +92,8 @@ test('off mode retains legacy Host and skips routing steps', () => {
 test('Legacy engine consumes a validated compiler plan without Phase A evidence or authorization', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /ocr-internal-context\.json/);
-  assert.match(host, /compileReviewBatches/);
-  assert.match(host, /validateBatchPlan/);
+  assert.match(host, /preparePhaseAHostReview\(/);
+  assert.match(host, /const \{ phaseACompilation, evidence, compiledPlan, planValidation \} = phaseAReview;/);
   assert.match(host, /batches: compiledPlan\.batches/);
   assert.match(host, /prompt: batch\.prompt/);
   assert.match(host, /onAttemptReceipt: recordAttempt/);
@@ -102,6 +102,13 @@ test('Legacy engine consumes a validated compiler plan without Phase A evidence 
   assert.match(host, /\.\.\.attemptOptions/);
   assert.doesNotMatch(host, /Single-batch fallback|fallbackBatches|evidenceByBatch|buildPrompt\(/);
   assert.match(host, /REVIEW_EXECUTION_FAILED/);
+});
+
+test('the production host entrypoint keeps Phase A scope failures terminal', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /preparePhaseAHostReview\(/);
+  assert.match(host, /catch\s*\{[\s\S]*?console\.error\('REVIEW_EXECUTION_FAILED'\)[\s\S]*?process\.exitCode = 1;\s*\}/);
+  assert.doesNotMatch(host, /PHASE_A_EVIDENCE_SCOPE_INVALID[\s\S]*?actualMode:\s*'legacy'/);
 });
 
 test('CodeGraph mode defaults off, skips sandbox work when disabled, and preserves the Legacy host path', () => {
@@ -125,15 +132,14 @@ test('CodeGraph mode defaults off, skips sandbox work when disabled, and preserv
 
 test('workflow compiles only the Phase A helper projection and binds each evidence prompt to its batch', () => {
   const host = step('Run Antigravity review host');
-  assert.match(host, /preparePhaseACompilation/);
+  assert.match(host, /preparePhaseAHostReview\(/);
   assert.match(host, /requestedMode:\s*process\.env\.OCR_CODEGRAPH_PHASE_A_MODE/);
   assert.match(host, /routingMode:\s*mode/);
   assert.match(host, /routingAuthorized:\s*process\.env\.ROUTING_START_AUTHORIZED === 'true'/);
-  // F-001 wiring: the same prepared evidence array is bound once and flows
-  // through compilation, validation, and execution.
-  assert.match(host, /const evidence = phaseACompilation\.evidence;/);
-  assert.match(host, /compileReviewBatches\(\{\s*context,\s*evidence,/);
-  assert.match(host, /validateBatchPlan\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,/);
+  // The shared host-preparation entrypoint owns compilation and validation;
+  // its exact evidence array continues into batch execution.
+  assert.match(host, /const \{ phaseACompilation, evidence, compiledPlan, planValidation \} = phaseAReview;/);
+  assert.match(host, /const result = await runBatchedReview\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,/);
   assert.match(host, /phaseAAttemptOptions\(\{/);
   assert.match(host, /actualMode:\s*phaseACompilation\.actualMode/);
   assert.match(host, /\.\.\.attemptOptions/);
