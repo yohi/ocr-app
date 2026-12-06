@@ -586,6 +586,10 @@ test('production-equivalent offline integration: real context generation drives 
 test('deferred integration gate: enabled without routing authorization declines Phase A', () => {
   const cases = [
     { routingMode: 'off', routingAuthorized: true },
+    { routingMode: 'off', decisionLlmEnabled: true },
+    { routingMode: 'off', decisionLlmEnabled: true, routingPrepared: false },
+    { routingMode: 'off', decisionLlmEnabled: false, routingPrepared: true },
+    { routingMode: 'shadow', decisionLlmEnabled: true, routingPrepared: true, routingAuthorized: true },
     { routingMode: 'enforce', routingAuthorized: undefined },
     { routingMode: 'enforce', routingAuthorized: false },
   ];
