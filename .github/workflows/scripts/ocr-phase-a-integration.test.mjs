@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile as nodeExecFile } from 'node:child_process';
+import { execFile as nodeExecFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -24,6 +24,20 @@ import {
   runAuthorizedPhaseAAttempt,
   createSuccessfulHostResult,
 } from './phase-a-test-helpers.mjs';
+
+function ocrCliSkipReason(result) {
+  if (result.error?.code === 'ENOENT') return 'requires the ocr CLI on PATH';
+  return false;
+}
+
+const OCR_CLI_SKIP_REASON = ocrCliSkipReason(
+  spawnSync('ocr', ['--version'], { stdio: 'ignore' }),
+);
+
+test('missing ocr CLI is reported as an explicit integration-test skip reason', () => {
+  assert.equal(ocrCliSkipReason({ error: { code: 'ENOENT' } }), 'requires the ocr CLI on PATH');
+  assert.equal(ocrCliSkipReason({ status: 1 }), false);
+});
 
 test('ocr-engine.yml propagates the same authorized evidence through compilation, validation, and execution', () => {
   const workflow = readFileSync(new URL('../ocr-engine.yml', import.meta.url), 'utf8');
@@ -220,7 +234,7 @@ function codegraphSandboxMock({
   };
 }
 
-test('production-equivalent offline integration: real context generation drives authorized evidence to the mock host', { timeout: 90_000 }, async () => {
+test('production-equivalent offline integration: real context generation drives authorized evidence to the mock host', { timeout: 90_000, skip: OCR_CLI_SKIP_REASON }, async () => {
   const rulesPath = new URL('../config/markdown-review-rules.json', import.meta.url);
   const rulePath = rulesPath.pathname ?? rulesPath.href.replace('file://', '');
   const contextGenerationCalls = [];
@@ -593,7 +607,7 @@ const ORDINARY_BODY_SPANS = {
   'src/math.js': { computeTotal: [1, 3] },
 };
 
-test('E2E-02 ordinary body change without a token binding degrades to a complete Legacy review', { timeout: 90_000 }, async () => {
+test('E2E-02 ordinary body change without a token binding degrades to a complete Legacy review', { timeout: 90_000, skip: OCR_CLI_SKIP_REASON }, async () => {
   const fixture = await buildIntegrationFixture({ files: ORDINARY_BODY_FILES });
   try {
     const target = fixture.target;
@@ -751,7 +765,7 @@ test('E2E-02 ordinary body change without a token binding degrades to a complete
 // E2E-03: a verified security violation inside the structural claims stops the
 // review terminally — the production chain never reaches the LLM host.
 // ---------------------------------------------------------------------------
-test('E2E-03 tampered structural claim stops the chain terminally with zero host invocations', { timeout: 90_000 }, async () => {
+test('E2E-03 tampered structural claim stops the chain terminally with zero host invocations', { timeout: 90_000, skip: OCR_CLI_SKIP_REASON }, async () => {
   const fixture = await buildIntegrationFixture();
   try {
     const target = fixture.target;
