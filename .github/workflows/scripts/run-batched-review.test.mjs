@@ -716,22 +716,7 @@ test('quota pool state does not leak between independent review executions', asy
 test('a failed recovery probe stays consumed across later batches', async () => {
   const { runHost } = await import('./antigravity-host.mjs');
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
-  const attested = {
-    executablePath: '/attested/agy',
-    executableIdentity: { resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) },
-    targetRoot: '/tmp/trusted',
-    readCliIdentity: () => ({ resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) }),
-  };
-  const catalog = {
-    schema_version: '1',
-    catalog_version: '1.0.0',
-    models: [
-      { model_id: 'claude-opus-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: ['claude-sonnet-x', 'gemini-neon-x'] },
-      { model_id: 'claude-sonnet-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
-      { model_id: 'gemini-neon-x', capability_tier: 'deep', certification_status: 'certified', allowed_fallbacks: [] },
-    ],
-    strategies: { deep: { preferred_model_id: 'claude-opus-x' }, fast: { preferred_model_id: 'gemini-neon-x' } },
-  };
+  const { attested, batches, catalog, context } = certifiedQuotaBatchFixture(2);
   let now = 1_000;
   const poolState = createQuotaPoolState({
     config: { schema_version: '1', pools: [
@@ -744,7 +729,6 @@ test('a failed recovery probe stays consumed across later batches', async () => 
   poolState.observeRateLimited('claude-opus-x');
   now = 1_100;
 
-  const { context, batches } = compiledFixture(['src/first.js', 'src/second.js']);
   const seen = [];
   const diagnostics = [];
   const receipts = [];
