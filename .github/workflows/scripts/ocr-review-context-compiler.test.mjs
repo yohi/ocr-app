@@ -190,6 +190,17 @@ test('benchmark compiler accepts only evidence bound to a complete fixture manif
   assert.equal(result.batches[0].evidence[0].symbol.name, 'benchmarkSymbol');
   assert.match(result.batches[0].prompt, /benchmarkSymbol/);
   assert.doesNotMatch(result.batches[0].prompt, /sourceTreeDigest|manifestDigest|fixtureId/);
+  const duplicateResult = compile({
+    context,
+    evidence: [...evidence, ...evidence],
+    benchmarkBinding: binding,
+    prNumber: 1,
+  });
+  assert.deepEqual(duplicateResult.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: 1 },
+    { code: 'EVIDENCE_DEDUPLICATED', count: 1 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 1 },
+  ]);
 
   const realPath = compiler.compileReviewBatches({ context, evidence, prNumber: 1 });
   assert.equal(realPath.coverage.complete, true);
@@ -690,6 +701,10 @@ test('offline synthetic evidence is reduced to the approved model projection', {
     certainty: 'observed',
   }]);
   assert.doesNotMatch(JSON.stringify(result.batches[0].dto), /providerVersion|qualifiedName|relations|blobId|source/);
+  assert.deepEqual(result.diagnostics, [
+    { code: 'EVIDENCE_AUTHORIZED', count: 1 },
+    { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 1 },
+  ]);
 });
 
 test('production compiler and DTO builder reject the offline fixture without the offline entrypoint', {
@@ -887,7 +902,7 @@ test('compiler diagnostics measure prompt inclusion and deduplication of authori
   });
   assert.equal(result.coverage.complete, true);
   assert.deepEqual(result.diagnostics, [
-    { code: 'EVIDENCE_AUTHORIZED', count: 4 },
+    { code: 'EVIDENCE_AUTHORIZED', count: 2 },
     { code: 'EVIDENCE_DEDUPLICATED', count: 2 },
     { code: 'EVIDENCE_INCLUDED_IN_PROMPT', count: 2 },
   ]);

@@ -297,7 +297,7 @@ function normalizeEvidenceInput(evidence, {
       .filter(item => item === null || item === undefined).length;
     const safeProjection = normalizeProjectedEvidenceInput(projectedSymbols.filter(Boolean));
     const projectedSymbolCount = symbolItems.length;
-    const authorizedCount = projectedSymbols.filter(Boolean).length;
+    const authorizedCount = safeProjection.evidence.length;
     return {
       evidence: safeProjection.evidence,
       dropped: normalized.evidence.length - projectedSymbolCount +
@@ -321,7 +321,7 @@ function normalizeEvidenceInput(evidence, {
         dropped: safeProjection.nonProjectable + safeProjection.deduplicated,
         classification: {
           provided: evidence.length,
-          authorized: offline.evidence.length,
+          authorized: safeProjection.evidence.length,
           notAdoptable: 0,
           securityDenied: 0,
           nonProjectable: safeProjection.nonProjectable,
@@ -374,7 +374,7 @@ function normalizeEvidenceInput(evidence, {
       projected.denied.length + safeProjection.dropped,
     classification: {
       provided: evidence.length,
-      authorized: projected.evidence.length,
+      authorized: safeProjection.evidence.length,
       notAdoptable: projected.dispositions
         .filter(disposition => disposition === 'NOT_ADOPTABLE').length,
       securityDenied: projected.dispositions
