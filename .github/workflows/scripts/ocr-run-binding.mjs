@@ -42,3 +42,27 @@ export function assertSerializedRunBindingMatches(expected, record) {
   const expectedDecisionFlag = expected.decisionLlmEnabled ?? false;
   if (!record || typeof record !== 'object' || record.workflow_run_id !== expected.workflowRunId || record.run_attempt !== expected.runAttempt || record.head_sha !== expected.headSha || (Object.hasOwn(record, 'effective_mode') && record.effective_mode !== expected.mode) || (expectedDecisionFlag && !Object.hasOwn(record, 'decision_llm_enabled')) || (Object.hasOwn(record, 'decision_llm_enabled') && (typeof record.decision_llm_enabled !== 'boolean' || record.decision_llm_enabled !== expectedDecisionFlag))) fail(RUN_BINDING_MISMATCH);
 }
+
+// Host-produced control-plane evidence, never derived from attempt events.
+export function assertReviewConcurrency(binding, concurrency) {
+  assertRunBindingValid(binding);
+  if (![1, 2, 3].includes(concurrency) ||
+      (concurrency !== 1 && binding.mode !== 'enforce' &&
+        !(binding.mode === 'off' && binding.decisionLlmEnabled === true))) fail(RUN_BINDING_INVALID);
+}
+
+export function serializeReviewExecutionBinding(binding, effectiveConcurrency) {
+  assertReviewConcurrency(binding, effectiveConcurrency);
+  return JSON.stringify({ schema_version: '1', binding, effective_concurrency: effectiveConcurrency });
+}
+
+export function readReviewExecutionConcurrency(serialized, expectedBinding) {
+  let record;
+  try { record = JSON.parse(serialized); } catch { fail(RUN_BINDING_INVALID); }
+  if (!record || typeof record !== 'object' || Array.isArray(record) ||
+      Object.keys(record).length !== 3 || record.schema_version !== '1' ||
+      !Object.hasOwn(record, 'binding') || !Object.hasOwn(record, 'effective_concurrency')) fail(RUN_BINDING_INVALID);
+  assertReviewConcurrency(record.binding, record.effective_concurrency);
+  assertRunBindingEquals(expectedBinding, record.binding);
+  return record.effective_concurrency;
+}

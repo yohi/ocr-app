@@ -885,3 +885,153 @@ test('HEAD validation failure before a batch prevents any invocation and cannot 
   assert.equal(result.message, 'HEAD_VALIDATION_FAILED');
   assert.deepEqual(receipts.map(value => value.status), ['unexecuted', 'unexecuted']);
 });
+
+test('bounded workers overlap three batches and merge results in original plan order', async () => {
+  const { context, batches } = compiledFixture(Array.from({ length: 7 }, (_, index) => `src/parallel-${index}.js`));
+  const receipts = [], pending = [];
+  let active = 0, peak = 0;
+  const run = runBatchedReview({ context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    onExecutionReceipt: value => receipts.push(value),
+    invokeBatch: (batch, index, { recordAttempt, workerIndex }) => new Promise(resolve => {
+      active++; peak = Math.max(peak, active);
+      pending.push({ index, workerIndex, finish: () => {
+        active--;
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'success' });
+        resolve({ status: 'success', coverage: 1, findings: [{ path: batch.files[0], line: 1, message: 'm' }], message: '' });
+      } });
+    }),
+  });
+  const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  await tick();
+  assert.equal(pending.length, 3);
+  assert.equal(new Set(pending.map(value => value.workerIndex)).size, 3);
+  pending.splice(1, 1)[0].finish();
+  await tick();
+  assert.equal(pending.length, 3);
+  while (pending.length) { pending.pop().finish(); await tick(); }
+  const result = await run;
+  assert.equal(peak, 3);
+  assert.equal(result.status, 'success');
+  assert.equal(receipts.length, 7);
+  assert.deepEqual(result.findings.map(value => value.path), batches.map(batch => batch.files[0]));
+});
+
+test('parallel rate-limit stop joins in-flight work without starting more batches', async () => {
+  const { context, batches } = compiledFixture(Array.from({ length: 6 }, (_, index) => `src/quota-${index}.js`));
+  const pending = [], receipts = [];
+  const run = runBatchedReview({ context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    onExecutionReceipt: value => receipts.push(value),
+    invokeBatch: (_batch, index, { recordAttempt }) => new Promise(resolve => {
+      pending.push({ index, finish: () => {
+        const limited = index === 0;
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: limited ? 'failed' : 'success' });
+        const value = { status: limited ? 'failed' : 'success', coverage: limited ? 0 : 1, findings: [], message: '' };
+        resolve(limited ? markRateLimitExhausted(value) : value);
+      } });
+    }),
+  });
+  const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  await tick();
+  assert.equal(pending.length, 3);
+  let completed = false;
+  void run.then(() => { completed = true; });
+  pending[0].finish();
+  await tick();
+  assert.equal(completed, false);
+  assert.equal(pending.length, 3);
+  pending[1].finish();
+  await tick();
+  assert.equal(completed, false);
+  pending[2].finish();
+  const result = await run;
+  assert.equal(pending.length, 3);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.coverage, 0);
+  assert.equal(receipts.filter(value => value.status === 'unexecuted').length, 3);
+  assert.equal(receipts.filter(value => value.status === 'failed').length, 1);
+  assert.deepEqual(receipts.filter(value => value.status === 'success').map(value => value.batchId).sort(),
+    [batches[1].id, batches[2].id].sort());
+});
+
+test('parallel certified Hosts share quota and preserve an interleaved valid attempt stream', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { createParallelQuotaPoolState, parseQuotaPoolConfig } = await import('./review-quota-pools.mjs');
+  const { validateParallelQuotaHistory, validateAttemptOrder, validateRoutingAttempts } = await import('./routing-attempts.mjs');
+  const { attested, context, batches } = certifiedQuotaBatchFixture(7);
+  const primary = 'claude-opus-5-5-high', samePool = 'claude-sonnet-5-5-high', fallback = 'gemini-4-argon-high';
+  const config = { schema_version: '1', max_recovery_probes: 1, pools: [
+    { pool_id: 'claude', models: [primary, samePool] },
+    { pool_id: 'gemini', models: [fallback] },
+  ] };
+  const catalog = { models: [
+    { model_id: primary, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [samePool, fallback] },
+    { model_id: samePool, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [] },
+    { model_id: fallback, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [] },
+  ] };
+  const poolState = createParallelQuotaPoolState({ config });
+  const journal = [], spawns = [];
+  let active = 0, peak = 0;
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const good = { schema_version: '1.0', mode: 'review', status: 'success', coverage: 1, findings: [], message: '' };
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    invokeBatch: (batch, index, { recordAttempt }) => runHost({
+      prompt: batch.prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: primary, fallbackModels: [samePool, fallback], modelCatalog: catalog,
+      ...attested, maxRetries: 0, runAttemptId: (index + 1).toString(16).repeat(32),
+      quotaPoolState: poolState, onAttemptReceipt: recordAttempt, onDiagnostic: () => {},
+      onAttemptEvent: event => journal.push({ ...event, batch_index: index + 1, append_sequence: journal.length + 1 }),
+      spawn: (_command, args) => {
+        const model = args[args.indexOf('--model') + 1];
+        spawns.push(model);
+        if (model !== fallback) return childFor('', { stderr: rateLimit, exitCode: 3 });
+        active++; peak = Math.max(peak, active);
+        const child = childFor(JSON.stringify(good), { delayMs: 10 });
+        child.once('close', () => { active--; });
+        return child;
+      },
+    }),
+  });
+  assert.equal(result.status, 'success');
+  assert.equal(result.coverage, 1);
+  assert.equal(peak, 3);
+  assert.equal(spawns.filter(model => model === primary).length, 1);
+  assert.equal(spawns.filter(model => model === samePool).length, 0);
+  assert.equal(spawns.filter(model => model === fallback).length, 7);
+  assert.equal(validateParallelQuotaHistory(journal, parseQuotaPoolConfig(config), 3), true);
+  assert.equal(validateAttemptOrder(journal, null, false).completed.length, 8);
+  const route = { selected_model_id: primary, fallback_models: [samePool, fallback], selected_strategy: 'deep', effective_mode: 'enforce' };
+  const verified = validateRoutingAttempts({ attempts: journal, selectedRoute: route, expectedConcurrency: 3,
+    certifiedBundle: { catalog, evidence: { cli_available_models: [primary, samePool, fallback] } } });
+  assert.equal(verified.successModel, fallback);
+  const reordered = journal.map(value => ({ ...value })).sort((left, right) => left.batch_index - right.batch_index);
+  assert.throws(() => validateParallelQuotaHistory(reordered, parseQuotaPoolConfig(config), 3), /AUDIT_EVENT_INVALID/);
+});
+
+test('parallel scheduler stops new parents and joins active workers on unresolved process termination', async () => {
+  const { context, batches } = compiledFixture(Array.from({ length: 6 }, (_, index) => `src/process-${index}.js`));
+  const pending = [], receipts = [];
+  let halted = false;
+  const run = runBatchedReview({ context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    isExecutionStopped: () => halted,
+    onExecutionReceipt: value => receipts.push(value),
+    invokeBatch: (_batch, index, { recordAttempt }) => new Promise(resolve => {
+      pending.push(() => {
+        if (index === 0) halted = true;
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: index === 0 ? 'failed' : 'success' });
+        resolve({ status: index === 0 ? 'failed' : 'success', coverage: index === 0 ? 0 : 1, findings: [], message: '' });
+      });
+    }),
+  });
+  const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  await tick();
+  assert.equal(pending.length, 3);
+  pending[0]();
+  await tick();
+  pending[1](); pending[2]();
+  const result = await run;
+  assert.equal(pending.length, 3);
+  assert.equal(result.message, 'AUDIT_INCOMPLETE');
+  assert.equal(result.coverage, 0);
+  assert.equal(receipts.filter(value => value.status === 'unexecuted').length, 3);
+});

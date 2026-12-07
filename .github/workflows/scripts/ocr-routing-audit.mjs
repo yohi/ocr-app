@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals } from './ocr-run-binding.mjs';
-import { validateAttemptEvent, validateAttemptOrder, validateRoutingAttempts } from './routing-attempts.mjs';
+import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals, assertReviewConcurrency } from './ocr-run-binding.mjs';
+import { validateAttemptEvent, validateAttemptOrder, validateRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
 import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
-export { validateRoutingAttempts } from './routing-attempts.mjs';
+export { validateRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
 
 const RANK = Object.freeze({ fast: 0, deep: 1 });
 const CLASSIFICATIONS = ['allowlisted_docs_only', 'allowlisted_low_risk_code', 'high_risk_metadata', 'unclassified_code', 'unclassified_other', 'incomplete'];
@@ -178,7 +178,7 @@ export function writeRoutingDecision({ runTemp, record, mkdirSync = fs.mkdirSync
   writtenDecisionPaths.add(path);
 }
 
-export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, independentTerminal = null, runAttemptId, runAttempt, batchIndex, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
+export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, independentTerminal = null, runAttemptId, runAttempt, batchIndex, nextAppendSequence, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
   const appliedRoute = mode === 'enforce' || (mode === 'off' && decisionLlmEnabled === true);
   if (!['shadow','enforce'].includes(mode) && !appliedRoute) throw new Error('AUDIT_MODE_INVALID');
   if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) throw new Error('AUDIT_EVENT_INVALID: runAttempt must be a positive safe integer');
@@ -194,8 +194,14 @@ export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = fals
   function onAttemptEvent(event) {
     if (sealed) { markUnavailable('AUDIT_EVENT_INVALID'); return; }
     try {
-      const stamped = Number.isSafeInteger(batchIndex) && batchIndex > 0 && batchIndex <= 100
+      if (Object.hasOwn(event ?? {}, 'append_sequence')) throw new Error('AUDIT_EVENT_INVALID');
+      let stamped = Number.isSafeInteger(batchIndex) && batchIndex > 0 && batchIndex <= 100
         ? { ...event, batch_index: batchIndex } : event;
+      if (event?.quota_protocol === 'parallel-v1') {
+        if (typeof nextAppendSequence !== 'function') throw new Error('AUDIT_EVENT_INVALID');
+        // One synchronous counter shared by all recorders in this Host run.
+        stamped = { ...stamped, append_sequence: nextAppendSequence() };
+      }
       validateAttemptEvent(stamped, boundRunAttemptId, catalog, appliedRoute,
         mode === 'off' && decisionLlmEnabled ? independentTerminal : null);
       appendFileSync(path, `${JSON.stringify(stamped)}\n`, { mode: 0o600, flag: 'a' });
@@ -215,9 +221,11 @@ export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = fals
 }
 
 export function finalizeRoutingAudit(input) {
-  const allowedKeys = ['decision','attempts','reviewResult','validation','headCheck','runBinding','policy','catalog','selectedRoute','certifiedBundle','runTemp','resultSha256','fs'];
+  const allowedKeys = ['decision','attempts','reviewResult','validation','headCheck','runBinding','policy','catalog','selectedRoute','certifiedBundle','runTemp','resultSha256','fs','expectedConcurrency'];
   if (!ownRecord(input) || Reflect.ownKeys(input).some(key => typeof key !== 'string' || !allowedKeys.includes(key))) throw new Error('AUDIT_EVENT_INVALID');
-  const { decision, attempts, reviewResult, validation, headCheck, runBinding, policy, catalog = policy?.catalog, selectedRoute, certifiedBundle, runTemp, resultSha256, fs: fileSystem = fs } = input;
+  const { decision, attempts, reviewResult, validation, headCheck, runBinding, policy, catalog = policy?.catalog, selectedRoute, certifiedBundle, runTemp, resultSha256, fs: fileSystem = fs, expectedConcurrency = 1 } = input;
+  assertReviewConcurrency(runBinding, expectedConcurrency);
+  assertAuditProtocol(attempts, expectedConcurrency);
   validateRoutingDecisionRecord(decision); assertRunBindingValid(runBinding); assertSerializedRunBindingMatches(runBinding, decision);
   assertRunBindingEquals(runBinding, { workflowRunId: decision.workflow_run_id, runAttempt: decision.run_attempt,
     headSha: decision.head_sha, mode: decision.effective_mode, decisionLlmEnabled: decision.decision_llm_enabled });
@@ -235,7 +243,7 @@ export function finalizeRoutingAudit(input) {
       chain = lines.map(line => JSON.parse(line));
       if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
     } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
-    validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle });
+    validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle, expectedConcurrency });
     if (validatedAttempts.independentTerminal && (certifiedBundle.terminalAuthorization.repo_id !== (policy?.repoId ?? policy?.repo_id) ||
         certifiedBundle.terminalAuthorization.repo !== (policy?.repo ?? policy?.repoName))) throw new Error('AUDIT_EVENT_INVALID');
   }

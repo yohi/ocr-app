@@ -4,9 +4,10 @@ import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, test } from 'node:test';
-import { createRoutingDecisionRecord, createRoutingLogSummary, finalizeRoutingAudit as finalizeRoutingAuditCore, validateRoutingAudit, validateRoutingDecisionRecord, verifyValidatedResultEvidence } from './ocr-routing-audit.mjs';
+import { createRoutingDecisionRecord, createRoutingLogSummary, finalizeRoutingAudit as finalizeRoutingAuditCore, validateRoutingAudit, validateRoutingDecisionRecord, verifyValidatedResultEvidence, validateRoutingAttempts, assertAuditProtocol } from './ocr-routing-audit.mjs';
 import { publishRoutingReview } from './publish-routing-review.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
+import { serializeReviewExecutionBinding, readReviewExecutionConcurrency } from './ocr-run-binding.mjs';
 import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
@@ -120,6 +121,7 @@ function fixture(count = 1) {
   const env = { RUNNER_TEMP: '/run', GITHUB_OUTPUT: '/out', GITHUB_ENV: '/env', DECISION_ROUTING_MODE: 'enforce', COMMIT_SHA: binding.headSha,
     GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_REPOSITORY: 'central/repo',
     TARGET_REPO: 'owner/repo', PR_NUMBER: '1', GITHUB_TOKEN: 'target-test', CENTRAL_GITHUB_TOKEN: 'central-test',
+    REVIEW_EXECUTION_BINDING: serializeReviewExecutionBinding(binding, 1),
     OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalog),
     OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalog),
     VALIDATION_STATUS: 'passed', HEAD_STATUS: 'passed', DELIVERY_OUTCOME: 'success', ARTIFACT_ID: 'artifact', CHECK_RUN_ID: '1',
@@ -162,7 +164,7 @@ function fixture(count = 1) {
       ? args.includes('--jq') ? '7' : JSON.stringify({ id: 7, full_name: args[1].slice(6) }) : '' },
     'prepare-review-routing.mjs': { createRunBindingFromEnv: () => binding, readSelectedReviewRoute: () => selected },
     'ocr-run-binding.mjs': { createRunBindingFromEnv: env => ({ ...binding, mode: env.DECISION_ROUTING_MODE,
-      decisionLlmEnabled: env.DECISION_LLM_ENABLED === 'true' }) },
+      decisionLlmEnabled: env.DECISION_LLM_ENABLED === 'true' }), serializeReviewExecutionBinding, readReviewExecutionConcurrency },
     'routing-authorization.mjs': { fetchCurrentRoutingAuthorization: authority, hashRoutingSourceManifest: () => `sha256:${'d'.repeat(64)}` },
     'routing-execution-context.mjs': { readRoutingExecutionContext: () => ({}), revalidateRoutingExecutionContext: revalidate },
     'load-review-certification.mjs': { createRoutingEvidenceReader: () => () => Buffer.from('evidence'),
@@ -226,12 +228,13 @@ function fixture(count = 1) {
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,
       createAttemptRecorder: () => ({ seal() {} }),
       writeRoutingAudit: ({ record }) => files.set('/run/ocr-routing/final.json', JSON.stringify(record)),
-      validateRoutingDecisionRecord, validateRoutingAudit },
+      validateRoutingDecisionRecord, validateRoutingAudit, validateRoutingAttempts, assertAuditProtocol },
     'ocr-review-context-compiler.mjs': {
       compileReviewBatches: () => ({ batches: [batch], coverage: { complete: true }, diagnostics: [] }),
       validateBatchPlan: () => ({ complete: true }),
     },
     'run-batched-review.mjs': {
+      resolveReviewConcurrency: () => 1,
       runBatchedReview: async ({ batches, invokeBatch, onExecutionReceipt, writeResult }) => {
         let result;
         for (let index = 0; index < batches.length; index += 1) {
@@ -879,4 +882,84 @@ test('Host step handles bounded AGY_ERROR diagnostics without publishing raw std
   assert.match(host, /parseAgyErrorDiagnostic/);
   assert.match(host, /HOST_AGY_DIAGNOSTIC/);
   assert.match(host, /GITHUB_ENV/);
+});
+
+function parallelAuditJournal(peak) {
+  let timestamp = Date.parse('2026-12-07T00:00:00.000Z');
+  const events = [];
+  const emit = (batch, kind) => {
+    const start = kind === 'attempt_started', end = kind === 'host_completed';
+    const observedAt = ++timestamp;
+    events.push({ ...event(), run_attempt_id: batch.toString(16).repeat(32),
+      batch_index: batch, quota_protocol: 'parallel-v1', append_sequence: events.length + 1, event: kind,
+      timestamp: new Date(observedAt).toISOString(), attempt_index: end ? null : 1,
+      model: end ? null : 'primary', result: start || end ? null : 'host_validated_success',
+      duration_ms: start || end ? null : 1, host_status: end ? 'success' : null,
+      ...(start ? { quota: { kind: 'admitted', marks: 0, expires_at_ms: null, expires_in_ms: null,
+        evaluated_at_ms: observedAt, recovery_probe: false } } : {}) });
+  };
+  const finish = batch => { emit(batch, 'attempt_completed'); emit(batch, 'host_completed'); };
+  emit(1, 'attempt_started'); finish(1);
+  for (let batch = 2; batch <= peak + 1; batch++) emit(batch, 'attempt_started');
+  finish(2);
+  emit(peak + 2, 'attempt_started');
+  for (let batch = 3; batch <= peak + 2; batch++) finish(batch);
+  return events;
+}
+
+test('trusted execution binding enforces exact protocol and actual concurrency', () => {
+  const route = { selected_model_id: 'primary', fallback_models: [], selected_strategy: 'deep', effective_mode: 'enforce' };
+  const validate = (journal, expectedConcurrency) => validateRoutingAttempts({
+    attempts: journal, selectedRoute: route, certifiedBundle: bundle, expectedConcurrency });
+  assert.equal(validate(attempts, 1).successModel, 'primary');
+  for (const concurrency of [2, 3]) {
+    const journal = parallelAuditJournal(concurrency);
+    assert.equal(validate(journal, concurrency).successModel, 'primary');
+    assert.throws(() => validate(parallelAuditJournal(concurrency + 1), concurrency), /AUDIT_EVENT_INVALID/);
+    assert.throws(() => validate(journal, 1), /AUDIT_EVENT_INVALID/);
+    assert.throws(() => validate(journal.map(({ quota_protocol, quota, append_sequence, ...rest }) => rest), concurrency), /AUDIT_EVENT_INVALID/);
+    for (const key of ['quota_protocol', 'quota']) {
+      const partial = structuredClone(journal);
+      delete partial[0][key];
+      assert.throws(() => validate(partial, concurrency), /AUDIT_EVENT_INVALID/);
+    }
+    assert.throws(() => validate(journal.map(({ quota, ...rest }) => rest), concurrency), /AUDIT_EVENT_INVALID/);
+    assert.throws(() => validate(journal.map(value => ({ ...value, quota_protocol: 'unknown' })), concurrency), /AUDIT_EVENT_INVALID/);
+    assert.equal(readReviewExecutionConcurrency(serializeReviewExecutionBinding(binding, concurrency), binding), concurrency);
+  }
+  for (const invalid of [undefined, '', '{}', serializeReviewExecutionBinding(binding, 2).replace('"effective_concurrency":2', '"effective_concurrency":4'), serializeReviewExecutionBinding({ ...binding, runAttempt: 2 }, 2)]) {
+    assert.throws(() => readReviewExecutionConcurrency(invalid, binding), /RUN_BINDING_/);
+  }
+  assert.throws(() => serializeReviewExecutionBinding({ ...binding, mode: 'shadow' }, 2), /RUN_BINDING_INVALID/);
+});
+
+test('production finalization and upload reauthorization require the same trusted parallel execution binding', async () => {
+  for (const concurrency of [2, 3]) {
+    const value = fixture();
+    const journal = parallelAuditJournal(concurrency);
+    const store = records => value.files.set('/run/ocr-routing/attempts.ndjson', records.map(JSON.stringify).join('\n') + '\n');
+    const env = { ...value.env, REVIEW_EXECUTION_BINDING: serializeReviewExecutionBinding(binding, concurrency) };
+    store(journal);
+    const finalized = await execute('Finalize routing audit', value.imports, env);
+    assert.equal(finalized.exitCode, 0, finalized.logs.join('\n'));
+    value.outputs.length = 0;
+    assert.equal((await execute('Reauthorize routing audit upload', value.imports, env)).exitCode, 0);
+    assert.ok(value.outputs.includes('AUTHORIZED=true\n'));
+    const noProtocol = journal.map(({ quota_protocol, quota, append_sequence, ...rest }) => rest);
+    for (const invalid of [noProtocol, parallelAuditJournal(concurrency + 1), journal.map((item, i) => i === 0 ? { ...item, quota: undefined } : item)]) {
+      store(invalid);
+      assert.equal((await execute('Finalize routing audit', value.imports, env)).exitCode, 1);
+      value.outputs.length = 0;
+      assert.equal((await execute('Reauthorize routing audit upload', value.imports, env)).exitCode, 1);
+      assert.ok(value.outputs.includes('AUTHORIZED=false\n'));
+    }
+    store(journal);
+    for (const badBinding of ['', '{}', serializeReviewExecutionBinding({ ...binding, headSha: 'b'.repeat(40) }, concurrency)]) {
+      const badEnv = { ...env, REVIEW_EXECUTION_BINDING: badBinding };
+      assert.equal((await execute('Finalize routing audit', value.imports, badEnv)).exitCode, 1);
+      value.outputs.length = 0;
+      assert.equal((await execute('Reauthorize routing audit upload', value.imports, badEnv)).exitCode, 1);
+      assert.ok(value.outputs.includes('AUTHORIZED=false\n'));
+    }
+  }
 });

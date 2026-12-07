@@ -5,6 +5,9 @@ import { isReviewTimeout } from './ocr-review-timeout-signal.mjs';
 import { reviewStopCode } from './review-head-guard.mjs';
 
 const MAX_BATCHES = 100;
+export function resolveReviewConcurrency(env = process.env) {
+  return /^[1-3]$/.test(env?.OCR_REVIEW_CONCURRENCY ?? '') ? Number(env.OCR_REVIEW_CONCURRENCY) : 1;
+}
 const ATTEMPT_STATUSES = new Set(['success', 'failed', 'denied']);
 
 function failure(message) {
@@ -60,6 +63,8 @@ export async function runBatchedReview({
   onBatchDiagnostic,
   reviewAbortSignal,
   beforeBatch,
+  isExecutionStopped = () => false,
+  concurrency = 1,
 } = {}) {
   const paths = reviewablePaths(context);
   if (paths === null) {
@@ -84,7 +89,9 @@ export async function runBatchedReview({
     return result;
   }
 
-  const results = [];
+  const results = new Array(batches.length);
+  const workerCount = Number.isSafeInteger(concurrency) && concurrency >= 1 && concurrency <= 3 ? concurrency : 1;
+  const startedParents = new Set();
   let receiptWriteFailed = false;
   let stoppedAtRateLimit = false;
   let stoppedAtTimeout = false;
@@ -102,7 +109,7 @@ export async function runBatchedReview({
     }
   };
 
-  async function execute(batch, parentIndex, kind) {
+  async function execute(batch, parentIndex, kind, workerIndex) {
     const index = executionIndex++;
     const startedAt = Date.now();
     const attempts = [];
@@ -132,7 +139,7 @@ export async function runBatchedReview({
 
     let result;
     try {
-      result = await invokeBatch(batch, index, Object.freeze({ recordAttempt }));
+      result = await invokeBatch(batch, index, Object.freeze({ recordAttempt, workerIndex }));
       if (!result || typeof result !== 'object') throw new Error('BATCH_RESULT_INVALID');
     } catch {
       result = failure('BATCH_EXECUTION_FAILED');
@@ -153,7 +160,7 @@ export async function runBatchedReview({
     if (typeof onBatchDiagnostic === 'function') {
       try {
         onBatchDiagnostic(Object.freeze({
-          index: index + 1, parentIndex: parentIndex + 1, kind, promptBytes: batch.promptBytes,
+          index: index + 1, parentIndex: parentIndex + 1, workerIndex: workerIndex + 1, kind, promptBytes: batch.promptBytes,
           elapsedMs: Math.max(0, Date.now() - startedAt), status: receipt.status, timedOut,
         }));
       } catch {}
@@ -183,56 +190,69 @@ export async function runBatchedReview({
     catch { return false; }
   };
   let headCheckStopped = false;
-  for (let parentIndex = 0; parentIndex < batches.length; parentIndex += 1) {
-    const batch = batches[parentIndex];
-    const remainingBatches = batches.length - parentIndex - 1;
-    if (!stoppedAtRateLimit && !stoppedAtTimeout && !headCheckStopped && !await canExecute()) headCheckStopped = true;
-    if (stoppedAtRateLimit || stoppedAtTimeout || headCheckStopped || reviewAbortSignal?.aborted) {
-      const receipt = makeReceipt(batch, [], 'unexecuted');
-      receiptWriteFailed = !reportReceipt(receipt, onExecutionReceipt) || receiptWriteFailed;
-      results.push({ ...failure('BATCH_NOT_EXECUTED'), files: [...batch.files], diffPresent: true });
-      continue;
-    }
+  let nextParent = 0;
+  const stopped = () => stoppedAtRateLimit || stoppedAtTimeout || headCheckStopped || reviewAbortSignal?.aborted || isExecutionStopped();
+  const remaining = () => batches.length - startedParents.size;
 
-    const primary = await execute(batch, parentIndex, 'original');
-    // An original failed receipt is never rewritten to claim it succeeded.
-    receiptWriteFailed = !reportReceipt(primary.receipt, onExecutionReceipt) || receiptWriteFailed;
-    let effective = primary.result;
-    if (reviewAbortSignal?.aborted) {
-      headCheckStopped = true;
-    } else if (primary.rateLimited) {
-      stopAtRateLimit(remainingBatches);
-    } else if (recoveryEnabled && primary.timedOut) {
-      const children = !recoveryUsed && !receiptWriteFailed
-        ? splitTimedOutReviewBatch({ context, batch, evidence, limits, prNumber }) : null;
-      if (children && executionIndex + children.length + remainingBatches <= MAX_BATCHES) {
-        recoveryUsed = true;
-        const recovered = [];
-        for (const child of children) {
-          if (!await canExecute()) { headCheckStopped = true; break; }
-          const execution = await execute(child, parentIndex, 'recovery');
-          const saved = reportReceipt(Object.freeze({ parentBatchId: batch.id, receipt: execution.receipt }), onRecoveryReceipt);
-          receiptWriteFailed = !saved || receiptWriteFailed;
-          recovered.push(execution.result);
-          if (execution.rateLimited) stopAtRateLimit(remainingBatches);
-          if (!saved || reviewAbortSignal?.aborted || execution.rateLimited || execution.receipt.status !== 'success') break;
-        }
-        if (recovered.length === children.length && !receiptWriteFailed && !stoppedAtRateLimit) {
-          const mergedChildren = mergeBatchResults({ results: recovered, expectedPaths: batch.files });
-          if (mergedChildren.status === 'success' && mergedChildren.coverage === 1) {
-            effective = { ...mergedChildren, files: [...batch.files], diffPresent: true };
+  async function worker(workerIndex) {
+    while (!stopped() && nextParent < batches.length) {
+      const parentIndex = nextParent++;
+      const batch = batches[parentIndex];
+      if (!await canExecute()) { headCheckStopped = true; return; }
+      if (stopped()) return;
+      startedParents.add(parentIndex);
+      const primary = await execute(batch, parentIndex, 'original', workerIndex);
+      receiptWriteFailed = !reportReceipt(primary.receipt, onExecutionReceipt) || receiptWriteFailed;
+      let effective = primary.result;
+      if (reviewAbortSignal?.aborted) {
+        headCheckStopped = true;
+      } else if (primary.rateLimited) {
+        stopAtRateLimit(remaining());
+      } else if (recoveryEnabled && primary.timedOut && !stopped()) {
+        const children = !recoveryUsed && !receiptWriteFailed
+          ? splitTimedOutReviewBatch({ context, batch, evidence, limits, prNumber }) : null;
+        if (children && batches.length + children.length <= MAX_BATCHES) {
+          recoveryUsed = true;
+          const recovered = [];
+          for (const child of children) {
+            if (stopped()) break;
+            if (!await canExecute()) { headCheckStopped = true; break; }
+            if (stopped()) break;
+            const execution = await execute(child, parentIndex, 'recovery', workerIndex);
+            const saved = reportReceipt(Object.freeze({ parentBatchId: batch.id, receipt: execution.receipt }), onRecoveryReceipt);
+            receiptWriteFailed = !saved || receiptWriteFailed;
+            recovered.push(execution.result);
+            if (execution.rateLimited) stopAtRateLimit(remaining());
+            if (!saved || stopped() || execution.receipt.status !== 'success') break;
+          }
+          if (recovered.length === children.length && !receiptWriteFailed && !stopped()) {
+            const mergedChildren = mergeBatchResults({ results: recovered, expectedPaths: batch.files });
+            if (mergedChildren.status === 'success' && mergedChildren.coverage === 1) {
+              effective = { ...mergedChildren, files: [...batch.files], diffPresent: true };
+            }
           }
         }
+        if (effective.status !== 'success') stoppedAtTimeout = true;
       }
-      // No recursive retries and no further spending on a review that cannot
-      // publish complete coverage. Preserve failed/unexecuted evidence.
-      if (effective.status !== 'success') stoppedAtTimeout = true;
+      results[parentIndex] = effective;
     }
-    results.push(effective);
+  }
+  // All started workers are joined before audit sealing or workspace cleanup.
+  // A worker exception cannot leave a partially successful result.
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(workerCount, batches.length) },
+    (_, workerIndex) => worker(workerIndex)));
+  if (workers.some(value => value.status === 'rejected')) receiptWriteFailed = true;
+  for (let parentIndex = 0; parentIndex < batches.length; parentIndex++) {
+    if (results[parentIndex]) continue;
+    const batch = batches[parentIndex];
+    if (!startedParents.has(parentIndex)) {
+      receiptWriteFailed = !reportReceipt(makeReceipt(batch, [], 'unexecuted'), onExecutionReceipt) || receiptWriteFailed;
+    }
+    results[parentIndex] = { ...failure('BATCH_NOT_EXECUTED'), files: [...batch.files], diffPresent: true };
   }
 
   const merged = mergeBatchResults({ results, expectedPaths: paths });
-  const complete = !reviewAbortSignal?.aborted && !headCheckStopped && !receiptWriteFailed &&
+  const complete = !reviewAbortSignal?.aborted && !headCheckStopped && !receiptWriteFailed && !isExecutionStopped() &&
     results.length === batches.length &&
     merged.status === 'success' &&
     results.every((result, index) =>
@@ -242,7 +262,7 @@ export async function runBatchedReview({
       result.files.length === batches[index].files.length &&
       result.files.every((path, fileIndex) => path === batches[index].files[fileIndex]));
   const finalResult = complete ? merged : failure(reviewStopCode(reviewAbortSignal) ??
-    (headCheckStopped ? 'HEAD_VALIDATION_FAILED' : 'BATCH_REVIEW_INCOMPLETE'));
+    (headCheckStopped ? 'HEAD_VALIDATION_FAILED' : isExecutionStopped() ? 'AUDIT_INCOMPLETE' : 'BATCH_REVIEW_INCOMPLETE'));
   if (typeof writeResult === 'function') await writeResult(finalResult);
   return finalResult;
 }
