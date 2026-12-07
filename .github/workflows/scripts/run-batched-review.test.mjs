@@ -885,3 +885,60 @@ test('HEAD validation failure before a batch prevents any invocation and cannot 
   assert.equal(result.message, 'HEAD_VALIDATION_FAILED');
   assert.deepEqual(receipts.map(value => value.status), ['unexecuted', 'unexecuted']);
 });
+
+test('bounded workers overlap three batches and merge results in original plan order', async () => {
+  const { context, batches } = compiledFixture(Array.from({ length: 7 }, (_, index) => `src/parallel-${index}.js`));
+  const receipts = [], pending = [];
+  let active = 0, peak = 0;
+  const run = runBatchedReview({ context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    onExecutionReceipt: value => receipts.push(value),
+    invokeBatch: (batch, index, { recordAttempt, workerIndex }) => new Promise(resolve => {
+      active++; peak = Math.max(peak, active);
+      pending.push({ index, workerIndex, finish: () => {
+        active--;
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'success' });
+        resolve({ status: 'success', coverage: 1, findings: [{ path: batch.files[0], line: 1, message: 'm' }], message: '' });
+      } });
+    }),
+  });
+  const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  await tick();
+  assert.equal(pending.length, 3);
+  assert.equal(new Set(pending.map(value => value.workerIndex)).size, 3);
+  pending.splice(1, 1)[0].finish();
+  await tick();
+  assert.equal(pending.length, 3);
+  while (pending.length) { pending.pop().finish(); await tick(); }
+  const result = await run;
+  assert.equal(peak, 3);
+  assert.equal(result.status, 'success');
+  assert.equal(receipts.length, 7);
+  assert.deepEqual(result.findings.map(value => value.path), batches.map(batch => batch.files[0]));
+});
+
+test('parallel rate-limit stop joins in-flight work without starting more batches', async () => {
+  const { context, batches } = compiledFixture(Array.from({ length: 6 }, (_, index) => `src/quota-${index}.js`));
+  const pending = [], receipts = [];
+  const run = runBatchedReview({ context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    onExecutionReceipt: value => receipts.push(value),
+    invokeBatch: (_batch, index, { recordAttempt }) => new Promise(resolve => {
+      pending.push({ index, finish: () => {
+        const limited = index === 0;
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: limited ? 'failed' : 'success' });
+        const value = { status: limited ? 'failed' : 'success', coverage: limited ? 0 : 1, findings: [], message: '' };
+        resolve(limited ? markRateLimitExhausted(value) : value);
+      } });
+    }),
+  });
+  const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  await tick();
+  assert.equal(pending.length, 3);
+  pending[0].finish();
+  await tick();
+  pending[1].finish(); pending[2].finish();
+  const result = await run;
+  assert.equal(pending.length, 3);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.coverage, 0);
+  assert.equal(receipts.filter(value => value.status === 'unexecuted').length, 3);
+});

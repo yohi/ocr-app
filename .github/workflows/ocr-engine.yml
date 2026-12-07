@@ -487,6 +487,7 @@ jobs:
           ANTIGRAVITY_MAX_DIFF_CHARS: ${{ vars.ANTIGRAVITY_MAX_DIFF_CHARS || '' }}
           ANTIGRAVITY_MAX_FILES_PER_BATCH: ${{ vars.ANTIGRAVITY_MAX_FILES_PER_BATCH || '' }}
           OCR_TIMEOUT_RECOVERY: ${{ vars.OCR_TIMEOUT_RECOVERY || 'true' }}
+          OCR_REVIEW_CONCURRENCY: ${{ vars.OCR_REVIEW_CONCURRENCY || '1' }}
           OCR_QUOTA_POOL_TTL_MS: ${{ vars.OCR_QUOTA_POOL_TTL_MS || '' }}
           OCR_MAX_PROMPT_BYTES: ${{ vars.OCR_MAX_PROMPT_BYTES || '60000' }}
           DECISION_ROUTING_MODE: ${{ env.DECISION_ROUTING_MODE }}
@@ -518,21 +519,27 @@ jobs:
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
             const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseQuotaPoolDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
-            const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
+            const { runBatchedReview, resolveReviewConcurrency } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
             const { createReviewHeadGuard, reviewStopCode } = await import('./self-repo/.github/workflows/scripts/review-head-guard.mjs');
             const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
-            const { createQuotaPoolState, resolvePoolTtlMs } = await import('./self-repo/.github/workflows/scripts/review-quota-pools.mjs');
+            const { createQuotaPoolState, createParallelQuotaPoolState, resolvePoolTtlMs } = await import('./self-repo/.github/workflows/scripts/review-quota-pools.mjs');
+            const requestedConcurrency = resolveReviewConcurrency(process.env);
+            const parallelRoute = process.env.DECISION_ROUTING_MODE === 'enforce' ||
+              (process.env.DECISION_ROUTING_MODE === 'off' && process.env.DECISION_LLM_ENABLED === 'true');
+            const concurrency = parallelRoute ? requestedConcurrency : 1;
+            const makeQuotaState = concurrency > 1 ? createParallelQuotaPoolState : createQuotaPoolState;
             const quotaPoolConfigPath = './self-repo/.github/workflows/config/review-model-quota-pools.json';
             let quotaPoolState;
             let quotaPoolConfigInvalid = false;
             try {
-              quotaPoolState = createQuotaPoolState({
+              quotaPoolState = makeQuotaState({
                 config: JSON.parse(fs.readFileSync(quotaPoolConfigPath, 'utf8')),
                 ttlMs: resolvePoolTtlMs(process.env),
               });
             } catch {
+              if (concurrency > 1) throw new Error('REVIEW_QUOTA_POOL_CONFIG_INVALID');
               quotaPoolConfigInvalid = true;
-              quotaPoolState = createQuotaPoolState({
+              quotaPoolState = makeQuotaState({
                 config: { schema_version: '1', pools: [] },
                 ttlMs: resolvePoolTtlMs(process.env),
               });
@@ -696,8 +703,14 @@ jobs:
             const headGuard = createReviewHeadGuard({ token: process.env.GITHUB_TOKEN,
               targetRepo: repoIdentity.full_name, prNumber, expectedSha: internalContext.snapshots.headSha });
             let result;
+            let workerWorkspaces;
             try {
               await headGuard.check();
+              if (!headGuard.signal.aborted && concurrency > 1 && compiledPlan.batches.length > 0) {
+                const { createReviewWorkerWorkspaces } = await import('./self-repo/.github/workflows/scripts/review-worker-workspaces.mjs');
+                workerWorkspaces = createReviewWorkerWorkspaces({ runTemp: process.env.RUNNER_TEMP, env: process.env, count: concurrency });
+              }
+              console.log(`OCR_REVIEW_CONCURRENCY requested=${requestedConcurrency} actual=${concurrency}`);
               headGuard.start();
               result = await runBatchedReview({
               context,
@@ -705,14 +718,17 @@ jobs:
               evidence,
               prNumber,
               limits,
+              concurrency,
               reviewAbortSignal: headGuard.signal,
               beforeBatch: headGuard.check,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
               timeoutRecovery: process.env.OCR_TIMEOUT_RECOVERY === 'true',
               onRecoveryReceipt: receipt => recoveryReceipts.push(receipt),
               onBatchDiagnostic: item => console.log(
-                `OCR_BATCH_DIAGNOSTIC index=${item.index} parent=${item.parentIndex} kind=${item.kind} prompt_bytes=${item.promptBytes} elapsed_ms=${item.elapsedMs} status=${item.status} timeout=${item.timedOut}`),
-              invokeBatch: async (batch, index, { recordAttempt }) => {
+                `OCR_BATCH_DIAGNOSTIC index=${item.index} parent=${item.parentIndex} worker=${item.workerIndex} kind=${item.kind} prompt_bytes=${item.promptBytes} elapsed_ms=${item.elapsedMs} status=${item.status} timeout=${item.timedOut}`),
+              invokeBatch: async (batch, index, { recordAttempt, workerIndex }) => {
+                const workspace = workerWorkspaces?.workers[workerIndex];
+                if (concurrency > 1 && !workspace) throw new Error('REVIEW_WORKSPACE_INVALID');
                 const attemptOptions = phaseAAttemptOptions({
                   actualMode: phaseACompilation.actualMode,
                   batch,
@@ -728,9 +744,10 @@ jobs:
                   quotaPoolState,
                   reviewAbortSignal: headGuard.signal,
                   ...attemptOptions,
-                  cwd: 'target-repo',
+                  cwd: workspace?.cwd ?? 'target-repo',
+                  ...(workspace ? { childEnvironment: workspace.childEnvironment } : {}),
                   runHost: options => runHost({
-                    cwd: 'target-repo',
+                    cwd: workspace?.cwd ?? 'target-repo',
                     ...options,
                     modelCatalog: options.modelCatalog ?? catalog,
                     ...(mode === 'enforce' ? { routingMode: 'enforce' } : {}),
@@ -803,6 +820,7 @@ jobs:
               });
             } finally {
               headGuard.stop();
+              workerWorkspaces?.cleanup();
             }
             const headStop = reviewStopCode(headGuard.signal);
             if (headStop) {

@@ -254,7 +254,7 @@ export function extractPayload(raw) {
 function cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, modelId) {
   if (quotaGate?.recoveryProbe !== true || typeof quotaPoolState?.cancelRecoveryProbe !== 'function') return;
   try {
-    quotaPoolState.cancelRecoveryProbe(modelId);
+    quotaPoolState.cancelRecoveryProbe(modelId, quotaGate);
   } catch {
     // Pool accounting is best-effort and must not change review outcomes.
   }
@@ -263,7 +263,7 @@ function cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, modelId) {
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
   authorizeBeforeSpawn, authorizePhaseAAttempt = denyPhaseAAttempt, phaseAAttempt,
-  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate, reviewAbortSignal }) {
+  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate, reviewAbortSignal, childEnvironment }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   if (phaseAAttempt !== undefined) {
     if (mode !== REVIEW_MODE || !matchesPhaseAAttempt(phaseAAttempt, prompt)
@@ -372,6 +372,7 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         '--print-timeout', `${printTimeoutMs}ms`,
       ], {
         cwd,
+        ...(childEnvironment ? { env: childEnvironment } : {}),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,
       });
@@ -564,11 +565,13 @@ async function runMode({
   decisionLlmEnabled = false,
   quotaPoolState,
   reviewAbortSignal,
+  childEnvironment,
 }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   const auditId = typeof runAttemptId === 'string' && /^[a-f0-9]{32}$/i.test(runAttemptId)
     ? runAttemptId
     : randomBytes(16).toString('hex');
+  const parallelQuota = certifiedRoute && quotaPoolState?.parallel === true;
   let auditIncomplete = false;
   let attemptIndex = 0;
   const emitEvent = (event, index, currentModel, result, duration, hostStatus, quota) => {
@@ -588,6 +591,7 @@ async function runMode({
         duration_ms: duration,
         host_status: hostStatus,
         ...(quota ? { quota } : {}),
+        ...(parallelQuota ? { quota_protocol: 'parallel-v1' } : {}),
       });
     } catch {
       if (certifiedRoute) auditIncomplete = true;
@@ -631,7 +635,8 @@ async function runMode({
     }
   };
   const usableQuotaPoolState = quotaPoolState
-    && typeof quotaPoolState.evaluate === 'function'
+    && (parallelQuota ? typeof quotaPoolState.acquire === 'function' && typeof quotaPoolState.release === 'function'
+      : typeof quotaPoolState.evaluate === 'function')
     && typeof quotaPoolState.observeRateLimited === 'function'
     && typeof quotaPoolState.observeSuccess === 'function'
     && typeof quotaPoolState.observeOtherFailure === 'function'
@@ -777,7 +782,7 @@ async function runMode({
         : result;
     };
     let quotaGate = null;
-    if (usableQuotaPoolState) {
+    if (usableQuotaPoolState && !parallelQuota) {
       try {
         quotaGate = usableQuotaPoolState.evaluate(currentModel);
       } catch {
@@ -801,7 +806,7 @@ async function runMode({
         continue;
       }
     }
-    const recoveryProbe = quotaGate?.recoveryProbe === true;
+    let recoveryProbe = quotaGate?.recoveryProbe === true;
     // Model approval is required before, not after, the last-resort attempt.
     if (certifiedRoute && terminalCandidateEnabled && modelIndex === models.length - 1) {
       const entry = modelCatalog?.models?.find(item => item?.model_id === currentModel);
@@ -819,14 +824,38 @@ async function runMode({
         cancelQuotaRecoveryProbe(usableQuotaPoolState, quotaGate, currentModel);
         return fixedFailure(reviewStopCode(reviewAbortSignal));
       }
-      const currentIndex = ++attemptIndex;
-      const startedAt = Date.now();
-      if (routingMode === 'shadow' || certifiedRoute) {
-        emitEvent('attempt_started', currentIndex, normalizeAntigravityModel(currentModel), null, null, null);
-        if (certifiedRoute && auditIncomplete) {
-          cancelQuotaRecoveryProbe(usableQuotaPoolState, quotaGate, currentModel);
-          return fixedFailure('AUDIT_INCOMPLETE');
+      let currentIndex, startedAt;
+      const startAttempt = gate => {
+        currentIndex = ++attemptIndex;
+        startedAt = Date.now();
+        if (routingMode === 'shadow' || certifiedRoute) {
+          emitEvent('attempt_started', currentIndex, normalizeAntigravityModel(currentModel), null, null, null,
+            parallelQuota ? quotaEvidence('admitted', gate, gate.recoveryProbe) : undefined);
         }
+      };
+      if (parallelQuota) {
+        if (!usableQuotaPoolState) return fixedFailure('AUDIT_INCOMPLETE');
+        quotaGate = await usableQuotaPoolState.acquire(currentModel, reviewAbortSignal, gate => {
+          if (gate.blocked) {
+            candidateRateLimited = true;
+            emitQuotaPoolEvent({ event: 'candidate_skipped', modelId: currentModel, reason: gate.reason,
+              marks: gate.marks, expiresInMs: gate.expiresInMs });
+            emitEvent('candidate_skipped', null, normalizeAntigravityModel(currentModel),
+              gate.reason, null, null, quotaEvidence('skipped', gate));
+          } else startAttempt(gate);
+        });
+        if (!quotaGate) return fixedFailure(reviewStopCode(reviewAbortSignal));
+        if (quotaGate.blocked) {
+          if (auditIncomplete) return fixedFailure('AUDIT_INCOMPLETE');
+          shouldFallback = true;
+          break;
+        }
+        recoveryProbe = quotaGate.recoveryProbe;
+      } else startAttempt(quotaGate);
+      try {
+      if (certifiedRoute && auditIncomplete) {
+        cancelQuotaRecoveryProbe(usableQuotaPoolState, quotaGate, currentModel);
+        return fixedFailure('AUDIT_INCOMPLETE');
       }
       let childResult;
       try {
@@ -856,6 +885,7 @@ async function runMode({
           quotaPoolState: usableQuotaPoolState,
           quotaGate,
           reviewAbortSignal,
+          childEnvironment,
         });
       } catch (error) {
         childResult = { error };
@@ -915,7 +945,7 @@ async function runMode({
       if (usableQuotaPoolState) {
         try {
           if (rateLimited) {
-            const marked = usableQuotaPoolState.observeRateLimited(currentModel);
+            const marked = usableQuotaPoolState.observeRateLimited(currentModel, quotaGate);
             if (certifiedRoute) quota = quotaEvidence('marked', marked, probeConsumed);
             emitQuotaPoolEvent({
               event: 'pool_marked',
@@ -925,7 +955,7 @@ async function runMode({
               expiresInMs: marked.expiresInMs,
             });
           } else if (validatedResult?.status === 'success') {
-            const cleared = usableQuotaPoolState.observeSuccess(currentModel);
+            const cleared = usableQuotaPoolState.observeSuccess(currentModel, quotaGate);
             if (cleared.cleared) {
               emitQuotaPoolEvent({
                 event: 'pool_cleared',
@@ -935,7 +965,7 @@ async function runMode({
               });
             }
           } else {
-            const cleared = usableQuotaPoolState.observeOtherFailure(currentModel);
+            const cleared = usableQuotaPoolState.observeOtherFailure(currentModel, quotaGate);
             if (cleared.cleared) {
               emitQuotaPoolEvent({
                 event: 'pool_cleared',
@@ -1023,6 +1053,9 @@ async function runMode({
         break;
       }
       return finishCandidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage);
+      } finally {
+        if (parallelQuota) usableQuotaPoolState.release(currentModel, quotaGate);
+      }
     }
     if (shouldFallback) {
       allCandidatesRateLimited = allCandidatesRateLimited && candidateRateLimited;

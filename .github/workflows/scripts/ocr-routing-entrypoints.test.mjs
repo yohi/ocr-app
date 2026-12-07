@@ -232,6 +232,7 @@ function fixture(count = 1) {
       validateBatchPlan: () => ({ complete: true }),
     },
     'run-batched-review.mjs': {
+      resolveReviewConcurrency: () => 1,
       runBatchedReview: async ({ batches, invokeBatch, onExecutionReceipt, writeResult }) => {
         let result;
         for (let index = 0; index < batches.length; index += 1) {

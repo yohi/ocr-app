@@ -104,6 +104,15 @@ test('superseded reviews check HEAD before preparation and cooperate with the ac
   assert.match(workflow, /cancel-in-progress: false/);
 });
 
+test('parallel review is bounded, opt-in and uses shared quota plus isolated worker state', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /OCR_REVIEW_CONCURRENCY:.*'1'/);
+  assert.match(host, /concurrency > 1 \? createParallelQuotaPoolState : createQuotaPoolState/);
+  assert.match(host, /workerWorkspaces\?\.workers\[workerIndex\]/);
+  assert.match(host, /childEnvironment: workspace\.childEnvironment/);
+  assert.match(host, /workerWorkspaces\?\.cleanup\(\)/);
+});
+
 test('host creates one run-scoped quota pool state and forwards bounded diagnostics', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /OCR_QUOTA_POOL_TTL_MS:\s*\$\{\{\s*vars\.OCR_QUOTA_POOL_TTL_MS\s*\|\|\s*''\s*\}\}/);
