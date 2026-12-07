@@ -89,6 +89,21 @@ test('timeout recovery preserves chronological audit index wiring and skips thre
   assert.match(condition('Finalize routing audit'), /always\(\)/);
 });
 
+test('superseded reviews check HEAD before preparation and cooperate with the active Host stop signal', () => {
+  assert.ok(workflow.indexOf('- name: Check current PR head before review preparation') <
+    workflow.indexOf('- name: Install routing validator dependencies'));
+  assert.match(condition('Run Antigravity review host'), /steps\.initial-head\.outcome == 'success'/);
+  const host = step('Run Antigravity review host');
+  assert.match(host, /beforeBatch: headGuard\.check/);
+  assert.equal((host.match(/reviewAbortSignal: headGuard\.signal/g) ?? []).length, 2);
+  assert.match(host, /finally \{\s*headGuard\.stop\(\)/);
+  for (const name of ['Finalize routing audit', 'Reauthorize routing audit upload', 'Post review comments']) {
+    assert.match(condition(name), /steps\.initial-head\.outcome == 'success'/);
+  }
+  assert.match(condition('Update Check Run completed'), /always\(\)/);
+  assert.match(workflow, /cancel-in-progress: false/);
+});
+
 test('host creates one run-scoped quota pool state and forwards bounded diagnostics', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /OCR_QUOTA_POOL_TTL_MS:\s*\$\{\{\s*vars\.OCR_QUOTA_POOL_TTL_MS\s*\|\|\s*''\s*\}\}/);

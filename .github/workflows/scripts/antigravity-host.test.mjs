@@ -455,6 +455,32 @@ test('runHost ignores progress sink failures', async () => {
   assert.deepEqual(result, validReview);
 });
 
+test('trusted HEAD abort terminates an active child and never starts a fallback or marks timeout', async () => {
+  const controller = new AbortController();
+  const events = [], calls = [];
+  const child = childFor(undefined, { delayMs: 50 });
+  const originalKill = child.kill;
+  let killed = 0;
+  child.kill = signal => { killed++; originalKill(signal); };
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce', model: 'cert-primary',
+    modelCatalog: certifiedCatalog, fallbackModels: [], ...attestedExecutable(), maxRetries: 1,
+    onAttemptEvent: event => events.push(event), reviewAbortSignal: controller.signal,
+    spawn: (...args) => {
+      calls.push(args);
+      queueMicrotask(() => controller.abort('HEAD_CHANGED'));
+      return child;
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'HEAD_CHANGED');
+  assert.equal(isReviewTimeout(result), false);
+  assert.equal(calls.length, 1);
+  assert.ok(killed >= 1);
+  assert.equal(events[1].result, 'transport_error');
+  assert.equal(events.at(-1).host_status, 'failed');
+});
+
 test('runHost does not forward stderr emitted after timeout', async () => {
   const progress = [];
   const result = await runHost({

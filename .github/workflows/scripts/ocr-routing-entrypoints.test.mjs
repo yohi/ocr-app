@@ -263,6 +263,10 @@ function fixture(count = 1) {
       } finally { fs.rmSync(runTemp, { recursive: true, force: true }); }
     } },
     'check-pr-head.mjs': { fetchCurrentHead: () => binding.headSha },
+    'review-head-guard.mjs': {
+      createReviewHeadGuard: () => ({ signal: new AbortController().signal, check: async () => true, start() {}, stop() {} }),
+      reviewStopCode: () => null,
+    },
     'post-ocr-comments.mjs': { run: async input => {
       assert.deepEqual(input.args, ['--repo', 'owner/repo', '--pr', '1', '--result', resultPath]);
       assert.equal(input.expectedSha, binding.headSha);

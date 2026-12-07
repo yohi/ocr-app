@@ -846,3 +846,42 @@ test('timeout recovery never recurses or runs further batches after a failed chi
   assert.equal(recovered[0].receipt.status, 'failed');
   assert.deepEqual(receipts.map(value => value.status), ['failed', 'unexecuted']);
 });
+
+test('HEAD guard stops remaining batches and preserves failed and unexecuted receipts', async () => {
+  const { context, batches } = compiledFixture(['src/a.js', 'src/b.js', 'src/c.js']);
+  const controller = new AbortController();
+  const receipts = [], calls = [], recovery = [];
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 },
+    reviewAbortSignal: controller.signal, beforeBatch: async () => !controller.signal.aborted,
+    timeoutRecovery: true, onRecoveryReceipt: value => recovery.push(value),
+    onExecutionReceipt: value => receipts.push(value),
+    invokeBatch: async (_batch, index, { recordAttempt }) => {
+      calls.push(index);
+      const stopped = index === 1;
+      if (stopped) controller.abort('HEAD_CHANGED');
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: stopped ? 'failed' : 'success' });
+      return { status: stopped ? 'failed' : 'success', coverage: stopped ? 0 : 1, findings: [], message: '' };
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'HEAD_CHANGED');
+  assert.equal(result.coverage, 0);
+  assert.deepEqual(calls, [0, 1]);
+  assert.deepEqual(receipts.map(value => value.status), ['success', 'failed', 'unexecuted']);
+  assert.equal(recovery.length, 0);
+});
+
+test('HEAD validation failure before a batch prevents any invocation and cannot become success', async () => {
+  const { context, batches } = compiledFixture();
+  const receipts = [];
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 },
+    beforeBatch: async () => { throw new Error('unavailable'); },
+    invokeBatch: async () => { assert.fail('must not invoke'); },
+    onExecutionReceipt: value => receipts.push(value),
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'HEAD_VALIDATION_FAILED');
+  assert.deepEqual(receipts.map(value => value.status), ['unexecuted', 'unexecuted']);
+});

@@ -18,6 +18,8 @@ function publicFailureReason(reason) {
 }
 
 function finalRoutingFailureReason(env) {
+  // An observed early HEAD stop also prevents publication. Keep its fixed reason.
+  if (['HEAD_CHANGED', 'HEAD_VALIDATION_FAILED'].includes(env.REVIEW_HEAD_STOP_REASON)) return env.REVIEW_HEAD_STOP_REASON;
   // A failed gate forbids publication. Later skipped steps cannot replace its reason.
   if (env.ROUTING_FAILURE_REASON) return env.ROUTING_FAILURE_REASON;
   if (env.PUBLISH_HEAD_OUTCOME === 'failure') return env.PUBLISH_HEAD_REASON || 'HEAD_VALIDATION_FAILED';

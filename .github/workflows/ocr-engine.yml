@@ -6,6 +6,8 @@ on:
 
 concurrency:
   group: ocr-engine-${{ github.event.client_payload.target_repo }}-${{ github.event.client_payload.pr_number }}
+  # Keep finalization/check-run cleanup for the running job. Stale HEADs
+  # are cooperatively stopped using the authoritative PR, not dispatch order.
   cancel-in-progress: false
 
 permissions:
@@ -91,6 +93,17 @@ jobs:
         if: steps.target.outputs.internal == 'true'
         with:
           node-version: '20'
+
+      - name: Check current PR head before review preparation
+        id: initial-head
+        if: steps.target.outputs.internal == 'true'
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPO: ${{ steps.target.outputs.owner }}/${{ steps.target.outputs.repo }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number }}
+          EXPECTED_SHA: ${{ github.event.client_payload.commit_sha }}
+          HEAD_CHECK_FIXED_DIAGNOSTIC: 'true'
+        run: node self-repo/.github/workflows/scripts/check-pr-head.mjs
 
       - name: Install routing validator dependencies
         if: steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE != 'off' || env.DECISION_LLM_ENABLED == 'true')
@@ -457,7 +470,7 @@ jobs:
 
       - name: Run Antigravity review host
         id: host-review
-        if: ${{ !cancelled() && steps.phase-a-config.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && (steps.phase-a-config.outputs.mode == 'off' || (((env.DECISION_ROUTING_MODE == 'enforce' && steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') || (env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true' && steps.prepare-routing.outcome == 'success')) && (steps.codegraph-image.outputs.available != 'true' || steps.structural-context.outputs.cleanup_safe == 'true'))) && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
+        if: ${{ !cancelled() && steps.initial-head.outcome == 'success' && steps.phase-a-config.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && (steps.phase-a-config.outputs.mode == 'off' || (((env.DECISION_ROUTING_MODE == 'enforce' && steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') || (env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true' && steps.prepare-routing.outcome == 'success')) && (steps.codegraph-image.outputs.available != 'true' || steps.structural-context.outputs.cleanup_safe == 'true'))) && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
         env:
           OCR_CODEGRAPH_PHASE_A_MODE: ${{ steps.phase-a-config.outputs.mode }}
           OCR_CODEGRAPH_IMAGE_AVAILABLE: ${{ steps.codegraph-image.outputs.available || 'false' }}
@@ -506,6 +519,7 @@ jobs:
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
             const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseQuotaPoolDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const { runBatchedReview } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
+            const { createReviewHeadGuard, reviewStopCode } = await import('./self-repo/.github/workflows/scripts/review-head-guard.mjs');
             const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
             const { createQuotaPoolState, resolvePoolTtlMs } = await import('./self-repo/.github/workflows/scripts/review-quota-pools.mjs');
             const quotaPoolConfigPath = './self-repo/.github/workflows/config/review-model-quota-pools.json';
@@ -670,7 +684,6 @@ jobs:
               readEvidence: createRoutingEvidenceReader({ trustedRoot, fileSystem: fs }),
               ...(globalOptIn ? { certificationRepoIdentity: { repo_id: centralRepo.id, full_name: centralRepo.full_name } } : {}),
             };
-            let attemptRecorder = null;
             const attemptRecorders = [];
             const executionReceipts = [];
             const recoveryReceipts = [];
@@ -680,12 +693,20 @@ jobs:
             if (quotaPoolConfigInvalid) {
               console.error('OCR_QUOTA_POOL_DIAGNOSTIC event=pool_disabled pool=unavailable model=unavailable reason=config_invalid marks=0 expires_in_ms=na');
             }
-            const result = await runBatchedReview({
+            const headGuard = createReviewHeadGuard({ token: process.env.GITHUB_TOKEN,
+              targetRepo: repoIdentity.full_name, prNumber, expectedSha: internalContext.snapshots.headSha });
+            let result;
+            try {
+              await headGuard.check();
+              headGuard.start();
+              result = await runBatchedReview({
               context,
               batches: compiledPlan.batches,
               evidence,
               prNumber,
               limits,
+              reviewAbortSignal: headGuard.signal,
+              beforeBatch: headGuard.check,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
               timeoutRecovery: process.env.OCR_TIMEOUT_RECOVERY === 'true',
               onRecoveryReceipt: receipt => recoveryReceipts.push(receipt),
@@ -705,6 +726,7 @@ jobs:
                   context,
                   prompt: batch.prompt,
                   quotaPoolState,
+                  reviewAbortSignal: headGuard.signal,
                   ...attemptOptions,
                   cwd: 'target-repo',
                   runHost: options => runHost({
@@ -730,14 +752,14 @@ jobs:
                     fetchImpl: fetch,
                   },
                   createRecorder: options => {
-                    attemptRecorder = createAttemptRecorder({
+                    const recorder = createAttemptRecorder({
                       runTemp: process.env.RUNNER_TEMP,
                       runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT),
                       batchIndex: index + 1,
                       ...options,
                     });
-                    attemptRecorders.push(attemptRecorder);
-                    return attemptRecorder;
+                    attemptRecorders.push(recorder);
+                    return recorder;
                   },
                   writeResult: async () => {},
                   writeOutput: value => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${value}\n`),
@@ -778,7 +800,16 @@ jobs:
                 }
               },
               writeResult: async value => fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(value)),
-            });
+              });
+            } finally {
+              headGuard.stop();
+            }
+            const headStop = reviewStopCode(headGuard.signal);
+            if (headStop) {
+              console.error(`OCR_REVIEW_HEAD_STOP reason=${headStop}`);
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `ROUTE_GUARD_FAILED=true\nREVIEW_HEAD_STOP_REASON=${headStop}\n`);
+              fs.appendFileSync(process.env.GITHUB_ENV, `HOST_FAILURE_CODE=${headStop}\n`);
+            }
             for (const recorder of attemptRecorders) recorder?.seal();
             if (executionReceipts.length !== compiledPlan.batches.length) throw new Error('BATCH_RECEIPT_INCOMPLETE');
             console.log(`PHASE_A_BATCH_RECEIPTS count=${executionReceipts.length} recovery=${recoveryReceipts.length}`);
@@ -867,7 +898,7 @@ jobs:
 
       - name: Revalidate PR head before publishing
         id: validate-head
-        if: always() && steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true')
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true')
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           TARGET_REPO: ${{ github.event.client_payload.target_repo }}
@@ -878,7 +909,7 @@ jobs:
 
       - name: Finalize routing audit
         id: finalize-routing
-        if: always() && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
         continue-on-error: ${{ env.DECISION_ROUTING_MODE == 'shadow' }}
         env:
           RUNNER_TEMP: ${{ runner.temp }}
@@ -1010,7 +1041,7 @@ jobs:
 
       - name: Reauthorize routing audit upload
         id: reauthorize-upload
-        if: always() && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
         env:
           RUNNER_TEMP: ${{ runner.temp }}
           DECISION_ROUTING_MODE: ${{ env.DECISION_ROUTING_MODE }}
@@ -1099,7 +1130,7 @@ jobs:
 
       - name: Upload routing audit
         id: upload-routing
-        if: always() && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce'))) && steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce'))) && steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -1279,7 +1310,7 @@ jobs:
 
       - name: Post review comments
         id: post-review
-        if: always() && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED != 'true' || (steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'))) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED != 'true' || (steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'))) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}
@@ -1317,6 +1348,7 @@ jobs:
           REVIEW_URL: ${{ steps.publish-enforce.outputs.review_url || steps.post-review.outputs.review_url }}
           RESULT_PATH: /tmp/ocr-result.json
           DECISION_ROUTING_MODE: ${{ env.DECISION_ROUTING_MODE }}
+          REVIEW_HEAD_STOP_REASON: ${{ steps.initial-head.outputs.HEAD_FAILURE_REASON || steps.host-review.outputs.REVIEW_HEAD_STOP_REASON }}
           ROUTING_FAILURE_REASON: ${{ steps.routing-gate.outputs.ROUTING_FAILURE_REASON }}
           PUBLISH_FAILURE_REASON: ${{ steps.publish-enforce.outputs.PUBLISH_REASON }}
           PUBLISH_HEAD_OUTCOME: ${{ steps.revalidate-before-publish.outcome }}
