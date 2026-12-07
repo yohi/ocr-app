@@ -988,12 +988,12 @@ test('parallel certified Hosts share quota and preserve an interleaved valid att
   assert.equal(spawns.filter(model => model === primary).length, 1);
   assert.equal(spawns.filter(model => model === samePool).length, 0);
   assert.equal(spawns.filter(model => model === fallback).length, 7);
-  assert.equal(validateParallelQuotaHistory(journal, parseQuotaPoolConfig(config)), true);
+  assert.equal(validateParallelQuotaHistory(journal, parseQuotaPoolConfig(config), 3), true);
   assert.equal(validateAttemptOrder(journal, null, false).completed.length, 8);
   const route = { selected_model_id: primary, fallback_models: [samePool, fallback], selected_strategy: 'deep', effective_mode: 'enforce' };
-  const verified = validateRoutingAttempts({ attempts: journal, selectedRoute: route,
+  const verified = validateRoutingAttempts({ attempts: journal, selectedRoute: route, expectedConcurrency: 3,
     certifiedBundle: { catalog, evidence: { cli_available_models: [primary, samePool, fallback] } } });
   assert.equal(verified.successModel, fallback);
   const reordered = journal.map(value => ({ ...value })).sort((left, right) => left.batch_index - right.batch_index);
-  assert.throws(() => validateParallelQuotaHistory(reordered, parseQuotaPoolConfig(config)), /AUDIT_EVENT_INVALID/);
+  assert.throws(() => validateParallelQuotaHistory(reordered, parseQuotaPoolConfig(config), 3), /AUDIT_EVENT_INVALID/);
 });

@@ -52,12 +52,12 @@ test('cold pool serializes first admission; warm overlap retains newer 429 and r
   assert.equal((await next).reason, 'pool_unavailable');
   now += 10;
   assert.equal((await acquire(7, 'b')).reason, 'probes_exhausted');
-  assert.equal(validateParallelQuotaHistory(events, parsed), true);
+  assert.equal(validateParallelQuotaHistory(events, parsed, 3), true);
   // Alter a late skip or remove the causal admission proof.
   const forged = structuredClone(events);
   forged.find(value => value.event === 'candidate_skipped').quota.marks++;
-  assert.throws(() => validateParallelQuotaHistory(forged, parsed), /AUDIT_EVENT_INVALID/);
-  assert.throws(() => validateParallelQuotaHistory(events.filter((value, index) => index !== 0), parsed), /AUDIT_EVENT_INVALID/);
+  assert.throws(() => validateParallelQuotaHistory(forged, parsed, 3), /AUDIT_EVENT_INVALID/);
+  assert.throws(() => validateParallelQuotaHistory(events.filter((value, index) => index !== 0), parsed, 3), /AUDIT_EVENT_INVALID/);
 });
 
 test('parallel pool refunds unspawned recovery and lets only one replacement probe in', async () => {

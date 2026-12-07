@@ -19,6 +19,7 @@ export async function publishRoutingReview({
   runTemp,
   selectedRoute,
   attemptRecord,
+  expectedConcurrency = 1,
   finalAudit,
   delivery,
   checkRunId,
@@ -84,6 +85,7 @@ export async function publishRoutingReview({
       headSha: runBinding.headSha,
       selectedRoute,
       attempts: attemptRecord,
+      expectedConcurrency,
       certifiedBundle: revalidated.certifiedBundle,
     });
     if (!gateResult?.authorized) {
@@ -161,6 +163,7 @@ export async function publishRoutingReview({
                 headSha: runBinding.headSha,
                 selectedRoute,
                 attempts: attemptRecord,
+                expectedConcurrency,
                 certifiedBundle: mutationContext.certifiedBundle,
               });
               return mutationGate?.authorized === true;

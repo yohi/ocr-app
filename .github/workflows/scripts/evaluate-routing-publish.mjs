@@ -1,5 +1,5 @@
-import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals } from './ocr-run-binding.mjs';
-import { validateRoutingAudit, validateRoutingDecisionRecord, validateRoutingAttempts } from './ocr-routing-audit.mjs';
+import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals, assertReviewConcurrency } from './ocr-run-binding.mjs';
+import { validateRoutingAudit, validateRoutingDecisionRecord, validateRoutingAttempts, assertAuditProtocol } from './ocr-routing-audit.mjs';
 import { resolveCertifiedModels } from './validate-review-model-catalog.mjs';
 
 const result = reason => ({ authorized: false, reason });
@@ -22,7 +22,7 @@ function certifiedModelIds(catalog) {
   return catalog.models.filter(model => model?.certification_status === 'certified' && typeof model.model_id === 'string').map(model => model.model_id);
 }
 
-export function evaluatePublishEligibility({ mode, expectedBinding, decisionRecord, finalAudit, delivery, checkRunId, startupAuthorization, headSha, selectedRoute, attempts, certifiedBundle }) {
+export function evaluatePublishEligibility({ mode, expectedBinding, decisionRecord, finalAudit, delivery, checkRunId, startupAuthorization, headSha, selectedRoute, attempts, certifiedBundle, expectedConcurrency = 1 }) {
   if (mode !== 'enforce') return result('NOT_ENFORCE_MODE');
   if (startupAuthorization?.authorized !== true || !Array.isArray(startupAuthorization.approvalRefs)
     || startupAuthorization.approvalRefs.some(ref => typeof ref !== 'string' || !APPROVAL_REF.test(ref))) return result('ROUTING_ACTIVATION_DENIED');
@@ -36,6 +36,10 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
     assertRunBindingEquals(expectedBinding, { workflowRunId: decisionRecord.workflow_run_id, runAttempt: decisionRecord.run_attempt, headSha: decisionRecord.head_sha, mode: decisionRecord.effective_mode });
     assertRunBindingEquals(expectedBinding, { workflowRunId: finalAudit.workflow_run_id, runAttempt: finalAudit.run_attempt, headSha: finalAudit.head_sha, mode: finalAudit.effective_mode });
   } catch { return result('RUN_BINDING_MISMATCH'); }
+  try {
+    assertReviewConcurrency(expectedBinding, expectedConcurrency);
+    assertAuditProtocol(attempts, expectedConcurrency);
+  } catch { return result('ROUTE_ATTEMPT_MISMATCH'); }
   if (finalAudit.audit_status !== 'sealed') return result('AUDIT_NOT_SEALED');
   const emptyReview = decisionRecord.reviewable_file_count === 0;
   if (!emptyReview) {
@@ -58,7 +62,7 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
   } else {
     let validation;
     try {
-      validation = validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle });
+      validation = validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency });
     }
     catch { return result('ROUTE_ATTEMPT_MISMATCH'); }
     const successModels = validation.successModels ?? (validation.successModel ? [validation.successModel] : []);

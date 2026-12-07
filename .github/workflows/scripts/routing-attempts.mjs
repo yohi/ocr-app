@@ -99,8 +99,21 @@ function readTrustedQuotaConfig() {
 // The Host has already evaluated the quota gate. Verify that every skip is
 // backed by a preceding, uncleared rate-limit mark in the same trusted pool,
 // including the bounded recovery probe for an expired mark.
-export function validateQuotaHistory(attempts, trustedQuotaConfig = readTrustedQuotaConfig()) {
-  if (attempts.some(event => Object.hasOwn(event, 'quota_protocol'))) return validateParallelQuotaHistory(attempts, trustedQuotaConfig);
+// Select the protocol from the trusted execution condition, not the journal.
+export function assertAuditProtocol(attempts, expectedConcurrency) {
+  if (!Array.isArray(attempts) || ![1, 2, 3].includes(expectedConcurrency)) invalid();
+  for (const event of attempts) {
+    if (!event || typeof event !== 'object') invalid();
+    if (expectedConcurrency === 1) {
+      if (Object.hasOwn(event, 'quota_protocol')) invalid();
+    } else if (event.quota_protocol !== 'parallel-v1' ||
+      (event.event === 'attempt_started' && event.quota?.kind !== 'admitted')) invalid();
+  }
+}
+
+export function validateQuotaHistory(attempts, trustedQuotaConfig = readTrustedQuotaConfig(), expectedConcurrency = 1) {
+  assertAuditProtocol(attempts, expectedConcurrency);
+  if (expectedConcurrency > 1) return validateParallelQuotaHistory(attempts, trustedQuotaConfig, expectedConcurrency);
   if (!attempts.some(event => Object.hasOwn(event, 'quota'))) return false;
   const { modelPools, maxRecoveryProbes } = trustedQuotaConfig;
   const poolFor = model => modelPools.get(model) ?? `model:${model}`;
@@ -152,7 +165,9 @@ export function validateQuotaHistory(attempts, trustedQuotaConfig = readTrustedQ
 
 
 /** Replay the actual append order, not a batch-sorted approximation. */
-export function validateParallelQuotaHistory(attempts, trustedQuotaConfig) {
+export function validateParallelQuotaHistory(attempts, trustedQuotaConfig, expectedConcurrency) {
+  if (![2, 3].includes(expectedConcurrency)) invalid();
+  assertAuditProtocol(attempts, expectedConcurrency);
   const { modelPools, maxRecoveryProbes } = trustedQuotaConfig;
   const states = new Map();
   const active = new Map();
@@ -175,7 +190,7 @@ export function validateParallelQuotaHistory(attempts, trustedQuotaConfig) {
     const q = event.quota;
     const matches = (mark, proof) => mark && proof && mark.marks === proof.marks && mark.expires_at_ms === proof.expires_at_ms;
     if (event.event === 'attempt_started') {
-      if (!q || active.has(key) || active.size >= 3) invalid();
+      if (!q || active.has(key) || active.size >= expectedConcurrency) invalid();
       if (q.recovery_probe) {
         if (!matches(s.mark, q) || q.evaluated_at_ms < s.mark.expires_at_ms ||
             s.active !== 0 || s.used >= maxRecoveryProbes) invalid();
@@ -285,7 +300,8 @@ export function validateAttemptOrder(attempts, _binding, allowEmpty, _grouped = 
   } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_invalid' }); }
 }
 
-export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle }) {
+export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency = 1 }) {
+  assertAuditProtocol(attempts, expectedConcurrency);
   const order = validateAttemptOrder(attempts, null, false);
   if (!selectedRoute || typeof selectedRoute.selected_model_id !== 'string' || !Array.isArray(selectedRoute.fallback_models)) invalid();
   const allowed = [selectedRoute.selected_model_id, ...selectedRoute.fallback_models];
@@ -306,7 +322,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   const indices = [...groups.keys()].sort((left, right) => left - right);
   if (indices.some((index, position) => index !== position + 1)) invalid();
   const batchOrders = [...groups.values()].map(group => validateAttemptOrder(group, null, false, true));
-  const quotaEnabled = validateQuotaHistory(attempts);
+  const quotaEnabled = validateQuotaHistory(attempts, undefined, expectedConcurrency);
   const available = certifiedBundle?.evidence?.cli_available_models;
   const evidence = certifiedBundle?.evidence;
   const pinnedEvidence = {
@@ -349,7 +365,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   for (const group of groups.values()) {
     const candidates = group.filter(event => ['attempt_completed', 'candidate_skipped'].includes(event.event));
     if (quotaEnabled) validateQuotaSequence(candidates, allowed, terminal,
-      group[0]?.quota_protocol === 'parallel-v1');
+      expectedConcurrency > 1);
     // Skipped candidates satisfy traversal, never attempted/success model accounting.
     validateSequence(candidates.map(event => event.model));
   }
