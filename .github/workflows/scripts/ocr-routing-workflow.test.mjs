@@ -76,6 +76,19 @@ test('host receives bounded batch sizing overrides from repository variables', (
   assert.match(host, /OCR_MAX_PROMPT_BYTES:.*60000/);
 });
 
+test('timeout recovery preserves chronological audit index wiring and skips thread resolution after failed review', () => {
+  const host = step('Run Antigravity review host');
+  assert.match(host, /timeoutRecovery: process\.env\.OCR_TIMEOUT_RECOVERY === 'true'/);
+  assert.match(host, /onRecoveryReceipt: receipt => recoveryReceipts\.push\(receipt\)/);
+  assert.match(host, /batchIndex: index \+ 1/);
+  assert.match(host, /OCR_BATCH_DIAGNOSTIC/);
+  for (const name of ['Revalidate PR head before thread resolution', 'Resolve fixed review threads']) {
+    assert.match(condition(name), /steps\.host-review\.outcome == 'success'/);
+    assert.match(condition(name), /steps\.validate-review\.outcome == 'success'/);
+  }
+  assert.match(condition('Finalize routing audit'), /always\(\)/);
+});
+
 test('host creates one run-scoped quota pool state and forwards bounded diagnostics', () => {
   const host = step('Run Antigravity review host');
   assert.match(host, /OCR_QUOTA_POOL_TTL_MS:\s*\$\{\{\s*vars\.OCR_QUOTA_POOL_TTL_MS\s*\|\|\s*''\s*\}\}/);

@@ -7,6 +7,7 @@ import { formatModelAttemptDiagnostic, formatQuotaPoolDiagnostic } from './ocr-p
 import { isSafeTerminalModelId } from './terminal-model-authorization.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
 import { isRateLimitExhausted, markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
+import { markReviewTimeout } from './ocr-review-timeout-signal.mjs';
 import { authorizePhaseAAttempt as denyPhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
 
 const SCHEMA_VERSION = '1.0';
@@ -954,19 +955,26 @@ async function runMode({
       }
 
       const errorMessage = childResult.error?.message ?? validationMessage ?? 'Antigravity host returned invalid output';
+      const finishCandidateFailure = message => {
+        const result = candidateFailure(message);
+        // Only a locally observed final-candidate process timeout is eligible.
+        // complete() deliberately replaces this object if the audit is incomplete.
+        return complete(mode === REVIEW_MODE && modelIndex === models.length - 1 &&
+          childResult.failureKind === 'timeout' && !rateLimited ? markReviewTimeout(result) : result);
+      };
       if (rateLimited && usableQuotaPoolState) {
         if (modelIndex < models.length - 1) {
           shouldFallback = true;
           break;
         }
-        return complete(candidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));
+        return finishCandidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage);
       }
       if (recoveryProbe) {
         if (modelIndex < models.length - 1) {
           shouldFallback = true;
           break;
         }
-        return complete(candidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));
+        return finishCandidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage);
       }
       if (isFallbackError(errorMessage)) {
         attemptResult = 'model_reported_failure';
@@ -974,7 +982,7 @@ async function runMode({
           shouldFallback = true;
           break;
         }
-        return complete(candidateFailure(certifiedRoute ? 'MODEL_REPORTED_FAILURE' : errorMessage));
+        return finishCandidateFailure(certifiedRoute ? 'MODEL_REPORTED_FAILURE' : errorMessage);
       }
       // All authorized candidates are attempted in advisory mode, with the
       // configured default last; authorization failures above still stop.
@@ -992,7 +1000,7 @@ async function runMode({
         shouldFallback = true;
         break;
       }
-      return complete(candidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage));
+      return finishCandidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage);
     }
     if (shouldFallback) {
       allCandidatesRateLimited = allCandidatesRateLimited && candidateRateLimited;

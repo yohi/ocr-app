@@ -473,6 +473,7 @@ jobs:
           ANTIGRAVITY_MAX_RETRIES: ${{ vars.ANTIGRAVITY_MAX_RETRIES || '1' }}
           ANTIGRAVITY_MAX_DIFF_CHARS: ${{ vars.ANTIGRAVITY_MAX_DIFF_CHARS || '' }}
           ANTIGRAVITY_MAX_FILES_PER_BATCH: ${{ vars.ANTIGRAVITY_MAX_FILES_PER_BATCH || '' }}
+          OCR_TIMEOUT_RECOVERY: ${{ vars.OCR_TIMEOUT_RECOVERY || 'true' }}
           OCR_QUOTA_POOL_TTL_MS: ${{ vars.OCR_QUOTA_POOL_TTL_MS || '' }}
           OCR_MAX_PROMPT_BYTES: ${{ vars.OCR_MAX_PROMPT_BYTES || '60000' }}
           DECISION_ROUTING_MODE: ${{ env.DECISION_ROUTING_MODE }}
@@ -672,6 +673,7 @@ jobs:
             let attemptRecorder = null;
             const attemptRecorders = [];
             const executionReceipts = [];
+            const recoveryReceipts = [];
             let rateLimitExhausted = false;
             let rateLimitBatchStopped = false;
             let terminalModelSkipped = false;
@@ -685,6 +687,10 @@ jobs:
               prNumber,
               limits,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
+              timeoutRecovery: process.env.OCR_TIMEOUT_RECOVERY === 'true',
+              onRecoveryReceipt: receipt => recoveryReceipts.push(receipt),
+              onBatchDiagnostic: item => console.log(
+                `OCR_BATCH_DIAGNOSTIC index=${item.index} parent=${item.parentIndex} kind=${item.kind} prompt_bytes=${item.promptBytes} elapsed_ms=${item.elapsedMs} status=${item.status} timeout=${item.timedOut}`),
               invokeBatch: async (batch, index, { recordAttempt }) => {
                 const attemptOptions = phaseAAttemptOptions({
                   actualMode: phaseACompilation.actualMode,
@@ -775,7 +781,7 @@ jobs:
             });
             for (const recorder of attemptRecorders) recorder?.seal();
             if (executionReceipts.length !== compiledPlan.batches.length) throw new Error('BATCH_RECEIPT_INCOMPLETE');
-            console.log(`PHASE_A_BATCH_RECEIPTS count=${executionReceipts.length}`);
+            console.log(`PHASE_A_BATCH_RECEIPTS count=${executionReceipts.length} recovery=${recoveryReceipts.length}`);
             console.error([
               'OCR_PHASE_A',
               `requested=${phaseACompilation.requestedMode}`,
@@ -832,7 +838,7 @@ jobs:
 
       - name: Revalidate PR head before thread resolution
         id: validate-head-before-resolve
-        if: always() && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
+        if: always() && steps.host-review.outcome == 'success' && steps.validate-review.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           TARGET_REPO: ${{ github.event.client_payload.target_repo }}
@@ -842,7 +848,7 @@ jobs:
           node self-repo/.github/workflows/scripts/check-pr-head.mjs
 
       - name: Resolve fixed review threads
-        if: always() && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
+        if: always() && steps.host-review.outcome == 'success' && steps.validate-review.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}

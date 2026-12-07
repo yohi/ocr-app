@@ -929,6 +929,51 @@ export function compileBenchmarkReviewBatches(input = {}) {
   return compileReviewBatchesInternal(input, 'benchmark');
 }
 
+// The caller first validates the entire original plan. Recovery may only
+// repartition the failed parent's exact canonical records; it never fetches
+// source, expands scope, changes snapshots, or relaxes the prompt budget.
+export function splitTimedOutReviewBatch({ context, batch, evidence = [], limits: rawLimits, prNumber } = {}) {
+  try {
+    const parts = getContextParts(context);
+    const limits = normalizeLimits(rawLimits);
+    const ids = new Set(batch.recordIds);
+    const paths = new Set(batch.files);
+    const records = parts.internal.records.filter(record => ids.has(record.id));
+    const reviewableFiles = parts.reviewableFiles.filter(file => paths.has(file.path));
+    if (ids.size !== batch.recordIds.length || records.length !== ids.size ||
+        paths.size !== batch.files.length || reviewableFiles.length !== paths.size ||
+        !verifyChangeCoverage({ expectedRecords: records, batches: [batch] }).complete) return null;
+    const scoped = {
+      internalContext: {
+        snapshots: parts.snapshots,
+        verifiedSelection: { complete: true, reviewableFiles, excludedFiles: parts.excludedFiles },
+        rules: parts.internal.rules ?? parts.legacy.rules,
+        records,
+        fallbackDiff: batch.diff,
+      },
+      legacyContext: {
+        ...parts.legacy, reviewable_files: reviewableFiles, excluded_files: parts.excludedFiles,
+        diff: batch.diff,
+      },
+    };
+    const childLimits = {
+      ...limits,
+      maxDiffChars: Math.min(limits.maxDiffChars, Math.max(1, Math.ceil(batch.diff.length / 2))),
+      maxFilesPerBatch: Math.min(limits.maxFilesPerBatch, Math.max(1, Math.floor(batch.files.length / 2))),
+    };
+    const input = { context: scoped, evidence, limits: childLimits, prNumber };
+    const plan = compileReviewBatches(input);
+    if (!plan.coverage.complete || plan.batches.length < 2 || plan.batches.length > 3 ||
+        plan.batches.some(child => child.id === batch.id || child.diff.length >= batch.diff.length ||
+          child.promptBytes >= batch.promptBytes) ||
+        !validateBatchPlan({ ...input, batches: plan.batches }).complete ||
+        !verifyChangeCoverage({ expectedRecords: records, batches: plan.batches }).complete) return null;
+    return plan.batches;
+  } catch {
+    return null;
+  }
+}
+
 export function validateBatchPlan({
   context,
   batches,
