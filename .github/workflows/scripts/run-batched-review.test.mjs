@@ -9,6 +9,7 @@ import {
 } from './ocr-review-context-compiler.mjs';
 import { runBatchedReview } from './run-batched-review.mjs';
 import { markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
+import { markReviewTimeout } from './ocr-review-timeout-signal.mjs';
 
 function childFor(output, { stderr = '', stderrChunks = [], exitCode = 0, delayMs = 0 } = {}) {
   const child = new EventEmitter();
@@ -765,4 +766,83 @@ test('a failed recovery probe stays consumed across later batches', async () => 
   assert.equal(receipts.length, 2);
   assert.deepEqual(receipts.map(receipt => receipt.status), ['success', 'success']);
   assert.equal(result.status, 'success');
+});
+
+test('bounded timeout recovery replaces only the failed parent coverage, preserves all receipts and chronological invocation indices', async () => {
+  const { context } = compiledFixture(Array.from({ length: 9 }, (_, index) => `src/recovery-${index}.js`));
+  const limits = { maxFilesPerBatch: 3 };
+  const { batches } = compileReviewBatches({ context, limits, prNumber: 123 });
+  assert.equal(batches.length, 3);
+  const attempted = [], receipts = [], recovered = [], diagnostics = [];
+  const result = await runBatchedReview({
+    context, batches, limits, prNumber: 123, timeoutRecovery: true,
+    onExecutionReceipt: value => receipts.push(value),
+    onRecoveryReceipt: value => recovered.push(value),
+    onBatchDiagnostic: value => diagnostics.push(value),
+    invokeBatch: async (batch, index, { recordAttempt }) => {
+      attempted.push({ batch, index });
+      const timeout = batch.id === batches[1].id;
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: timeout ? 'failed' : 'success' });
+      const value = { status: timeout ? 'failed' : 'success', coverage: timeout ? 0 : 1, findings: [], message: '' };
+      return timeout ? markReviewTimeout(value) : value;
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.equal(result.coverage, 1);
+  assert.deepEqual(receipts.map(value => value.status), ['success', 'failed', 'success']);
+  assert.equal(recovered.length, 3);
+  assert.ok(recovered.every(value => value.parentBatchId === batches[1].id && value.receipt.status === 'success'));
+  assert.deepEqual(recovered.flatMap(value => value.receipt.recordIds).sort(), [...batches[1].recordIds].sort());
+  assert.deepEqual(attempted.map(value => value.index), [0, 1, 2, 3, 4, 5]);
+  assert.equal(attempted[0].batch.id, batches[0].id);
+  assert.equal(attempted.at(-1).batch.id, batches[2].id);
+  assert.ok(attempted.slice(2, 5).every(value => value.batch.promptBytes < batches[1].promptBytes));
+  assert.equal(diagnostics.filter(value => value.timedOut).length, 1);
+});
+
+test('unrecoverable trusted timeout stops subsequent model calls, while an untrusted result cannot request recovery', async () => {
+  for (const trusted of [true, false]) {
+    const { context, batches } = compiledFixture(['src/a.js', 'src/b.js', 'src/c.js']);
+    const calls = [], receipts = [], recovered = [];
+    const result = await runBatchedReview({
+      context, batches, limits: { maxFilesPerBatch: 1 }, prNumber: 123, timeoutRecovery: true,
+      onExecutionReceipt: value => receipts.push(value),
+      onRecoveryReceipt: value => recovered.push(value),
+      invokeBatch: async (_batch, index, { recordAttempt }) => {
+        calls.push(index);
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'failed' });
+        const result = { status: 'failed', coverage: 0, findings: [], message: 'timeout', timedOut: true };
+        return trusted ? markReviewTimeout(result) : result;
+      },
+    });
+    assert.equal(result.status, 'failed');
+    assert.equal(result.coverage, 0);
+    assert.equal(recovered.length, 0);
+    assert.deepEqual(calls, trusted ? [0] : [0, 1, 2]);
+    assert.deepEqual(receipts.map(value => value.status), trusted
+      ? ['failed', 'unexecuted', 'unexecuted'] : ['failed', 'failed', 'failed']);
+  }
+});
+
+test('timeout recovery never recurses or runs further batches after a failed child', async () => {
+  const { context } = compiledFixture(Array.from({ length: 6 }, (_, index) => `src/retry-${index}.js`));
+  const limits = { maxFilesPerBatch: 3 };
+  const { batches } = compileReviewBatches({ context, limits, prNumber: 123 });
+  const receipts = [], recovered = [], calls = [];
+  const result = await runBatchedReview({
+    context, batches, limits, prNumber: 123, timeoutRecovery: true,
+    onExecutionReceipt: value => receipts.push(value),
+    onRecoveryReceipt: value => recovered.push(value),
+    invokeBatch: async (batch, index, { recordAttempt }) => {
+      calls.push(index);
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: 'failed' });
+      return markReviewTimeout({ status: 'failed', coverage: 0, findings: [], message: 'timeout' });
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.coverage, 0);
+  assert.deepEqual(calls, [0, 1]);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].receipt.status, 'failed');
+  assert.deepEqual(receipts.map(value => value.status), ['failed', 'unexecuted']);
 });

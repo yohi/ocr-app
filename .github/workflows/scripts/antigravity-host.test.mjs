@@ -18,6 +18,7 @@ import {
 } from './antigravity-host.mjs';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
+import { isReviewTimeout } from './ocr-review-timeout-signal.mjs';
 import { createAttemptRecorder } from './ocr-routing-audit.mjs';
 
 function childFor(output, { stderr = '', stderrChunks = [], exitCode = 0, delayMs = 0 } = {}) {
@@ -1268,12 +1269,14 @@ test('legacy mode retains environment fallback when fallbackModels is absent', a
 });
 test('enforce observer records timeout and spawn_failed results', async () => {
   const timeoutEvents = [];
-  await runHost({
+  const timedOut = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce', model: 'cert-primary',
     modelCatalog: certifiedCatalog, fallbackModels: [], ...attestedExecutable(), maxRetries: 0, timeoutMs: 5,
     onAttemptEvent: event => timeoutEvents.push(event),
     spawn: spawnWith(undefined, { delayMs: 50 }),
   });
+  assert.equal(isReviewTimeout(timedOut), true);
+  assert.equal(isReviewTimeout(JSON.parse(JSON.stringify(timedOut))), false);
   assert.equal(timeoutEvents[0].event, 'attempt_started');
   assert.equal(timeoutEvents[1].event, 'attempt_completed');
   assert.equal(timeoutEvents[1].result, 'timeout');
@@ -1281,12 +1284,13 @@ test('enforce observer records timeout and spawn_failed results', async () => {
   assert.equal(timeoutEvents[2].host_status, 'failed');
 
   const spawnEvents = [];
-  await runHost({
+  const spawnFailed = await runHost({
     prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce', model: 'cert-primary',
     modelCatalog: certifiedCatalog, fallbackModels: [], ...attestedExecutable(), maxRetries: 0,
     onAttemptEvent: event => spawnEvents.push(event),
     spawn: () => { throw new Error('spawn failed'); },
   });
+  assert.equal(isReviewTimeout(spawnFailed), false);
   assert.equal(spawnEvents[0].event, 'attempt_started');
   assert.equal(spawnEvents[1].event, 'attempt_completed');
   assert.equal(spawnEvents[1].result, 'spawn_failed');
