@@ -751,8 +751,14 @@ test('resolveBatchLimits clamps invalid and excessive values', () => {
   assert.deepEqual(resolveBatchLimits({
     ANTIGRAVITY_MAX_DIFF_CHARS: 'abc',
     ANTIGRAVITY_MAX_FILES_PER_BATCH: 'ten',
+  }), { maxDiffChars: 40_000, maxFilesPerBatch: 20 });
+  assert.deepEqual(resolveBatchLimits({}), { maxDiffChars: 40_000, maxFilesPerBatch: 20 });
+  assert.deepEqual(resolveBatchLimits({
+    ANTIGRAVITY_MAX_DIFF_CHARS: '', ANTIGRAVITY_MAX_FILES_PER_BATCH: '',
+  }), { maxDiffChars: 40_000, maxFilesPerBatch: 20 });
+  assert.deepEqual(resolveBatchLimits({
+    ANTIGRAVITY_MAX_DIFF_CHARS: '20000', ANTIGRAVITY_MAX_FILES_PER_BATCH: '10',
   }), { maxDiffChars: 20_000, maxFilesPerBatch: 10 });
-  assert.deepEqual(resolveBatchLimits({}), { maxDiffChars: 20_000, maxFilesPerBatch: 10 });
   assert.deepEqual(resolveBatchLimits({
     ANTIGRAVITY_MAX_DIFF_CHARS: '50000',
     ANTIGRAVITY_MAX_FILES_PER_BATCH: '30',

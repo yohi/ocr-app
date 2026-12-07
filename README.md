@@ -355,6 +355,17 @@ LLM を設定します。
 >
 > `OCR_LLM_AUTH_HEADER_NAME`（認証ヘッダー）と `OCR_LLM_EXTRA_HEADERS`（追加ヘッダー）を両方設定した場合は、ワークフロー内で両者がカンマ区切りでマージされ、`ocr config set llm.extra_headers` が一度だけ実行されて既存のヘッダー設定が単一の文字列として更新されます。
 
+### PRレビューのバッチサイズ設定
+
+OCR Engineは変更差分をバッチに分割し、各バッチを逐次レビューします。Repository Variablesで以下を調整できます（未設定時は新既定値）。
+
+| Variable | 既定値 / 上限 | 旧設定に戻す値 |
+| --- | ---: | ---: |
+| `ANTIGRAVITY_MAX_DIFF_CHARS` | 40000文字 | 20000 |
+| `ANTIGRAVITY_MAX_FILES_PER_BATCH` | 20ファイル | 10 |
+
+正の整数を指定してください。既存の制限解決関数により上限超過は上限へ、0以下は1へ丸められ、数値として解釈できない場合は既定値になります。Promptの60,000 UTF-8 bytes上限（`OCR_MAX_PROMPT_BYTES`で縮小可能）を維持し、超過するバッチは分割します。変更レコードのCoverageと実行Receiptの検証も維持されます。並列化は未導入で、バッチ数削減が処理時間短縮を保証するわけではありません。
+
 ### 判断特化LLM（Decisions API）の設定
 
 判断特化LLMはレビューを実行するLLMとは別に、PRメタデータからレビュー戦略を選択します。
