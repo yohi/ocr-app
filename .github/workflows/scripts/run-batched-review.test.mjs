@@ -942,3 +942,58 @@ test('parallel rate-limit stop joins in-flight work without starting more batche
   assert.equal(result.coverage, 0);
   assert.equal(receipts.filter(value => value.status === 'unexecuted').length, 3);
 });
+
+test('parallel certified Hosts share quota and preserve an interleaved valid attempt stream', async () => {
+  const { runHost } = await import('./antigravity-host.mjs');
+  const { createParallelQuotaPoolState, parseQuotaPoolConfig } = await import('./review-quota-pools.mjs');
+  const { validateParallelQuotaHistory, validateAttemptOrder, validateRoutingAttempts } = await import('./routing-attempts.mjs');
+  const { attested, context, batches } = certifiedQuotaBatchFixture(7);
+  const primary = 'claude-opus-5-5-high', samePool = 'claude-sonnet-5-5-high', fallback = 'gemini-4-argon-high';
+  const config = { schema_version: '1', max_recovery_probes: 1, pools: [
+    { pool_id: 'claude', models: [primary, samePool] },
+    { pool_id: 'gemini', models: [fallback] },
+  ] };
+  const catalog = { models: [
+    { model_id: primary, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [samePool, fallback] },
+    { model_id: samePool, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [] },
+    { model_id: fallback, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [] },
+  ] };
+  const poolState = createParallelQuotaPoolState({ config });
+  const journal = [], spawns = [];
+  let active = 0, peak = 0;
+  const rateLimit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n';
+  const good = { schema_version: '1.0', mode: 'review', status: 'success', coverage: 1, findings: [], message: '' };
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    invokeBatch: (batch, index, { recordAttempt }) => runHost({
+      prompt: batch.prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: primary, fallbackModels: [samePool, fallback], modelCatalog: catalog,
+      ...attested, maxRetries: 0, runAttemptId: (index + 1).toString(16).repeat(32),
+      quotaPoolState: poolState, onAttemptReceipt: recordAttempt, onDiagnostic: () => {},
+      onAttemptEvent: event => journal.push({ ...event, batch_index: index + 1 }),
+      spawn: (_command, args) => {
+        const model = args[args.indexOf('--model') + 1];
+        spawns.push(model);
+        if (model !== fallback) return childFor('', { stderr: rateLimit, exitCode: 3 });
+        active++; peak = Math.max(peak, active);
+        const child = childFor(JSON.stringify(good), { delayMs: 10 });
+        child.once('close', () => { active--; });
+        return child;
+      },
+    }),
+  });
+  assert.equal(result.status, 'success');
+  assert.equal(result.coverage, 1);
+  assert.equal(peak, 3);
+  assert.equal(spawns.filter(model => model === primary).length, 1);
+  assert.equal(spawns.filter(model => model === samePool).length, 0);
+  assert.equal(spawns.filter(model => model === fallback).length, 7);
+  assert.equal(validateParallelQuotaHistory(journal, parseQuotaPoolConfig(config)), true);
+  assert.equal(validateAttemptOrder(journal, null, false).completed.length, 8);
+  const route = { selected_model_id: primary, fallback_models: [samePool, fallback], selected_strategy: 'deep', effective_mode: 'enforce' };
+  const verified = validateRoutingAttempts({ attempts: journal, selectedRoute: route,
+    certifiedBundle: { catalog, evidence: { cli_available_models: [primary, samePool, fallback] } } });
+  assert.equal(verified.successModel, fallback);
+  const reordered = journal.map(value => ({ ...value })).sort((left, right) => left.batch_index - right.batch_index);
+  assert.throws(() => validateParallelQuotaHistory(reordered, parseQuotaPoolConfig(config)), /AUDIT_EVENT_INVALID/);
+});

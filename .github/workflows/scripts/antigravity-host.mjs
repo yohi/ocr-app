@@ -434,19 +434,24 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         // The process or its group is already gone; preserve the timeout result.
       }
     };
-    const finish = (result) => {
+    const finish = (result, deferResolve = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       reviewAbortSignal?.removeEventListener('abort', onReviewAbort);
       removeOutputListeners();
-      resolve(result);
+      if (!deferResolve) resolve(result);
     };
     const terminate = result => {
       if (settled) return;
-      finish(result);
+      // A parallel worker must not reuse its private CLI home while an
+      // earlier timed-out process is still in the termination grace period.
+      finish(result, Boolean(childEnvironment));
       killProcessTree('SIGTERM');
-      setTimeout(() => killProcessTree('SIGKILL'), KILL_GRACE_PERIOD_MS);
+      setTimeout(() => {
+        killProcessTree('SIGKILL');
+        if (childEnvironment) resolve(result);
+      }, KILL_GRACE_PERIOD_MS);
     };
     const onReviewAbort = () => terminate({ error: new Error(reviewStopCode(reviewAbortSignal)), failureKind: 'review_stopped' });
     timer = setTimeout(() => {

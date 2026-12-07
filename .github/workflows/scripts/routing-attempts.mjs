@@ -162,6 +162,10 @@ export function validateParallelQuotaHistory(attempts, trustedQuotaConfig) {
     validateAttemptEvent(event, event.run_attempt_id);
     const time = Date.parse(event.timestamp);
     if (event.quota_protocol !== 'parallel-v1' || time < priorTime) invalid();
+    // Admission, skip and mark are observed synchronously with append. A
+    // completion's probe_consumed proof intentionally refers to admission.
+    if (event.quota && event.quota.kind !== 'probe_consumed' &&
+        event.quota.evaluated_at_ms < priorTime) invalid();
     priorTime = time;
     if (event.event === 'host_completed') continue;
     const pool = poolFor(event.model);

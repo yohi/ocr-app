@@ -118,9 +118,9 @@ test('host creates one run-scoped quota pool state and forwards bounded diagnost
   assert.match(host, /OCR_QUOTA_POOL_TTL_MS:\s*\$\{\{\s*vars\.OCR_QUOTA_POOL_TTL_MS\s*\|\|\s*''\s*\}\}/);
   assert.match(host, /review-model-quota-pools\.json/);
   assert.match(host, /const quotaPoolConfigPath/);
-  assert.match(host, /const result = await runBatchedReview\(/);
-  assert.ok(host.indexOf('let quotaPoolState;') < host.indexOf('const result = await runBatchedReview('));
-  assert.match(host, /quotaPoolState,\s*\.\.\.attemptOptions/);
+  assert.match(host, /result = await runBatchedReview\(/);
+  assert.ok(host.indexOf('let quotaPoolState;') < host.indexOf('result = await runBatchedReview('));
+  assert.match(host, /quotaPoolState,\s*reviewAbortSignal: headGuard\.signal,\s*\.\.\.attemptOptions/);
   assert.match(host, /parseQuotaPoolDiagnostic\(line\)/);
   assert.match(host, /!quotaPool/);
 });
@@ -143,7 +143,7 @@ test('off mode retains legacy Host and skips routing steps', () => {
   assert.match(host, /trustedInputs = !routingEnabled \? \{\} : \{/);
   assert.match(host, /const repoIdentity = \{ repo_id: targetRepo\.id, full_name: targetRepo\.full_name \};/);
   assert.match(host, /authorityParams: !routingEnabled \? undefined/);
-  assert.match(host, /runHost: options => runHost\(\{[\s\S]*?cwd: 'target-repo',[\s\S]*?\.\.\.options,[\s\S]*?modelCatalog: options\.modelCatalog \?\? catalog,/);
+  assert.match(host, /runHost: options => runHost\(\{[\s\S]*?cwd: workspace\?\.cwd \?\? 'target-repo',[\s\S]*?\.\.\.options,[\s\S]*?modelCatalog: options\.modelCatalog \?\? catalog,/);
   assert.match(host, /onProgress: chunk => process\.stderr\.write\(chunk\)/);
 });
 

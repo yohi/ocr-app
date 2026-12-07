@@ -29,7 +29,10 @@ export function createReviewWorkerWorkspaces({ runTemp, env = process.env, count
       }
       // Keep the restrictive settings in the CLI's expected home location;
       // only the child environment changes, never the attestation environment.
-      return Object.freeze({ cwd, childEnvironment: Object.freeze({ ...env, HOME: home,
+      const childEnv = Object.fromEntries(['PATH', 'LANG', 'LC_ALL', 'SSL_CERT_FILE', 'SSL_CERT_DIR']
+        .filter(key => typeof env[key] === 'string').map(key => [key, env[key]]));
+      return Object.freeze({ cwd, childEnvironment: Object.freeze({ ...childEnv,
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true', HOME: home,
         XDG_CONFIG_HOME: join(worker, 'config'), XDG_CACHE_HOME: join(worker, 'cache'),
         XDG_DATA_HOME: join(worker, 'data'), XDG_STATE_HOME: join(worker, 'state'),
         TMPDIR: join(worker, 'tmp') }) });
