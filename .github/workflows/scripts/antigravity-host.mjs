@@ -141,8 +141,8 @@ function parsePositiveInteger(value, fallback, maximum) {
 
 export function resolveBatchLimits(env = process.env) {
   return {
-    maxDiffChars: parsePositiveInteger(env.ANTIGRAVITY_MAX_DIFF_CHARS, 20_000, 40_000),
-    maxFilesPerBatch: parsePositiveInteger(env.ANTIGRAVITY_MAX_FILES_PER_BATCH, 10, 20),
+    maxDiffChars: parsePositiveInteger(env.ANTIGRAVITY_MAX_DIFF_CHARS, 40_000, 40_000),
+    maxFilesPerBatch: parsePositiveInteger(env.ANTIGRAVITY_MAX_FILES_PER_BATCH, 20, 20),
   };
 }
 

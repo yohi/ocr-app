@@ -621,8 +621,8 @@ function normalizeLimits(limits = {}) {
     ? Math.min(value, max)
     : fallback;
   return {
-    maxDiffChars: positive(limits.maxDiffChars, 20_000, MAX_DIFF_CHARS),
-    maxFilesPerBatch: positive(limits.maxFilesPerBatch, 10, MAX_FILES_PER_BATCH),
+    maxDiffChars: positive(limits.maxDiffChars, MAX_DIFF_CHARS, MAX_DIFF_CHARS),
+    maxFilesPerBatch: positive(limits.maxFilesPerBatch, MAX_FILES_PER_BATCH, MAX_FILES_PER_BATCH),
     maxPromptBytes: positive(limits.maxPromptBytes, DEFAULT_MAX_PROMPT_BYTES, DEFAULT_MAX_PROMPT_BYTES),
   };
 }

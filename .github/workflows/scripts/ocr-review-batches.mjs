@@ -125,8 +125,8 @@ export function splitDiffByHunks(diff, maxChars) {
 export function groupFilesIntoBatches({ files, diffByFile, relations, limits } = {}) {
   const fileList = Array.isArray(files) ? [...new Set(files.filter(SAFE_PATH))] : [];
   const diffMap = diffByFile && typeof diffByFile === 'object' ? diffByFile : {};
-  const maxChars = Number.isSafeInteger(limits?.maxDiffChars) && limits.maxDiffChars > 0 ? limits.maxDiffChars : 20_000;
-  const maxFiles = Number.isSafeInteger(limits?.maxFilesPerBatch) && limits.maxFilesPerBatch > 0 ? limits.maxFilesPerBatch : 10;
+  const maxChars = Number.isSafeInteger(limits?.maxDiffChars) && limits.maxDiffChars > 0 ? limits.maxDiffChars : 40_000;
+  const maxFiles = Number.isSafeInteger(limits?.maxFilesPerBatch) && limits.maxFilesPerBatch > 0 ? limits.maxFilesPerBatch : 20;
   const parent = new Map(fileList.map(file => [file, file]));
   const find = file => {
     let root = file;

@@ -1156,6 +1156,37 @@ test('multiple hunk splits preserve every changed record exactly once', {
   assert.equal(new Set(result.batches.flatMap(batch => batch.recordIds)).size, 4);
 });
 
+test('larger batch defaults reduce model invocations while preserving exact change coverage and UTF-8 prompt budget', () => {
+  const oldLimits = { maxDiffChars: 20_000, maxFilesPerBatch: 10, maxPromptBytes: 60_000 };
+  for (const fixture of [
+    { count: 12, oldText: 'a'.repeat(5_500), newText: 'b'.repeat(5_500), expected: [12, 4] },
+    { count: 24, oldText: 'old', newText: 'new', expected: [3, 2] },
+    { count: 12, oldText: '界'.repeat(5_500), newText: '語'.repeat(5_500) },
+  ]) {
+    const files = Array.from({ length: fixture.count }, (_, index) => `src/perf-${index}.js`);
+    const context = contextForDiff(files.map(path =>
+      makeDiff(path, fixture.oldText, fixture.newText)).join('\n'), files);
+    const input = { context, evidence: [], prNumber: 7 };
+    const oldPlan = compiler.compileReviewBatches({ ...input, limits: oldLimits });
+    const newPlan = compiler.compileReviewBatches(input);
+    if (fixture.expected) {
+      assert.deepEqual([oldPlan.batches.length, newPlan.batches.length], fixture.expected);
+    }
+    for (const [plan, limits] of [[oldPlan, oldLimits], [newPlan, {}]]) {
+      assert.equal(plan.coverage.complete, true);
+      assert.equal(compiler.validateBatchPlan({ ...input, batches: plan.batches, limits }).complete, true);
+      assert.deepEqual(plan.batches.flatMap(batch => batch.recordIds).sort(),
+        context.internalContext.records.map(record => record.id).sort());
+      for (const batch of plan.batches) {
+        assert.equal(batch.promptBytes, Buffer.byteLength(batch.prompt, 'utf8'));
+        assert.ok(batch.promptBytes <= 60_000);
+        assert.ok(batch.diff.length <= (limits.maxDiffChars ?? 40_000));
+        assert.ok(batch.files.length <= (limits.maxFilesPerBatch ?? 20));
+      }
+    }
+  }
+});
+
 test('compiler rejects unsplittable changed lines and more than 100 batches', {
   skip: !hasCompilerApi,
 }, () => {
