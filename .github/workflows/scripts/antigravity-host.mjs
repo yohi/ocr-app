@@ -8,6 +8,7 @@ import { isSafeTerminalModelId } from './terminal-model-authorization.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
 import { isRateLimitExhausted, markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 import { markReviewTimeout } from './ocr-review-timeout-signal.mjs';
+import { reviewStopCode } from './review-head-guard.mjs';
 import { authorizePhaseAAttempt as denyPhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
 
 const SCHEMA_VERSION = '1.0';
@@ -262,7 +263,7 @@ function cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, modelId) {
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
   authorizeBeforeSpawn, authorizePhaseAAttempt = denyPhaseAAttempt, phaseAAttempt,
-  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate }) {
+  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate, reviewAbortSignal }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   if (phaseAAttempt !== undefined) {
     if (mode !== REVIEW_MODE || !matchesPhaseAAttempt(phaseAAttempt, prompt)
@@ -322,6 +323,10 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
       cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       return { error: new Error('ROUTING_EXECUTABLE_NOT_ATTESTED'), failureKind: 'spawn_failed' };
     }
+  }
+  if (reviewAbortSignal?.aborted) {
+    cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
+    return { error: new Error(reviewStopCode(reviewAbortSignal)), failureKind: 'spawn_failed' };
   }
   return new Promise((resolve) => {
     let stdout = '';
@@ -432,13 +437,19 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      reviewAbortSignal?.removeEventListener('abort', onReviewAbort);
       removeOutputListeners();
       resolve(result);
     };
-    timer = setTimeout(() => {
-      finish({ error: new Error('Antigravity host timed out'), failureKind: 'timeout' });
+    const terminate = result => {
+      if (settled) return;
+      finish(result);
       killProcessTree('SIGTERM');
       setTimeout(() => killProcessTree('SIGKILL'), KILL_GRACE_PERIOD_MS);
+    };
+    const onReviewAbort = () => terminate({ error: new Error(reviewStopCode(reviewAbortSignal)), failureKind: 'review_stopped' });
+    timer = setTimeout(() => {
+      terminate({ error: new Error('Antigravity host timed out'), failureKind: 'timeout' });
     }, timeoutMs);
 
     child.stdout?.on('data', onStdout);
@@ -494,6 +505,8 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         return;
       }
     }
+    reviewAbortSignal?.addEventListener('abort', onReviewAbort, { once: true });
+    if (reviewAbortSignal?.aborted) { onReviewAbort(); return; }
     child.stdin.write(inputLine);
     child.stdin.end();
   });
@@ -550,6 +563,7 @@ async function runMode({
   onPhaseAAttemptReceipt,
   decisionLlmEnabled = false,
   quotaPoolState,
+  reviewAbortSignal,
 }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
   const auditId = typeof runAttemptId === 'string' && /^[a-f0-9]{32}$/i.test(runAttemptId)
@@ -591,6 +605,7 @@ async function runMode({
     return result;
   };
   const fixedFailure = code => complete(failure(mode, code));
+  if (reviewAbortSignal?.aborted) return fixedFailure(reviewStopCode(reviewAbortSignal));
   const recordPhaseAttempt = ({ attemptIndex: index, modelId, status } = {}) => {
     if (typeof onAttemptReceipt === 'function') {
       try {
@@ -751,6 +766,7 @@ async function runMode({
   const attempts = Math.max(1, maxRetries + 1);
   let allCandidatesRateLimited = true;
   for (let modelIndex = 0; modelIndex < models.length; modelIndex++) {
+    if (reviewAbortSignal?.aborted) return fixedFailure(reviewStopCode(reviewAbortSignal));
     const currentModel = models[modelIndex];
     let candidateRateLimited = false;
     const candidateFailure = message => {
@@ -799,6 +815,10 @@ async function runMode({
     let shouldFallback = false;
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (reviewAbortSignal?.aborted) {
+        cancelQuotaRecoveryProbe(usableQuotaPoolState, quotaGate, currentModel);
+        return fixedFailure(reviewStopCode(reviewAbortSignal));
+      }
       const currentIndex = ++attemptIndex;
       const startedAt = Date.now();
       if (routingMode === 'shadow' || certifiedRoute) {
@@ -835,6 +855,7 @@ async function runMode({
           independentTerminalModel,
           quotaPoolState: usableQuotaPoolState,
           quotaGate,
+          reviewAbortSignal,
         });
       } catch (error) {
         childResult = { error };
@@ -939,6 +960,7 @@ async function runMode({
         status: attemptResult === 'host_validated_success' ? 'success' : 'failed',
       })) return complete(failure(mode,
         phaseAAttempt === undefined ? 'ATTEMPT_RECEIPT_UNAVAILABLE' : 'PHASE_A_RECEIPT_UNAVAILABLE'));
+      if (reviewAbortSignal?.aborted) return fixedFailure(reviewStopCode(reviewAbortSignal));
       if (!validatedResult || validatedResult.status === 'failed') {
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }

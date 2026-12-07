@@ -10,6 +10,7 @@ const PREPARE_CODES = new Set([
 const PREPARE_STAGES = new Set(['AUTHORITY_INITIAL_LOAD', 'AUTHORITY_REFRESH_LOAD', 'OTHER']);
 const HOST_CODES = new Set([
   'REVIEW_EXECUTION_FAILED', 'ROUTING_ACTIVATION_DENIED',
+  'HEAD_CHANGED', 'HEAD_VALIDATION_FAILED',
   'ROUTING_AUTHORITY_UNAVAILABLE', 'AUDIT_INCOMPLETE',
   'MODEL_REPORTED_FAILURE', 'REVIEW_INPUT_INCOMPLETE', 'INVALID_REVIEW_INPUT',
   'INVALID_FALLBACK_MODELS', 'NO_SELECTED_REVIEW_ROUTE',
@@ -192,6 +193,8 @@ const GUIDANCE = Object.freeze({
   ROUTING_SOURCE_MANIFEST_INVALID: 'ルーティングのSource Manifest整合性を確認してください。',
   ROUTE_SCHEMA_INVALID: '選択ルートのスキーマと許可モデルを確認してください。',
   REVIEW_EXECUTION_FAILED: '下記の失敗段階を確認してください。認証エラーと断定できる情報ではありません。',
+  HEAD_CHANGED: '対象PRのHEAD更新を検出したため、古いレビューを中止しました。',
+  HEAD_VALIDATION_FAILED: '対象PRの現在のHEADを確認できず、レビューを安全側で停止しました。',
   MODEL_REPORTED_FAILURE: 'モデル側の処理失敗や一時的な提供状況を確認してください。',
   REVIEW_INPUT_INCOMPLETE: '入力サイズが上限を超えた可能性があります。差分の削減または分割レビューを確認してください。',
   INVALID_FALLBACK_MODELS: '選択モデル・Fallbackの許可リストと能力Tierを確認してください。',
@@ -223,6 +226,12 @@ const REASON_LABELS = Object.freeze({
 });
 
 export function publicFailureDiagnosticFromEnv(env = {}) {
+  const headStop = fixed(env.REVIEW_HEAD_STOP_REASON, new Set(['HEAD_CHANGED', 'HEAD_VALIDATION_FAILED']));
+  if (headStop) return [
+    '**失敗工程:** PR HEAD確認',
+    `**診断コード:** \`${headStop}\``,
+    `**確認事項:** ${GUIDANCE[headStop]}`,
+  ].join('\n');
   const prepareCode = fixed(env.PREPARE_FAILURE_CODE, PREPARE_CODES);
   if (prepareCode) {
     const stage = fixed(env.PREPARE_FAILURE_STAGE, PREPARE_STAGES) ?? 'OTHER';

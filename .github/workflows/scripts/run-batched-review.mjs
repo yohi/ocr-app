@@ -2,6 +2,7 @@ import { validateBatchPlan, splitTimedOutReviewBatch } from './ocr-review-contex
 import { mergeBatchResults } from './ocr-review-batches.mjs';
 import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 import { isReviewTimeout } from './ocr-review-timeout-signal.mjs';
+import { reviewStopCode } from './review-head-guard.mjs';
 
 const MAX_BATCHES = 100;
 const ATTEMPT_STATUSES = new Set(['success', 'failed', 'denied']);
@@ -57,6 +58,8 @@ export async function runBatchedReview({
   timeoutRecovery = false,
   onRecoveryReceipt,
   onBatchDiagnostic,
+  reviewAbortSignal,
+  beforeBatch,
 } = {}) {
   const paths = reviewablePaths(context);
   if (paths === null) {
@@ -171,10 +174,20 @@ export async function runBatchedReview({
     };
   }
 
+  // Await the trusted boundary check before each original or recovery batch.
+  // An abort stays latched even if the PR later returns to its old SHA.
+  const canExecute = async () => {
+    if (reviewAbortSignal?.aborted) return false;
+    if (typeof beforeBatch !== 'function') return true;
+    try { return await beforeBatch() === true && !reviewAbortSignal?.aborted; }
+    catch { return false; }
+  };
+  let headCheckStopped = false;
   for (let parentIndex = 0; parentIndex < batches.length; parentIndex += 1) {
     const batch = batches[parentIndex];
     const remainingBatches = batches.length - parentIndex - 1;
-    if (stoppedAtRateLimit || stoppedAtTimeout) {
+    if (!stoppedAtRateLimit && !stoppedAtTimeout && !headCheckStopped && !await canExecute()) headCheckStopped = true;
+    if (stoppedAtRateLimit || stoppedAtTimeout || headCheckStopped || reviewAbortSignal?.aborted) {
       const receipt = makeReceipt(batch, [], 'unexecuted');
       receiptWriteFailed = !reportReceipt(receipt, onExecutionReceipt) || receiptWriteFailed;
       results.push({ ...failure('BATCH_NOT_EXECUTED'), files: [...batch.files], diffPresent: true });
@@ -185,7 +198,9 @@ export async function runBatchedReview({
     // An original failed receipt is never rewritten to claim it succeeded.
     receiptWriteFailed = !reportReceipt(primary.receipt, onExecutionReceipt) || receiptWriteFailed;
     let effective = primary.result;
-    if (primary.rateLimited) {
+    if (reviewAbortSignal?.aborted) {
+      headCheckStopped = true;
+    } else if (primary.rateLimited) {
       stopAtRateLimit(remainingBatches);
     } else if (recoveryEnabled && primary.timedOut) {
       const children = !recoveryUsed && !receiptWriteFailed
@@ -194,12 +209,13 @@ export async function runBatchedReview({
         recoveryUsed = true;
         const recovered = [];
         for (const child of children) {
+          if (!await canExecute()) { headCheckStopped = true; break; }
           const execution = await execute(child, parentIndex, 'recovery');
           const saved = reportReceipt(Object.freeze({ parentBatchId: batch.id, receipt: execution.receipt }), onRecoveryReceipt);
           receiptWriteFailed = !saved || receiptWriteFailed;
           recovered.push(execution.result);
           if (execution.rateLimited) stopAtRateLimit(remainingBatches);
-          if (!saved || execution.rateLimited || execution.receipt.status !== 'success') break;
+          if (!saved || reviewAbortSignal?.aborted || execution.rateLimited || execution.receipt.status !== 'success') break;
         }
         if (recovered.length === children.length && !receiptWriteFailed && !stoppedAtRateLimit) {
           const mergedChildren = mergeBatchResults({ results: recovered, expectedPaths: batch.files });
@@ -216,7 +232,7 @@ export async function runBatchedReview({
   }
 
   const merged = mergeBatchResults({ results, expectedPaths: paths });
-  const complete = !receiptWriteFailed &&
+  const complete = !reviewAbortSignal?.aborted && !headCheckStopped && !receiptWriteFailed &&
     results.length === batches.length &&
     merged.status === 'success' &&
     results.every((result, index) =>
@@ -225,7 +241,8 @@ export async function runBatchedReview({
       Array.isArray(result.files) &&
       result.files.length === batches[index].files.length &&
       result.files.every((path, fileIndex) => path === batches[index].files[fileIndex]));
-  const finalResult = complete ? merged : failure('BATCH_REVIEW_INCOMPLETE');
+  const finalResult = complete ? merged : failure(reviewStopCode(reviewAbortSignal) ??
+    (headCheckStopped ? 'HEAD_VALIDATION_FAILED' : 'BATCH_REVIEW_INCOMPLETE'));
   if (typeof writeResult === 'function') await writeResult(finalResult);
   return finalResult;
 }

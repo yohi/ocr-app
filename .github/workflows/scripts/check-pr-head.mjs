@@ -1,7 +1,9 @@
 import { appendFileSync } from 'node:fs';
 
-export async function fetchCurrentHead({ token, targetRepo, prNumber, fetchImpl = fetch }) {
+export async function fetchCurrentHead({ token, targetRepo, prNumber, fetchImpl = fetch, signal }) {
   const response = await fetchImpl(`https://api.github.com/repos/${targetRepo}/pulls/${prNumber}`, {
+    ...(signal ? { signal } : {}),
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
@@ -21,6 +23,7 @@ export async function run({ env = process.env, fetchImpl = fetch } = {}) {
     targetRepo: env.TARGET_REPO,
     prNumber: env.PR_NUMBER,
     fetchImpl,
+    signal: AbortSignal.timeout(5_000),
   });
   if (actualSha !== env.EXPECTED_SHA) {
     throw Object.assign(new Error('PR head changed while the review was running; refusing to publish stale results'), { code: 'HEAD_CHANGED' });
@@ -31,7 +34,7 @@ export async function run({ env = process.env, fetchImpl = fetch } = {}) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   run().catch((error) => {
     process.exitCode = 1;
-    if (process.env.DECISION_ROUTING_MODE === 'enforce') {
+    if (process.env.DECISION_ROUTING_MODE === 'enforce' || process.env.HEAD_CHECK_FIXED_DIAGNOSTIC === 'true') {
       const reason = error?.code === 'HEAD_CHANGED' ? 'HEAD_CHANGED' : 'HEAD_VALIDATION_FAILED';
       console.error(reason);
       try {

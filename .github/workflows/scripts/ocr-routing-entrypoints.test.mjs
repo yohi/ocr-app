@@ -263,6 +263,10 @@ function fixture(count = 1) {
       } finally { fs.rmSync(runTemp, { recursive: true, force: true }); }
     } },
     'check-pr-head.mjs': { fetchCurrentHead: () => binding.headSha },
+    'review-head-guard.mjs': {
+      createReviewHeadGuard: () => ({ signal: new AbortController().signal, check: async () => true, start() {}, stop() {} }),
+      reviewStopCode: () => null,
+    },
     'post-ocr-comments.mjs': { run: async input => {
       assert.deepEqual(input.args, ['--repo', 'owner/repo', '--pr', '1', '--result', resultPath]);
       assert.equal(input.expectedSha, binding.headSha);
@@ -278,6 +282,27 @@ function fixture(count = 1) {
     return module;
   } };
 }
+
+test('HEAD abort at the final write boundary cannot leave a successful result', async () => {
+  const value = fixture();
+  const controller = new AbortController();
+  value.modules['review-head-guard.mjs'] = {
+    createReviewHeadGuard: () => ({ signal: controller.signal, check: async () => true, start() {}, stop() {} }),
+    reviewStopCode: signal => signal.aborted ? 'HEAD_CHANGED' : null,
+  };
+  const runner = value.modules['run-batched-review.mjs'].runBatchedReview;
+  value.modules['run-batched-review.mjs'].runBatchedReview = async options => {
+    const result = await runner(options);
+    controller.abort('HEAD_CHANGED');
+    return result;
+  };
+  const execution = await execute('Run Antigravity review host', value.imports, { ...value.env, DECISION_ROUTING_MODE: 'off' });
+  const result = JSON.parse(value.files.get('/tmp/ocr-result.json'));
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'HEAD_CHANGED');
+  assert.equal(execution.exitCode, 1);
+  assert.ok(value.outputs.some(output => output.includes('REVIEW_HEAD_STOP_REASON=HEAD_CHANGED')));
+});
 
 test('production off Host entrypoint forwards the immutable Legacy prompt without Phase A authorization', async () => {
   const value = fixture();
