@@ -14,7 +14,7 @@ test('cold pool serializes first admission; warm overlap retains newer 429 and r
   const events = [];
   const event = (batch, model, kind, result, quota) => events.push({
     schema_version: '1', run_attempt_id: String(batch).repeat(32), batch_index: batch,
-    quota_protocol: 'parallel-v1', attempt_index: kind === 'candidate_skipped' ? null : 1,
+    quota_protocol: 'parallel-v1', append_sequence: events.length + 1, attempt_index: kind === 'candidate_skipped' ? null : 1,
     event: kind, model, result, timestamp: new Date(now).toISOString(),
     duration_ms: kind === 'attempt_completed' ? 1 : null, host_status: null, ...(quota ? { quota } : {}),
   });

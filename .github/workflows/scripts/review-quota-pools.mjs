@@ -270,6 +270,7 @@ export function createParallelQuotaPoolState({
   const ttl = checkedTtl(ttlMs);
   const diagnostics = createQuotaPoolState({ config, ttlMs, nowMs });
   const pools = new Map();
+  let halted = false;
   const poolFor = model => parsed.modelPools.get(model) ?? `model:${model}`;
   function state(model) {
     if (typeof model !== 'string' || !model) throw new Error('REVIEW_QUOTA_POOL_MODEL_INVALID');
@@ -308,9 +309,14 @@ export function createParallelQuotaPoolState({
   return Object.freeze({
     parallel: true,
     diagnosticIdentity: diagnostics.diagnosticIdentity,
+    isHalted: () => halted,
+    halt() {
+      halted = true;
+      for (const pool of pools.values()) wake(pool);
+    },
     async acquire(model, signal, onAdmission) {
       const s = state(model);
-      while (!signal?.aborted) {
+      while (!halted && !signal?.aborted) {
         const now = clock();
         if (s.mark && now < s.mark.expiresAtMs) {
           const gate = Object.freeze({ ...evidence(s, now), blocked: true, reason: 'pool_unavailable' });

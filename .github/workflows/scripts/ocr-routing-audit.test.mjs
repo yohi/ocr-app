@@ -1069,3 +1069,44 @@ test('quota-skipped candidates are auditable across batches without fabricated a
   assert.equal(audited.review_quality_measured, false);
   assert.deepEqual(audited.attempted_review_models, [deepModel, terminal]);
 });
+
+test('parallel recorders share the actual append sequence even at the same timestamp', () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-audit-parallel-sequence-'));
+  try {
+    let sequence = 0;
+    const nextAppendSequence = () => ++sequence;
+    const recorders = [1, 2, 3].map(batchIndex => createAttemptRecorder({
+      runTemp, mode: 'enforce', catalog, runAttempt: binding.runAttempt, batchIndex,
+      runAttemptId: String(batchIndex).repeat(32), nextAppendSequence,
+    }));
+    const timestamp = '2026-12-07T00:00:00.000Z';
+    const emit = (index, kind) => {
+      const recorder = recorders[index - 1];
+      const start = kind === 'attempt_started', end = kind === 'host_completed';
+      recorder.onAttemptEvent(event({ run_attempt_id: recorder.runAttemptId, event: kind, timestamp,
+        quota_protocol: 'parallel-v1', attempt_index: end ? null : 1, model: end ? null : deepModel,
+        result: start || end ? null : 'host_validated_success', duration_ms: start || end ? null : 0,
+        host_status: end ? 'success' : null, ...(start ? { quota: { kind: 'admitted', marks: 0,
+          expires_at_ms: null, expires_in_ms: null, evaluated_at_ms: Date.parse(timestamp), recovery_probe: false } } : {}) }));
+    };
+    const finish = index => { emit(index, 'attempt_completed'); emit(index, 'host_completed'); };
+    emit(1, 'attempt_started'); finish(1);
+    emit(2, 'attempt_started'); emit(3, 'attempt_started'); finish(2); finish(3);
+    for (const recorder of recorders) recorder.seal();
+    const journal = readFileSync(join(runTemp, 'ocr-routing', 'attempts.ndjson'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(journal.map(item => item.append_sequence), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const config = parseQuotaPoolConfig({ schema_version: '1', pools: [] });
+    assert.equal(validateQuotaHistory(journal, config, 2), true);
+    const reordered = [...journal].sort((left, right) => left.batch_index - right.batch_index);
+    assert.throws(() => validateQuotaHistory(reordered, config, 2), /AUDIT_EVENT_INVALID/);
+    for (const invalid of [undefined, 0, 1, 3, 2.5]) {
+      const broken = structuredClone(journal);
+      broken[1].append_sequence = invalid;
+      assert.throws(() => validateQuotaHistory(broken, config, 2), /AUDIT_EVENT_INVALID/);
+    }
+    const missing = createAttemptRecorder({ runTemp, mode: 'enforce', catalog, runAttempt: binding.runAttempt, batchIndex: 4 });
+    const { append_sequence, ...raw } = journal[0];
+    assert.throws(() => missing.onAttemptEvent({ ...raw, run_attempt_id: missing.runAttemptId }), /AUDIT_EVENT_INVALID/);
+    assert.throws(() => recorders[0].onAttemptEvent(journal[0]), /AUDIT_EVENT_INVALID/);
+  } finally { rmSync(runTemp, { recursive: true, force: true }); }
+});

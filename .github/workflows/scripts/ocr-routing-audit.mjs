@@ -178,7 +178,7 @@ export function writeRoutingDecision({ runTemp, record, mkdirSync = fs.mkdirSync
   writtenDecisionPaths.add(path);
 }
 
-export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, independentTerminal = null, runAttemptId, runAttempt, batchIndex, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
+export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, independentTerminal = null, runAttemptId, runAttempt, batchIndex, nextAppendSequence, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
   const appliedRoute = mode === 'enforce' || (mode === 'off' && decisionLlmEnabled === true);
   if (!['shadow','enforce'].includes(mode) && !appliedRoute) throw new Error('AUDIT_MODE_INVALID');
   if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) throw new Error('AUDIT_EVENT_INVALID: runAttempt must be a positive safe integer');
@@ -194,8 +194,14 @@ export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = fals
   function onAttemptEvent(event) {
     if (sealed) { markUnavailable('AUDIT_EVENT_INVALID'); return; }
     try {
-      const stamped = Number.isSafeInteger(batchIndex) && batchIndex > 0 && batchIndex <= 100
+      if (Object.hasOwn(event ?? {}, 'append_sequence')) throw new Error('AUDIT_EVENT_INVALID');
+      let stamped = Number.isSafeInteger(batchIndex) && batchIndex > 0 && batchIndex <= 100
         ? { ...event, batch_index: batchIndex } : event;
+      if (event?.quota_protocol === 'parallel-v1') {
+        if (typeof nextAppendSequence !== 'function') throw new Error('AUDIT_EVENT_INVALID');
+        // One synchronous counter shared by all recorders in this Host run.
+        stamped = { ...stamped, append_sequence: nextAppendSequence() };
+      }
       validateAttemptEvent(stamped, boundRunAttemptId, catalog, appliedRoute,
         mode === 'off' && decisionLlmEnabled ? independentTerminal : null);
       appendFileSync(path, `${JSON.stringify(stamped)}\n`, { mode: 0o600, flag: 'a' });

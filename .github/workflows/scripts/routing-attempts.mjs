@@ -4,7 +4,7 @@ import { validatePinnedModelCertification } from './pinned-model-certification.m
 import { independentTerminalForRoute, isSafeTerminalModelId, terminalModelDenialReason } from './terminal-model-authorization.mjs';
 
 const KEYS = ['schema_version', 'run_attempt_id', 'attempt_index', 'event', 'model', 'result', 'timestamp', 'duration_ms', 'host_status'];
-const OPTIONAL_KEYS = ['batch_index', 'quota', 'quota_protocol'];
+const OPTIONAL_KEYS = ['batch_index', 'quota', 'quota_protocol', 'append_sequence'];
 const SKIP_REASONS = ['pool_unavailable', 'probes_exhausted'];
 const RESULTS = ['spawn_failed', 'timeout', 'transport_error', 'invalid_output', 'model_reported_failure', 'host_validated_success', 'host_skipped', 'other_failure'];
 const RANK = { fast: 0, deep: 1 };
@@ -16,7 +16,9 @@ export function validateAttemptEvent(event, runAttemptId, catalog, requireCertif
     || KEYS.some(key => !Object.hasOwn(event, key) || event[key] === undefined)
     || (Object.hasOwn(event, 'batch_index') && (!Number.isSafeInteger(event.batch_index)
       || event.batch_index < 1 || event.batch_index > 100))
-    || (Object.hasOwn(event, 'quota_protocol') && (event.quota_protocol !== 'parallel-v1' || !Number.isSafeInteger(event.batch_index)))
+    || (Object.hasOwn(event, 'quota_protocol') && (event.quota_protocol !== 'parallel-v1' || !Number.isSafeInteger(event.batch_index)
+      || !Number.isSafeInteger(event.append_sequence) || event.append_sequence < 1))
+    || (!Object.hasOwn(event, 'quota_protocol') && Object.hasOwn(event, 'append_sequence'))
     || event.schema_version !== '1' || event.run_attempt_id !== runAttemptId
     || typeof runAttemptId !== 'string' || !/^[a-f0-9]{32}$/.test(runAttemptId)
     || !['attempt_started', 'attempt_completed', 'candidate_skipped', 'host_completed'].includes(event.event)) invalid();
@@ -102,11 +104,11 @@ function readTrustedQuotaConfig() {
 // Select the protocol from the trusted execution condition, not the journal.
 export function assertAuditProtocol(attempts, expectedConcurrency) {
   if (!Array.isArray(attempts) || ![1, 2, 3].includes(expectedConcurrency)) invalid();
-  for (const event of attempts) {
+  for (const [index, event] of attempts.entries()) {
     if (!event || typeof event !== 'object') invalid();
     if (expectedConcurrency === 1) {
-      if (Object.hasOwn(event, 'quota_protocol')) invalid();
-    } else if (event.quota_protocol !== 'parallel-v1' ||
+      if (Object.hasOwn(event, 'quota_protocol') || Object.hasOwn(event, 'append_sequence')) invalid();
+    } else if (event.quota_protocol !== 'parallel-v1' || event.append_sequence !== index + 1 ||
       (event.event === 'attempt_started' && event.quota?.kind !== 'admitted')) invalid();
   }
 }

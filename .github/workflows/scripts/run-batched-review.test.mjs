@@ -933,14 +933,24 @@ test('parallel rate-limit stop joins in-flight work without starting more batche
   const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
   await tick();
   assert.equal(pending.length, 3);
+  let completed = false;
+  void run.then(() => { completed = true; });
   pending[0].finish();
   await tick();
-  pending[1].finish(); pending[2].finish();
+  assert.equal(completed, false);
+  assert.equal(pending.length, 3);
+  pending[1].finish();
+  await tick();
+  assert.equal(completed, false);
+  pending[2].finish();
   const result = await run;
   assert.equal(pending.length, 3);
   assert.equal(result.status, 'failed');
   assert.equal(result.coverage, 0);
   assert.equal(receipts.filter(value => value.status === 'unexecuted').length, 3);
+  assert.equal(receipts.filter(value => value.status === 'failed').length, 1);
+  assert.deepEqual(receipts.filter(value => value.status === 'success').map(value => value.batchId).sort(),
+    [batches[1].id, batches[2].id].sort());
 });
 
 test('parallel certified Hosts share quota and preserve an interleaved valid attempt stream', async () => {
@@ -970,7 +980,7 @@ test('parallel certified Hosts share quota and preserve an interleaved valid att
       model: primary, fallbackModels: [samePool, fallback], modelCatalog: catalog,
       ...attested, maxRetries: 0, runAttemptId: (index + 1).toString(16).repeat(32),
       quotaPoolState: poolState, onAttemptReceipt: recordAttempt, onDiagnostic: () => {},
-      onAttemptEvent: event => journal.push({ ...event, batch_index: index + 1 }),
+      onAttemptEvent: event => journal.push({ ...event, batch_index: index + 1, append_sequence: journal.length + 1 }),
       spawn: (_command, args) => {
         const model = args[args.indexOf('--model') + 1];
         spawns.push(model);
@@ -996,4 +1006,32 @@ test('parallel certified Hosts share quota and preserve an interleaved valid att
   assert.equal(verified.successModel, fallback);
   const reordered = journal.map(value => ({ ...value })).sort((left, right) => left.batch_index - right.batch_index);
   assert.throws(() => validateParallelQuotaHistory(reordered, parseQuotaPoolConfig(config), 3), /AUDIT_EVENT_INVALID/);
+});
+
+test('parallel scheduler stops new parents and joins active workers on unresolved process termination', async () => {
+  const { context, batches } = compiledFixture(Array.from({ length: 6 }, (_, index) => `src/process-${index}.js`));
+  const pending = [], receipts = [];
+  let halted = false;
+  const run = runBatchedReview({ context, batches, prNumber: 123, limits: { maxFilesPerBatch: 1 }, concurrency: 3,
+    isExecutionStopped: () => halted,
+    onExecutionReceipt: value => receipts.push(value),
+    invokeBatch: (_batch, index, { recordAttempt }) => new Promise(resolve => {
+      pending.push(() => {
+        if (index === 0) halted = true;
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: index === 0 ? 'failed' : 'success' });
+        resolve({ status: index === 0 ? 'failed' : 'success', coverage: index === 0 ? 0 : 1, findings: [], message: '' });
+      });
+    }),
+  });
+  const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  await tick();
+  assert.equal(pending.length, 3);
+  pending[0]();
+  await tick();
+  pending[1](); pending[2]();
+  const result = await run;
+  assert.equal(pending.length, 3);
+  assert.equal(result.message, 'AUDIT_INCOMPLETE');
+  assert.equal(result.coverage, 0);
+  assert.equal(receipts.filter(value => value.status === 'unexecuted').length, 3);
 });

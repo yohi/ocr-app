@@ -696,6 +696,7 @@ jobs:
               ...(globalOptIn ? { certificationRepoIdentity: { repo_id: centralRepo.id, full_name: centralRepo.full_name } } : {}),
             };
             const attemptRecorders = [];
+            let appendSequence = 0;
             const executionReceipts = [];
             const recoveryReceipts = [];
             let rateLimitExhausted = false;
@@ -725,6 +726,7 @@ jobs:
               concurrency,
               reviewAbortSignal: headGuard.signal,
               beforeBatch: headGuard.check,
+              isExecutionStopped: () => quotaPoolState?.isHalted?.() === true,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
               timeoutRecovery: process.env.OCR_TIMEOUT_RECOVERY === 'true',
               onRecoveryReceipt: receipt => recoveryReceipts.push(receipt),
@@ -778,6 +780,7 @@ jobs:
                       runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT),
                       batchIndex: index + 1,
                       ...options,
+                      nextAppendSequence: () => ++appendSequence,
                     });
                     attemptRecorders.push(recorder);
                     return recorder;
@@ -825,6 +828,12 @@ jobs:
             } finally {
               headGuard.stop();
               workerWorkspaces?.cleanup();
+            }
+            if (quotaPoolState?.isHalted?.()) {
+              result = { ...failedResult, message: 'AUDIT_INCOMPLETE' };
+              fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(result));
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, 'ROUTE_GUARD_FAILED=true\n');
+              fs.appendFileSync(process.env.GITHUB_ENV, 'HOST_FAILURE_CODE=AUDIT_INCOMPLETE\n');
             }
             const headStop = reviewStopCode(headGuard.signal);
             if (headStop) {

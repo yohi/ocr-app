@@ -63,6 +63,7 @@ export async function runBatchedReview({
   onBatchDiagnostic,
   reviewAbortSignal,
   beforeBatch,
+  isExecutionStopped = () => false,
   concurrency = 1,
 } = {}) {
   const paths = reviewablePaths(context);
@@ -190,7 +191,7 @@ export async function runBatchedReview({
   };
   let headCheckStopped = false;
   let nextParent = 0;
-  const stopped = () => stoppedAtRateLimit || stoppedAtTimeout || headCheckStopped || reviewAbortSignal?.aborted;
+  const stopped = () => stoppedAtRateLimit || stoppedAtTimeout || headCheckStopped || reviewAbortSignal?.aborted || isExecutionStopped();
   const remaining = () => batches.length - startedParents.size;
 
   async function worker(workerIndex) {
@@ -251,7 +252,7 @@ export async function runBatchedReview({
   }
 
   const merged = mergeBatchResults({ results, expectedPaths: paths });
-  const complete = !reviewAbortSignal?.aborted && !headCheckStopped && !receiptWriteFailed &&
+  const complete = !reviewAbortSignal?.aborted && !headCheckStopped && !receiptWriteFailed && !isExecutionStopped() &&
     results.length === batches.length &&
     merged.status === 'success' &&
     results.every((result, index) =>
@@ -261,7 +262,7 @@ export async function runBatchedReview({
       result.files.length === batches[index].files.length &&
       result.files.every((path, fileIndex) => path === batches[index].files[fileIndex]));
   const finalResult = complete ? merged : failure(reviewStopCode(reviewAbortSignal) ??
-    (headCheckStopped ? 'HEAD_VALIDATION_FAILED' : 'BATCH_REVIEW_INCOMPLETE'));
+    (headCheckStopped ? 'HEAD_VALIDATION_FAILED' : isExecutionStopped() ? 'AUDIT_INCOMPLETE' : 'BATCH_REVIEW_INCOMPLETE'));
   if (typeof writeResult === 'function') await writeResult(finalResult);
   return finalResult;
 }

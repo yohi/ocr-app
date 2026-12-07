@@ -891,7 +891,7 @@ function parallelAuditJournal(peak) {
     const start = kind === 'attempt_started', end = kind === 'host_completed';
     const observedAt = ++timestamp;
     events.push({ ...event(), run_attempt_id: batch.toString(16).repeat(32),
-      batch_index: batch, quota_protocol: 'parallel-v1', event: kind,
+      batch_index: batch, quota_protocol: 'parallel-v1', append_sequence: events.length + 1, event: kind,
       timestamp: new Date(observedAt).toISOString(), attempt_index: end ? null : 1,
       model: end ? null : 'primary', result: start || end ? null : 'host_validated_success',
       duration_ms: start || end ? null : 1, host_status: end ? 'success' : null,
@@ -917,7 +917,7 @@ test('trusted execution binding enforces exact protocol and actual concurrency',
     assert.equal(validate(journal, concurrency).successModel, 'primary');
     assert.throws(() => validate(parallelAuditJournal(concurrency + 1), concurrency), /AUDIT_EVENT_INVALID/);
     assert.throws(() => validate(journal, 1), /AUDIT_EVENT_INVALID/);
-    assert.throws(() => validate(journal.map(({ quota_protocol, quota, ...rest }) => rest), concurrency), /AUDIT_EVENT_INVALID/);
+    assert.throws(() => validate(journal.map(({ quota_protocol, quota, append_sequence, ...rest }) => rest), concurrency), /AUDIT_EVENT_INVALID/);
     for (const key of ['quota_protocol', 'quota']) {
       const partial = structuredClone(journal);
       delete partial[0][key];
@@ -945,7 +945,7 @@ test('production finalization and upload reauthorization require the same truste
     value.outputs.length = 0;
     assert.equal((await execute('Reauthorize routing audit upload', value.imports, env)).exitCode, 0);
     assert.ok(value.outputs.includes('AUTHORIZED=true\n'));
-    const noProtocol = journal.map(({ quota_protocol, quota, ...rest }) => rest);
+    const noProtocol = journal.map(({ quota_protocol, quota, append_sequence, ...rest }) => rest);
     for (const invalid of [noProtocol, parallelAuditJournal(concurrency + 1), journal.map((item, i) => i === 0 ? { ...item, quota: undefined } : item)]) {
       store(invalid);
       assert.equal((await execute('Finalize routing audit', value.imports, env)).exitCode, 1);

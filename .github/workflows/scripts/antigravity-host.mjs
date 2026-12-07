@@ -19,6 +19,7 @@ const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_PRINT_TIMEOUT_MS = 300_000;
 const MAX_OUTPUT_CHARS = 1_000_000;
 const KILL_GRACE_PERIOD_MS = 25;
+const PROCESS_CLOSE_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 1_800_000;
 const PHASE_A_DESTINATION = 'antigravity';
 const SHA1_PATTERN = /^[0-9a-f]{40}$/i;
@@ -324,9 +325,9 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
       return { error: new Error('ROUTING_EXECUTABLE_NOT_ATTESTED'), failureKind: 'spawn_failed' };
     }
   }
-  if (reviewAbortSignal?.aborted) {
+  if (reviewAbortSignal?.aborted || quotaPoolState?.isHalted?.()) {
     cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
-    return { error: new Error(reviewStopCode(reviewAbortSignal)), failureKind: 'spawn_failed' };
+    return { error: new Error(reviewStopCode(reviewAbortSignal) ?? 'AUDIT_INCOMPLETE'), failureKind: 'spawn_failed' };
   }
   return new Promise((resolve) => {
     let stdout = '';
@@ -334,6 +335,9 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     let progressBuffer = '';
     let progressLength = 0;
     let settled = false;
+    let terminationResult = null;
+    let graceTimer;
+    let closeTimer;
     const effectiveModel = normalizeAntigravityModel(model);
     const workspace = resolvePath(cwd);
     let timer;
@@ -434,24 +438,45 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         // The process or its group is already gone; preserve the timeout result.
       }
     };
-    const finish = (result, deferResolve = false) => {
+    const finish = result => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(graceTimer);
+      clearTimeout(closeTimer);
       reviewAbortSignal?.removeEventListener('abort', onReviewAbort);
       removeOutputListeners();
-      if (!deferResolve) resolve(result);
+      resolve(result);
     };
     const terminate = result => {
-      if (settled) return;
-      // A parallel worker must not reuse its private CLI home while an
-      // earlier timed-out process is still in the termination grace period.
-      finish(result, Boolean(childEnvironment));
-      killProcessTree('SIGTERM');
-      setTimeout(() => {
+      if (settled || terminationResult) return;
+      if (!childEnvironment) {
+        // Preserve the existing sequential termination behavior.
+        finish(result);
+        killProcessTree('SIGTERM');
+        setTimeout(() => killProcessTree('SIGKILL'), KILL_GRACE_PERIOD_MS);
+        return;
+      }
+      // Parallel admission stays held until close, not merely signal delivery.
+      terminationResult = result;
+      clearTimeout(timer);
+      reviewAbortSignal?.removeEventListener('abort', onReviewAbort);
+      removeOutputListeners();
+      graceTimer = setTimeout(() => {
+        if (settled) return;
+        closeTimer = setTimeout(() => {
+          if (settled) return;
+          // No observed exit: retain the admission and stop the entire run.
+          // Detach local handles so a non-closing pipe cannot hang the job.
+          finish({ error: new Error('PROCESS_EXIT_UNCONFIRMED'), failureKind: 'process_exit_unconfirmed' });
+          for (const stream of [child.stdin, child.stdout, child.stderr]) {
+            try { stream?.destroy?.(); } catch {}
+          }
+          try { child.unref?.(); } catch {}
+        }, PROCESS_CLOSE_TIMEOUT_MS);
         killProcessTree('SIGKILL');
-        if (childEnvironment) resolve(result);
       }, KILL_GRACE_PERIOD_MS);
+      killProcessTree('SIGTERM');
     };
     const onReviewAbort = () => terminate({ error: new Error(reviewStopCode(reviewAbortSignal)), failureKind: 'review_stopped' });
     timer = setTimeout(() => {
@@ -464,13 +489,15 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
       childSpawned = true;
     });
     child.once('error', error => {
-      if (settled) return;
+      if (settled || terminationResult) return;
+      if (childEnvironment && childSpawned) { terminate({ error }); return; }
       if (!childSpawned) cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
       flushProgress();
       finish({ error, failureKind: 'spawn_failed', quotaProbeConsumed: childSpawned });
     });
     child.once('close', (code, signal) => {
       if (settled) return;
+      if (terminationResult) { finish(terminationResult); return; }
       flushProgress();
       if (code !== 0) {
         const errorDetail = stderr.trim() ? `: ${stderr.trim()}` : '';
@@ -496,9 +523,12 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         });
       }
     });
-    child.stdin.once('error', error => {
-      if (!settled) finish({ error });
-    });
+    const onInputError = error => {
+      if (settled || terminationResult) return;
+      if (childEnvironment) terminate({ error });
+      else finish({ error });
+    };
+    child.stdin.once('error', onInputError);
     const inputLine = `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`;
     if (phaseAAttempt !== undefined) {
       let decodedPrompt;
@@ -506,15 +536,21 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
         decodedPrompt = JSON.parse(inputLine)?.message?.content;
       } catch { /* Decode failure is handled as an authorization denial. */ }
       if (!matchesPhaseAAttempt(phaseAAttempt, prompt) || decodedPrompt !== prompt) {
-        finish({ error: new Error('PHASE_A_PROMPT_MISMATCH'), failureKind: 'authorization_denied' });
-        killProcessTree('SIGTERM');
+        const denied = { error: new Error('PHASE_A_PROMPT_MISMATCH'), failureKind: 'authorization_denied' };
+        if (childEnvironment) terminate(denied);
+        else { finish(denied); killProcessTree('SIGTERM'); }
         return;
       }
     }
     reviewAbortSignal?.addEventListener('abort', onReviewAbort, { once: true });
     if (reviewAbortSignal?.aborted) { onReviewAbort(); return; }
-    child.stdin.write(inputLine);
-    child.stdin.end();
+    if (childEnvironment) {
+      try { child.stdin.write(inputLine); child.stdin.end(); }
+      catch (error) { onInputError(error); }
+    } else {
+      child.stdin.write(inputLine);
+      child.stdin.end();
+    }
   });
 }
 
@@ -641,6 +677,7 @@ async function runMode({
   };
   const usableQuotaPoolState = quotaPoolState
     && (parallelQuota ? typeof quotaPoolState.acquire === 'function' && typeof quotaPoolState.release === 'function'
+      && typeof quotaPoolState.halt === 'function' && typeof quotaPoolState.isHalted === 'function'
       : typeof quotaPoolState.evaluate === 'function')
     && typeof quotaPoolState.observeRateLimited === 'function'
     && typeof quotaPoolState.observeSuccess === 'function'
@@ -849,7 +886,7 @@ async function runMode({
               gate.reason, null, null, quotaEvidence('skipped', gate));
           } else startAttempt(gate);
         });
-        if (!quotaGate) return fixedFailure(reviewStopCode(reviewAbortSignal));
+        if (!quotaGate) return fixedFailure(reviewStopCode(reviewAbortSignal) ?? 'AUDIT_INCOMPLETE');
         if (quotaGate.blocked) {
           if (auditIncomplete) return fixedFailure('AUDIT_INCOMPLETE');
           shouldFallback = true;
@@ -857,6 +894,7 @@ async function runMode({
         }
         recoveryProbe = quotaGate.recoveryProbe;
       } else startAttempt(quotaGate);
+      let retainAdmission = false;
       try {
       if (certifiedRoute && auditIncomplete) {
         cancelQuotaRecoveryProbe(usableQuotaPoolState, quotaGate, currentModel);
@@ -894,6 +932,15 @@ async function runMode({
         });
       } catch (error) {
         childResult = { error };
+      }
+      if (parallelQuota && childResult.failureKind === 'process_exit_unconfirmed') {
+        retainAdmission = true;
+        usableQuotaPoolState.halt();
+        // A close was not observed. Do not fabricate attempt_completed or
+        // allow a timeout recovery/fallback to reuse the same worker.
+        auditIncomplete = true;
+        recordPhaseAttempt({ attemptIndex: currentIndex, modelId: currentModel, status: 'failed' });
+        return fixedFailure('AUDIT_INCOMPLETE');
       }
       let attemptResult;
       let validatedResult;
@@ -996,6 +1043,7 @@ async function runMode({
       })) return complete(failure(mode,
         phaseAAttempt === undefined ? 'ATTEMPT_RECEIPT_UNAVAILABLE' : 'PHASE_A_RECEIPT_UNAVAILABLE'));
       if (reviewAbortSignal?.aborted) return fixedFailure(reviewStopCode(reviewAbortSignal));
+      if (parallelQuota && usableQuotaPoolState.isHalted()) return fixedFailure('AUDIT_INCOMPLETE');
       if (!validatedResult || validatedResult.status === 'failed') {
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }
@@ -1059,7 +1107,7 @@ async function runMode({
       }
       return finishCandidateFailure(certifiedRoute ? 'REVIEW_EXECUTION_FAILED' : errorMessage);
       } finally {
-        if (parallelQuota) usableQuotaPoolState.release(currentModel, quotaGate);
+        if (parallelQuota && !retainAdmission) usableQuotaPoolState.release(currentModel, quotaGate);
       }
     }
     if (shouldFallback) {

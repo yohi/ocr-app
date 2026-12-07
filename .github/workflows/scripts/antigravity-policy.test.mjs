@@ -112,7 +112,7 @@ test('trusted markdown rules select only the configured documentation paths', ()
 });
 
 test('workflow policy denies Antigravity tools after trusted context preparation', () => {
-  assert.match(workflow, /concurrency:\n  group: ocr-engine-\$\{\{ github\.event\.client_payload\.target_repo \}\}-\$\{\{ github\.event\.client_payload\.pr_number \}\}\n  cancel-in-progress: false/);
+  assert.match(workflow, /concurrency:\n  group: ocr-engine-\$\{\{ github\.event\.client_payload\.target_repo \}\}-\$\{\{ github\.event\.client_payload\.pr_number \}\}\n(?:  #[^\n]*\n)*  cancel-in-progress: false/);
   const settingsMatch = workflow.match(/const settings = (\{[\s\S]*?\n\s*\});\n\s*fs\.writeFileSync/);
   assert.ok(settingsMatch, 'restrictive settings.json must be written by the workflow');
   const settings = JSON.parse(settingsMatch[1].replace('process.env.OCR_LLM_MODEL', '"configured-model"'));
@@ -124,7 +124,7 @@ test('workflow policy denies Antigravity tools after trusted context preparation
   assert.match(policyStep, /isSafeTerminalModelId\(process\.env\.OCR_LLM_MODEL\)/);
   assert.match(workflow, /steps\.configure-policy\.outcome == 'success'/);
   assert.match(reviewStep, /runHost\(\{/);
-  assert.match(reviewStep, /cwd: 'target-repo'/);
+  assert.match(reviewStep, /cwd: workspace\?\.cwd \?\? 'target-repo'/);
   assert.doesNotMatch(reviewStep, /\b(?:spawnSync|execSync|execFileSync)\s*\(\s*['"](?:agy|curl|wget|npm|rm|sudo)['"]/);
   assert.doesNotMatch(reviewStep, /execFileSync\(\s*['"]git['"]\s*,\s*\[['"](?:push|fetch)['"]/);
   assert.doesNotMatch(reviewStep, /--dangerously-skip-permissions/);

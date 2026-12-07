@@ -20,6 +20,7 @@ import { readInstalledCliIdentity } from './load-review-certification.mjs';
 import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 import { isReviewTimeout } from './ocr-review-timeout-signal.mjs';
 import { createAttemptRecorder } from './ocr-routing-audit.mjs';
+import { createParallelQuotaPoolState } from './review-quota-pools.mjs';
 
 function childFor(output, { stderr = '', stderrChunks = [], exitCode = 0, delayMs = 0 } = {}) {
   const child = new EventEmitter();
@@ -2514,4 +2515,85 @@ test('child stderr cannot forge reserved quota pool diagnostic rows', async () =
     assert.ok(!diagnostics.some(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC')), routingMode);
     assert.ok(!progress.join('').split('\n').some(line => line.startsWith('OCR_QUOTA_POOL_DIAGNOSTIC')), routingMode);
   }
+});
+
+function controlledParallelChild() {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = new EventEmitter();
+  child.stdin.write = () => {};
+  child.stdin.end = () => {};
+  const signals = [];
+  child.kill = signal => { signals.push(signal); };
+  return { child, signals };
+}
+
+function parallelTerminationOptions(state, spawn, onAttemptEvent, timeoutMs = 5_000) {
+  return {
+    prompt: 'Review.', cwd: '/tmp/trusted', childEnvironment: { HOME: '/tmp/private-worker' },
+    routingMode: 'enforce', model: 'cert-primary', fallbackModels: [],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 0,
+    quotaPoolState: state, spawn, onAttemptEvent, timeoutMs, onDiagnostic: () => {},
+  };
+}
+
+test('parallel stdin error and timeout hold admission until the observed close after SIGKILL', async () => {
+  for (const stdinError of [true, false]) {
+    const state = createParallelQuotaPoolState({ config: { schema_version: '1', pools: [] } });
+    const { child, signals } = controlledParallelChild();
+    const events = [];
+    let started, finished = false;
+    const spawned = new Promise(resolve => { started = resolve; });
+    const result = runHost(parallelTerminationOptions(state, () => {
+      queueMicrotask(() => { child.emit('spawn'); started(); });
+      return child;
+    }, event => events.push(event), stdinError ? 5_000 : 5));
+    void result.then(() => { finished = true; });
+    await spawned;
+    let admitted = false;
+    const next = state.acquire('cert-primary', undefined, () => { admitted = true; });
+    if (stdinError) child.stdin.emit('error', new Error('EPIPE'));
+    // Wait on observed signal, not a presumed exact timer duration.
+    const deadline = Date.now() + 500;
+    while (!signals.includes('SIGKILL') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 1));
+    assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+    assert.equal(finished, false);
+    assert.equal(admitted, false);
+    assert.equal(events.some(event => event.event === 'attempt_completed'), false);
+    child.emit('close', null, 'SIGKILL');
+    assert.equal((await result).status, 'failed');
+    const gate = await next;
+    assert.equal(admitted, true);
+    state.release('cert-primary', gate);
+    assert.equal(state.isHalted(), false);
+    assert.equal(events.filter(event => event.event === 'attempt_completed').length, 1);
+  }
+});
+
+test('missing parallel close halts all admission without releasing the unresolved process slot', async () => {
+  const state = createParallelQuotaPoolState({ config: { schema_version: '1', pools: [] } });
+  const { child, signals } = controlledParallelChild();
+  const events = [];
+  let started, spawns = 0;
+  const spawned = new Promise(resolve => { started = resolve; });
+  let releases = 0;
+  const tracked = { ...state, release(...args) { releases++; return state.release(...args); } };
+  const result = runHost(parallelTerminationOptions(tracked, () => {
+    spawns++;
+    queueMicrotask(() => { child.emit('spawn'); started(); });
+    return child;
+  }, event => events.push(event), 5));
+  await spawned;
+  const waiting = state.acquire('cert-primary', undefined, () => assert.fail('halted admission'));
+  assert.equal((await result).message, 'AUDIT_INCOMPLETE');
+  assert.equal(await waiting, null);
+  assert.equal(await state.acquire('cert-fallback-a', undefined, () => assert.fail('halted admission')), null);
+  assert.equal(state.isHalted(), true);
+  assert.equal(releases, 0);
+  assert.equal(spawns, 1);
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(events.some(event => event.event === 'attempt_completed'), false);
+  child.emit('close', null, 'SIGKILL');
+  assert.equal(releases, 0);
 });
