@@ -806,6 +806,10 @@ jobs:
             }
             const headStop = reviewStopCode(headGuard.signal);
             if (headStop) {
+              // An abort observed at the last batch/write boundary must not
+              // leave even an empty or otherwise successful review publishable.
+              result = { ...failedResult, message: headStop };
+              fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(result));
               console.error(`OCR_REVIEW_HEAD_STOP reason=${headStop}`);
               fs.appendFileSync(process.env.GITHUB_OUTPUT, `ROUTE_GUARD_FAILED=true\nREVIEW_HEAD_STOP_REASON=${headStop}\n`);
               fs.appendFileSync(process.env.GITHUB_ENV, `HOST_FAILURE_CODE=${headStop}\n`);

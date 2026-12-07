@@ -226,6 +226,12 @@ const REASON_LABELS = Object.freeze({
 });
 
 export function publicFailureDiagnosticFromEnv(env = {}) {
+  const headStop = fixed(env.REVIEW_HEAD_STOP_REASON, new Set(['HEAD_CHANGED', 'HEAD_VALIDATION_FAILED']));
+  if (headStop) return [
+    '**失敗工程:** PR HEAD確認',
+    `**診断コード:** \`${headStop}\``,
+    `**確認事項:** ${GUIDANCE[headStop]}`,
+  ].join('\n');
   const prepareCode = fixed(env.PREPARE_FAILURE_CODE, PREPARE_CODES);
   if (prepareCode) {
     const stage = fixed(env.PREPARE_FAILURE_STAGE, PREPARE_STAGES) ?? 'OTHER';
