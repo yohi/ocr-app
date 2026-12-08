@@ -40,7 +40,7 @@ const TEST_SNAPSHOTS = {
   headSha: 'a'.repeat(40),
 };
 
-function compiledFixture(paths = ['src/a.js', 'src/b.js']) {
+function compiledFixture(paths = ['src/a.js', 'src/b.js'], limits = { maxFilesPerBatch: 1 }) {
   const diffs = paths.map((path, index) => [
     `diff --git a/${path} b/${path}`,
     `--- a/${path}`,
@@ -73,7 +73,7 @@ function compiledFixture(paths = ['src/a.js', 'src/b.js']) {
   const compiled = compileReviewBatches({
     context,
     evidence: [],
-    limits: { maxFilesPerBatch: 1 },
+    limits,
     prNumber: 123,
   });
   assert.equal(compiled.coverage.complete, true);
@@ -845,6 +845,124 @@ test('timeout recovery never recurses or runs further batches after a failed chi
   assert.equal(recovered.length, 1);
   assert.equal(recovered[0].receipt.status, 'failed');
   assert.deepEqual(receipts.map(value => value.status), ['failed', 'unexecuted']);
+});
+
+test('parallel timeout recovery permits one group per effective worker, with no fourth group or sequential expansion', async () => {
+  for (const [concurrency, timeouts, expectedGroups, expectedStatus] of [
+    [1, 2, 1, 'failed'], [2, 2, 2, 'success'], [3, 3, 3, 'success'], [3, 4, 3, 'failed'],
+  ]) {
+    const limits = { maxFilesPerBatch: 3 };
+    const { context, batches } = compiledFixture(
+      Array.from({ length: 15 }, (_, index) => `src/multi-recovery-${index}.js`), limits);
+    assert.equal(batches.length, 5);
+    const timeoutIds = new Set(batches.slice(0, timeouts).map(batch => batch.id));
+    const receipts = [], recovery = [], indices = [];
+    let active = 0, peak = 0;
+    const result = await runBatchedReview({
+      context, batches, limits, prNumber: 123, concurrency, timeoutRecovery: true,
+      onExecutionReceipt: value => receipts.push(value),
+      onRecoveryReceipt: value => recovery.push(value),
+      invokeBatch: async (batch, index, { recordAttempt }) => {
+        indices.push(index);
+        active++; peak = Math.max(peak, active);
+        await Promise.resolve();
+        active--;
+        const timeout = timeoutIds.has(batch.id);
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: timeout ? 'failed' : 'success' });
+        const value = { status: timeout ? 'failed' : 'success', coverage: timeout ? 0 : 1, findings: [], message: '' };
+        return timeout ? markReviewTimeout(value) : value;
+      },
+    });
+    assert.equal(result.status, expectedStatus);
+    assert.equal(result.coverage, expectedStatus === 'success' ? 1 : 0);
+    assert.equal(peak, concurrency);
+    assert.equal(receipts.length, batches.length);
+    assert.equal(recovery.length, expectedGroups * 3);
+    const recoveredParents = new Set(recovery.map(value => value.parentBatchId));
+    assert.equal(recoveredParents.size, expectedGroups);
+    for (const id of recoveredParents) {
+      const parent = batches.find(batch => batch.id === id);
+      assert.ok(timeoutIds.has(id));
+      const children = recovery.filter(value => value.parentBatchId === id);
+      assert.ok(children.every(value => value.receipt.status === 'success'));
+      assert.deepEqual(children.flatMap(value => value.receipt.recordIds).sort(), [...parent.recordIds].sort());
+    }
+    assert.deepEqual(indices, Array.from({ length: indices.length }, (_, index) => index));
+  }
+});
+
+test('parallel timeout groups reserve the aggregate 100-batch budget before starting children', async () => {
+  const limits = { maxFilesPerBatch: 3 };
+  const { context, batches } = compiledFixture(
+    Array.from({ length: 291 }, (_, index) => `src/recovery-budget-${index}.js`), limits);
+  assert.equal(batches.length, 97);
+  for (const timeouts of [1, 2]) {
+    const timeoutIds = new Set(batches.slice(0, timeouts).map(batch => batch.id));
+    const recovery = [], receipts = [], indices = [];
+    const result = await runBatchedReview({
+      context, batches, limits, prNumber: 123, concurrency: 3, timeoutRecovery: true,
+      onExecutionReceipt: value => receipts.push(value),
+      onRecoveryReceipt: value => recovery.push(value),
+      invokeBatch: async (batch, index, { recordAttempt }) => {
+        indices.push(index);
+        const timeout = timeoutIds.has(batch.id);
+        recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: timeout ? 'failed' : 'success' });
+        const value = { status: timeout ? 'failed' : 'success', coverage: timeout ? 0 : 1, findings: [], message: '' };
+        return timeout ? markReviewTimeout(value) : value;
+      },
+    });
+    assert.equal(receipts.length, 97);
+    assert.equal(result.status, timeouts === 1 ? 'success' : 'failed');
+    assert.equal(result.coverage, timeouts === 1 ? 1 : 0);
+    assert.ok(indices.length <= 100);
+    assert.ok(new Set(recovery.map(value => value.parentBatchId)).size <= 1);
+    if (timeouts === 1) {
+      assert.equal(recovery.length, 3);
+      assert.equal(indices.length, 100);
+    } else {
+      // The first reservation consumes the remaining three slots even
+      // before its children are invoked; the second timeout stops admission.
+      assert.ok(receipts.some(value => value.status === 'unexecuted'));
+    }
+  }
+});
+
+test('a soft stop joins the final in-flight recovery child without permitting further work or partial success', async () => {
+  const limits = { maxFilesPerBatch: 3 };
+  const { context, batches } = compiledFixture(
+    Array.from({ length: 4 }, (_, index) => `src/recovery-stop-${index}.js`), limits);
+  assert.equal(batches.length, 2);
+  const recovery = [], receipts = [], indices = [];
+  let resolveSecond, resolveLast, lastStartedResolve;
+  const second = new Promise(resolve => { resolveSecond = resolve; });
+  const last = new Promise(resolve => { resolveLast = resolve; });
+  const lastStarted = new Promise(resolve => { lastStartedResolve = resolve; });
+  let childCount = 0;
+  const run = runBatchedReview({
+    context, batches, limits, prNumber: 123, concurrency: 2, timeoutRecovery: true,
+    onExecutionReceipt: value => receipts.push(value),
+    onRecoveryReceipt: value => recovery.push(value),
+    invokeBatch: async (batch, index, { recordAttempt }) => {
+      indices.push(index);
+      const timeout = batches.some(parent => parent.id === batch.id);
+      if (batch.id === batches[1].id) await second;
+      if (!timeout && ++childCount === 3) { lastStartedResolve(); await last; }
+      recordAttempt({ attemptIndex: 1, modelId: 'offline-mock', status: timeout ? 'failed' : 'success' });
+      const value = { status: timeout ? 'failed' : 'success', coverage: timeout ? 0 : 1, findings: [], message: '' };
+      return timeout ? markReviewTimeout(value) : value;
+    },
+  });
+  await lastStarted;
+  resolveSecond();
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+  assert.equal(receipts.length, 2);
+  resolveLast();
+  const result = await run;
+  assert.equal(result.status, 'failed');
+  assert.equal(result.coverage, 0);
+  assert.equal(recovery.length, 3);
+  assert.ok(recovery.every(value => value.receipt.status === 'success'));
+  assert.deepEqual(indices, [0, 1, 2, 3, 4]);
 });
 
 test('HEAD guard stops remaining batches and preserves failed and unexecuted receipts', async () => {

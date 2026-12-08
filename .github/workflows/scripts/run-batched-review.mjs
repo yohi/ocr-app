@@ -95,10 +95,13 @@ export async function runBatchedReview({
   let receiptWriteFailed = false;
   let stoppedAtRateLimit = false;
   let stoppedAtTimeout = false;
-  let recoveryUsed = false;
+  let recoveryGroupsUsed = 0;
+  let reservedRecoveryChildren = 0;
   let executionIndex = 0;
   // Recovery is opt-in at the API boundary and requires a separate receipt
-  // sink. One retry group per run, at most three smaller children, no recursion.
+  // sink. One group per effective worker across the run (max three), with
+  // at most three smaller children per parent and no recursion. Sequential
+  // execution retains its original one-group limit. Reservations are not refunded.
   const recoveryEnabled = timeoutRecovery === true && typeof onRecoveryReceipt === 'function';
 
   const stopAtRateLimit = remainingBatches => {
@@ -191,7 +194,8 @@ export async function runBatchedReview({
   };
   let headCheckStopped = false;
   let nextParent = 0;
-  const stopped = () => stoppedAtRateLimit || stoppedAtTimeout || headCheckStopped || reviewAbortSignal?.aborted || isExecutionStopped();
+  const executionInvalidated = () => headCheckStopped || reviewAbortSignal?.aborted || isExecutionStopped();
+  const stopped = () => stoppedAtRateLimit || stoppedAtTimeout || executionInvalidated();
   const remaining = () => batches.length - startedParents.size;
 
   async function worker(workerIndex) {
@@ -209,10 +213,13 @@ export async function runBatchedReview({
       } else if (primary.rateLimited) {
         stopAtRateLimit(remaining());
       } else if (recoveryEnabled && primary.timedOut && !stopped()) {
-        const children = !recoveryUsed && !receiptWriteFailed
+        const children = recoveryGroupsUsed < workerCount && !receiptWriteFailed
           ? splitTimedOutReviewBatch({ context, batch, evidence, limits, prNumber }) : null;
-        if (children && batches.length + children.length <= MAX_BATCHES) {
-          recoveryUsed = true;
+        if (children && batches.length + reservedRecoveryChildren + children.length <= MAX_BATCHES) {
+          // No await between checking and reserving the entire group. All
+          // workers share these counters, including groups still in flight.
+          recoveryGroupsUsed++;
+          reservedRecoveryChildren += children.length;
           const recovered = [];
           for (const child of children) {
             if (stopped()) break;
@@ -221,11 +228,14 @@ export async function runBatchedReview({
             const execution = await execute(child, parentIndex, 'recovery', workerIndex);
             const saved = reportReceipt(Object.freeze({ parentBatchId: batch.id, receipt: execution.receipt }), onRecoveryReceipt);
             receiptWriteFailed = !saved || receiptWriteFailed;
-            recovered.push(execution.result);
             if (execution.rateLimited) stopAtRateLimit(remaining());
-            if (!saved || stopped() || execution.receipt.status !== 'success') break;
+            if (!saved || execution.receipt.status !== 'success') break;
+            recovered.push(execution.result);
           }
-          if (recovered.length === children.length && !receiptWriteFailed && !stopped()) {
+          // A soft stop forbids new work, but must not discard a fully
+          // successful group that has already finished. Hard invalidation
+          // and receipt failure still prevent consolidation and publication.
+          if (recovered.length === children.length && !receiptWriteFailed && !executionInvalidated()) {
             const mergedChildren = mergeBatchResults({ results: recovered, expectedPaths: batch.files });
             if (mergedChildren.status === 'success' && mergedChildren.coverage === 1) {
               effective = { ...mergedChildren, files: [...batch.files], diffPresent: true };
