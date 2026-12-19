@@ -32,6 +32,10 @@ function isSafeRelativePath(value) {
     !value.split(/[\\/]+/).includes('..');
 }
 
+function isSuperpowersPlanOrSpecMarkdown(filePath) {
+  return /^docs\/superpowers\/(?:plans|specs)\/[^/]+\.md$/.test(filePath);
+}
+
 function isValidSnapshotSet(snapshots) {
   return isRecord(snapshots) &&
     ['baseTipSha', 'mergeBaseSha', 'headSha'].every(key =>
@@ -189,6 +193,21 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
         }
       }
       if (seenPaths.size !== changedByPath.size) issues.add('PREVIEW_FILE_SET_MISMATCH');
+    }
+  }
+
+  if (issues.size === 0 && !changedFiles.every(file => isSuperpowersPlanOrSpecMarkdown(file.path))) {
+    const mixedScopeDocuments = reviewableFiles.filter(file => isSuperpowersPlanOrSpecMarkdown(file.path));
+    for (const file of mixedScopeDocuments) {
+      excludedFiles.push({
+        ...file,
+        exclude_reason: 'mixed_change_scope',
+      });
+    }
+    for (let index = reviewableFiles.length - 1; index >= 0; index -= 1) {
+      if (isSuperpowersPlanOrSpecMarkdown(reviewableFiles[index].path)) {
+        reviewableFiles.splice(index, 1);
+      }
     }
   }
 

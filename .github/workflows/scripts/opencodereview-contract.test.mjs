@@ -39,6 +39,51 @@ const rulesFixture = () => ({
   ],
 });
 
+function boundPreviewForPaths(paths, excludedPaths = []) {
+  const snapshots = {
+    baseTipSha: 'b'.repeat(40),
+    mergeBaseSha: 'c'.repeat(40),
+    headSha: 'd'.repeat(40),
+  };
+  const changedFiles = paths.map(path => ({
+    path,
+    oldPath: path,
+    newPath: path,
+    status: 'modified',
+    insertions: 1,
+    deletions: 0,
+  }));
+  const excludedPathSet = new Set(excludedPaths);
+  const reviewablePaths = paths.filter(path => !excludedPathSet.has(path));
+  const preview = {
+    schema_version: '1',
+    mode: 'range',
+    repository: 'fixture-repo',
+    from: snapshots.baseTipSha,
+    to: snapshots.headSha,
+    merge_base: snapshots.mergeBaseSha,
+    total_files: changedFiles.length,
+    reviewable_count: reviewablePaths.length,
+    excluded_count: excludedPaths.length,
+    total_insertions: changedFiles.length,
+    total_deletions: 0,
+    reviewable_files: reviewablePaths.map(path => ({
+      path,
+      status: 'modified',
+      insertions: 1,
+      deletions: 0,
+    })),
+    excluded_files: excludedPaths.map(path => ({
+      path,
+      status: 'modified',
+      insertions: 1,
+      deletions: 0,
+      exclude_reason: 'unsupported_ext',
+    })),
+  };
+  return { preview, snapshots, changedFiles, ruleDigest: 'e'.repeat(64) };
+}
+
 test('accepts the supported preview contract and allows additive metadata', () => {
   assert.equal(typeof contract.validateOpenCodeReviewPreview, 'function',
     'preview contract validator must be available');
@@ -135,6 +180,84 @@ test('validates preview identity and exact changed-file coverage against immutab
   assert.deepEqual(result.reviewableFiles.map(file => file.path), ['README.md', 'deleted.md', 'renamed.md']);
   assert.deepEqual(result.excludedFiles, [
     { path: 'notes.txt', status: 'added', exclude_reason: 'unsupported_ext' },
+  ]);
+});
+
+test('reviews a spec-only change', () => {
+  const result = contract.validateBoundPreview(boundPreviewForPaths([
+    'docs/superpowers/specs/example-design.md',
+  ]));
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.reviewableFiles, [
+    { path: 'docs/superpowers/specs/example-design.md', status: 'modified' },
+  ]);
+  assert.deepEqual(result.excludedFiles, []);
+});
+
+test('reviews a plan-only change', () => {
+  const result = contract.validateBoundPreview(boundPreviewForPaths([
+    'docs/superpowers/plans/example-plan.md',
+  ]));
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.reviewableFiles, [
+    { path: 'docs/superpowers/plans/example-plan.md', status: 'modified' },
+  ]);
+  assert.deepEqual(result.excludedFiles, []);
+});
+
+test('reviews a spec and plan together when no other path changed', () => {
+  const specPath = 'docs/superpowers/specs/example-design.md';
+  const planPath = 'docs/superpowers/plans/example-plan.md';
+  const result = contract.validateBoundPreview(boundPreviewForPaths([specPath, planPath]));
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.reviewableFiles, [
+    { path: specPath, status: 'modified' },
+    { path: planPath, status: 'modified' },
+  ]);
+  assert.deepEqual(result.excludedFiles, []);
+});
+
+test('excludes spec and plan from a mixed PR while retaining ordinary reviewable files', () => {
+  const specPath = 'docs/superpowers/specs/example-design.md';
+  const planPath = 'docs/superpowers/plans/example-plan.md';
+  const codePath = 'src/feature.js';
+  const readmePath = 'README.md';
+  const result = contract.validateBoundPreview(boundPreviewForPaths([
+    specPath,
+    planPath,
+    codePath,
+    readmePath,
+  ]));
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.reviewableFiles, [
+    { path: codePath, status: 'modified' },
+    { path: readmePath, status: 'modified' },
+  ]);
+  assert.deepEqual(result.excludedFiles, [
+    { path: specPath, status: 'modified', exclude_reason: 'mixed_change_scope' },
+    { path: planPath, status: 'modified', exclude_reason: 'mixed_change_scope' },
+  ]);
+});
+
+test('excludes a single spec when code and nested documentation paths also change', () => {
+  const specPath = 'docs/superpowers/specs/example-design.md';
+  const codePath = 'src/feature.js';
+  const nestedPath = 'docs/superpowers/specs/archive/old-design.md';
+  const result = contract.validateBoundPreview(
+    boundPreviewForPaths([specPath, codePath, nestedPath], [nestedPath]),
+  );
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.reviewableFiles, [
+    { path: codePath, status: 'modified' },
+  ]);
+  assert.deepEqual(result.excludedFiles, [
+    { path: nestedPath, status: 'modified', exclude_reason: 'unsupported_ext' },
+    { path: specPath, status: 'modified', exclude_reason: 'mixed_change_scope' },
   ]);
 });
 
