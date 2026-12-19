@@ -204,7 +204,7 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
 
   if (issues.size === 0 && changedFiles.some(file => !isSuperpowersPlanOrSpecMarkdown(file.path))) {
     reviewableFiles = reviewableFiles.filter(file => {
-      if (!isSuperpowersPlanOrSpecMarkdown(file.path)) return true;
+      if (!isMixedScopeSuperpowersMarkdown(file.path, changedFiles)) return true;
 
       excludedFiles.push({
         ...file,
