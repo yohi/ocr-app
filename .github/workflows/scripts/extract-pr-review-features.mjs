@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { isMixedScopeSuperpowersMarkdown } from './opencodereview-contract.mjs';
 
 const execFile = promisify(nodeExecFile);
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -240,7 +241,8 @@ export async function extractPRFeatures({ cwd, baseRef, headSha, preview, runGit
     const results = await Promise.all(args.map(gitArgs => runGit('git', gitArgs, { cwd })));
     if (results.some(output => !Buffer.isBuffer(output)) || results.reduce((total, output) => total + output.length, 0) > maxOutputBytes) throw new Error('Git output exceeds byte limit');
     const files = parseNulGitChangeRecords({ nameStatus: results[0], numstat: results[1], rawMode: results[2] });
-    return classify(files, paths, headSha);
+    const effectivePaths = paths.filter(path => !isMixedScopeSuperpowersMarkdown(path, files));
+    return classify(files, effectivePaths, headSha);
   } catch {
     return incompleteFeatures(headSha, preview);
   }

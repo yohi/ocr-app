@@ -368,6 +368,64 @@ for (const mode of ['shadow', 'enforce']) {
   });
 }
 
+test('mixed plan/spec-only review targets do not issue a Decision API request', async () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-mixed-empty-'));
+  const specPath = 'docs/superpowers/specs/example.md';
+  const binaryPath = 'assets/image.png';
+  let decisionPosts = 0;
+  try {
+    const environment = {
+      ...env('shadow'),
+      DECISION_LLM_ENABLED: 'true',
+      RUNNER_TEMP: runTemp,
+      OCR_PREVIEW_PATH: join(runTemp, 'preview.json'),
+      BASE_REF: 'main',
+      TARGET_REPO: 'owner/repo',
+      GITHUB_TOKEN: 'test-token',
+      OPENROUTER_API_KEY: 'test-key',
+    };
+    writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({
+      reviewable_files: [{ path: specPath }],
+      excluded_files: [{ path: binaryPath, exclude_reason: 'unsupported_ext' }],
+    }));
+    const head = 'a'.repeat(40);
+    const base = 'b'.repeat(40);
+    const trust = trustedInputs('shadow');
+    const result = await prepareRoutingStep({
+      env: environment,
+      trustedInputs: { ...trust, egressPolicy: allowedEgressPolicyFixture },
+      now: () => '2026-01-01T00:00:00.000Z',
+      fetchRepoIdentity: async () => ({ id: 1, full_name: 'owner/repo' }),
+      fetchImpl: async (_url, options) => {
+        if (options.method === 'POST') {
+          decisionPosts++;
+          throw new Error('Decision API must not be called for an empty effective review scope');
+        }
+        return { ok: true, json: async () => ({ id: 1, full_name: 'owner/repo', private: true, visibility: 'private' }) };
+      },
+      runGit: async (_command, args) => {
+        if (args[0] === 'config') return Buffer.from('https://github.com/owner/repo.git\n');
+        if (args[0] === 'rev-parse') return Buffer.from(`${head}\n`);
+        if (args[0] === 'merge-base') return Buffer.from(`${base}\n`);
+        if (args.includes('--name-status')) return Buffer.from(`M\0${specPath}\0M\0${binaryPath}\0`);
+        if (args.includes('--numstat')) return Buffer.from(`1\t0\t${specPath}\0-\t-\t${binaryPath}\0`);
+        if (args.includes('--raw')) return Buffer.from([
+          `:100644 100644 ${base} ${head} M\0${specPath}\0`,
+          `:100644 100644 ${base} ${head} M\0${binaryPath}\0`,
+        ].join(''));
+        return Buffer.alloc(0);
+      },
+    });
+
+    assert.equal(decisionPosts, 0);
+    assert.equal(result.route.reviewable_file_count, 0);
+    assert.equal(result.route.decision_status, 'not_requested');
+    assert.equal(result.decisionRecord.reviewable_file_count, 0);
+  } finally {
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+});
+
 test('checkout identity is independent of matching dispatch and CHECKOUT_REPO values', async () => {
   const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-checkout-mismatch-'));
   let decisionPosts = 0;

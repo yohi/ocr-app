@@ -36,6 +36,12 @@ function isSuperpowersPlanOrSpecMarkdown(filePath) {
   return /^docs\/superpowers\/(?:plans|specs)\/[^/]+\.md$/.test(filePath);
 }
 
+export function isMixedScopeSuperpowersMarkdown(filePath, changedFiles) {
+  return isSuperpowersPlanOrSpecMarkdown(filePath) &&
+    Array.isArray(changedFiles) &&
+    changedFiles.some(file => !isSuperpowersPlanOrSpecMarkdown(file.path));
+}
+
 function isValidSnapshotSet(snapshots) {
   return isRecord(snapshots) &&
     ['baseTipSha', 'mergeBaseSha', 'headSha'].every(key =>
@@ -196,7 +202,7 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
     }
   }
 
-  if (issues.size === 0 && !changedFiles.every(file => isSuperpowersPlanOrSpecMarkdown(file.path))) {
+  if (issues.size === 0 && changedFiles.some(file => !isSuperpowersPlanOrSpecMarkdown(file.path))) {
     const mixedScopeDocuments = reviewableFiles.filter(file => isSuperpowersPlanOrSpecMarkdown(file.path));
     for (const file of mixedScopeDocuments) {
       excludedFiles.push({
@@ -205,7 +211,7 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
       });
     }
     for (let index = reviewableFiles.length - 1; index >= 0; index -= 1) {
-      if (isSuperpowersPlanOrSpecMarkdown(reviewableFiles[index].path)) {
+      if (isMixedScopeSuperpowersMarkdown(reviewableFiles[index].path, changedFiles)) {
         reviewableFiles.splice(index, 1);
       }
     }
