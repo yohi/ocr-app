@@ -91,7 +91,7 @@ export function validateOpenCodeReviewPreview(preview) {
 
 export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDigest } = {}) {
   const issues = new Set();
-  const reviewableFiles = [];
+  let reviewableFiles = [];
   const excludedFiles = [];
 
   if (!isValidSnapshotSet(snapshots)) issues.add('SNAPSHOT_IDENTITY_INVALID');
@@ -203,18 +203,15 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
   }
 
   if (issues.size === 0 && changedFiles.some(file => !isSuperpowersPlanOrSpecMarkdown(file.path))) {
-    const mixedScopeDocuments = reviewableFiles.filter(file => isSuperpowersPlanOrSpecMarkdown(file.path));
-    for (const file of mixedScopeDocuments) {
+    reviewableFiles = reviewableFiles.filter(file => {
+      if (!isSuperpowersPlanOrSpecMarkdown(file.path)) return true;
+
       excludedFiles.push({
         ...file,
         exclude_reason: 'mixed_change_scope',
       });
-    }
-    for (let index = reviewableFiles.length - 1; index >= 0; index -= 1) {
-      if (isMixedScopeSuperpowersMarkdown(reviewableFiles[index].path, changedFiles)) {
-        reviewableFiles.splice(index, 1);
-      }
-    }
+      return false;
+    });
   }
 
   return Object.freeze({
