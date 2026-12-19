@@ -3,6 +3,29 @@ import test from 'node:test';
 import { extractPRFeatures, parseNulGitChangeRecords } from './extract-pr-review-features.mjs';
 
 const nul = (...parts) => Buffer.from(`${parts.join('\0')}\0`);
+const buildFeatureFixture = (changedPaths, reviewablePaths) => {
+  const head = 'b'.repeat(40);
+  const base = 'a'.repeat(40);
+  const outputs = [
+    Buffer.from(`${head}\n`),
+    Buffer.from(`${base}\n`),
+    Buffer.from(`${changedPaths.flatMap(path => ['M', path]).join('\0')}\0`),
+    Buffer.from(`${changedPaths.map(path => `1\t0\t${path}`).join('\0')}\0`),
+    Buffer.from(changedPaths.map(path => `:100644 100644 ${base} ${head} M\0${path}\0`).join('')),
+  ];
+  const preview = { reviewable_files: reviewablePaths.map(path => ({ path })) };
+  return {
+    head,
+    preview,
+    extract: () => extractPRFeatures({
+      cwd: '/target-repo',
+      baseRef: 'main',
+      headSha: head,
+      preview,
+      runGit: async () => outputs.shift(),
+    }),
+  };
+};
 
 test('parses paths containing spaces, tabs, and newlines using NUL framing', () => {
   const records = parseNulGitChangeRecords({
@@ -71,6 +94,50 @@ test('extracts complete features from validated Git metadata even when no paths 
     ['diff', '--no-ext-diff', '--no-textconv', '--numstat', '-z', 'origin/main...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'],
     ['diff', '--no-ext-diff', '--no-textconv', '--raw', '--no-abbrev', '-z', 'origin/main...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'],
   ]);
+});
+
+test('keeps spec and plan reviewable when they are the only changed paths', async () => {
+  const specPath = 'docs/superpowers/specs/example.md';
+  const planPath = 'docs/superpowers/plans/example.md';
+  const fixture = buildFeatureFixture([specPath, planPath], [specPath, planPath]);
+
+  const features = await fixture.extract();
+
+  assert.deepEqual(features.ocr_reviewable_paths, [specPath, planPath]);
+  assert.equal(features.reviewable_file_count, 2);
+  assert.equal(features.all_changed_file_count, 2);
+});
+
+test('routes only non-plan/spec files after mixed changes while preserving the raw preview', async () => {
+  const specPath = 'docs/superpowers/specs/example.md';
+  const planPath = 'docs/superpowers/plans/example.md';
+  const codePath = 'src/feature.js';
+  const readmePath = 'README.md';
+  const fixture = buildFeatureFixture(
+    [specPath, planPath, codePath, readmePath],
+    [specPath, planPath, codePath, readmePath],
+  );
+  const rawPreview = structuredClone(fixture.preview);
+
+  const features = await fixture.extract();
+
+  assert.deepEqual(features.ocr_reviewable_paths, [codePath, readmePath]);
+  assert.equal(features.reviewable_file_count, 2);
+  assert.equal(features.all_changed_file_count, 4);
+  assert.deepEqual(fixture.preview, rawPreview);
+});
+
+test('routes zero files when a mixed change has only plan/spec review targets', async () => {
+  const specPath = 'docs/superpowers/specs/example.md';
+  const binaryPath = 'assets/image.png';
+  const fixture = buildFeatureFixture([specPath, binaryPath], [specPath]);
+  fixture.preview.excluded_files = [{ path: binaryPath, exclude_reason: 'unsupported_ext' }];
+
+  const features = await fixture.extract();
+
+  assert.deepEqual(features.ocr_reviewable_paths, []);
+  assert.equal(features.reviewable_file_count, 0);
+  assert.equal(features.all_changed_file_count, 2);
 });
 
 test('keeps Task 3 classification fail-closed and derives families and areas from both paths', async () => {

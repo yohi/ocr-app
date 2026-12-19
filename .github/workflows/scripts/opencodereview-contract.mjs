@@ -32,6 +32,16 @@ function isSafeRelativePath(value) {
     !value.split(/[\\/]+/).includes('..');
 }
 
+function isSuperpowersPlanOrSpecMarkdown(filePath) {
+  return /^docs\/superpowers\/(?:plans|specs)\/[^/]+\.md$/.test(filePath);
+}
+
+export function isMixedScopeSuperpowersMarkdown(filePath, changedFiles) {
+  return isSuperpowersPlanOrSpecMarkdown(filePath) &&
+    Array.isArray(changedFiles) &&
+    changedFiles.some(file => !isSuperpowersPlanOrSpecMarkdown(file.path));
+}
+
 function isValidSnapshotSet(snapshots) {
   return isRecord(snapshots) &&
     ['baseTipSha', 'mergeBaseSha', 'headSha'].every(key =>
@@ -81,7 +91,7 @@ export function validateOpenCodeReviewPreview(preview) {
 
 export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDigest } = {}) {
   const issues = new Set();
-  const reviewableFiles = [];
+  let reviewableFiles = [];
   const excludedFiles = [];
 
   if (!isValidSnapshotSet(snapshots)) issues.add('SNAPSHOT_IDENTITY_INVALID');
@@ -190,6 +200,18 @@ export function validateBoundPreview({ preview, snapshots, changedFiles, ruleDig
       }
       if (seenPaths.size !== changedByPath.size) issues.add('PREVIEW_FILE_SET_MISMATCH');
     }
+  }
+
+  if (issues.size === 0 && changedFiles.some(file => !isSuperpowersPlanOrSpecMarkdown(file.path))) {
+    reviewableFiles = reviewableFiles.filter(file => {
+      if (!isMixedScopeSuperpowersMarkdown(file.path, changedFiles)) return true;
+
+      excludedFiles.push({
+        ...file,
+        exclude_reason: 'mixed_change_scope',
+      });
+      return false;
+    });
   }
 
   return Object.freeze({
