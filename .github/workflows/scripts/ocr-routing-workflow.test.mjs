@@ -201,7 +201,7 @@ test('workflow compiles only the Phase A helper projection and binds each eviden
   // The shared host-preparation entrypoint owns compilation and validation;
   // its exact evidence array continues into batch execution.
   assert.match(host, /const \{ phaseACompilation, evidence, compiledPlan, planValidation \} = phaseAReview;/);
-  assert.match(host, /const result = await runBatchedReview\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,/);
+  assert.match(host, /result = await runBatchedReview\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,/);
   assert.match(host, /phaseAAttemptOptions\(\{/);
   assert.match(host, /actualMode:\s*phaseACompilation\.actualMode/);
   assert.match(host, /\.\.\.attemptOptions/);

@@ -873,7 +873,9 @@ test('parallel timeout recovery permits one group per effective worker, with no 
         return timeout ? markReviewTimeout(value) : value;
       },
     });
-    assert.equal(result.status, expectedStatus);
+    assert.equal(result.status, expectedStatus, JSON.stringify({
+      concurrency, timeouts, expectedGroups, expectedStatus, result, recoveryCount: recovery.length,
+    }));
     assert.equal(result.coverage, expectedStatus === 'success' ? 1 : 0);
     assert.equal(peak, concurrency);
     assert.equal(receipts.length, batches.length);

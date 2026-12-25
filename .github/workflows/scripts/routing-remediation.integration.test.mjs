@@ -860,7 +860,7 @@ test('failed audit sealing followed by a pre-failed delivery cannot post through
   const runBinding = { workflowRunId: '123', runAttempt: 1, headSha: head, mode: 'enforce' };
   const records = emptyReviewRecords(runBinding);
   writeFileSync(join(runTemp, 'ocr-routing', 'decision.json'), JSON.stringify(records.decisionRecord));
-  assert.throws(() => finalizeRoutingAudit({}), { message: 'AUDIT_SCHEMA_INVALID' });
+  assert.throws(() => finalizeRoutingAudit({}), { message: 'RUN_BINDING_INVALID' });
   const log = effects();
   const result = await publishAndAssertSealed({ env: { GITHUB_TOKEN: 'token', TARGET_REPO: 'owner/repo', PR_NUMBER: '4' },
     runBinding, runTemp, selectedRoute: { selected_model_id: null, fallback_models: [], reviewable_file_count: 0 },
