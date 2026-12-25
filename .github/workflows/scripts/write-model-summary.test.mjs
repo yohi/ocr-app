@@ -323,6 +323,7 @@ test('summary distinguishes decision proposal, effective strategy, risk floor, a
   });
   assert.ok(summary.includes('| 判断特化LLM | 有効 |'));
   assert.ok(summary.includes('| 判断LLMの提案 | `deep` |'));
+  assert.ok(summary.includes('| ポリシー適用後の提案戦略 | `fast` |'));
   assert.ok(summary.includes('| 実効レビュー戦略 | `fast` |'));
   assert.ok(summary.includes('| リスク下限 | `fast` |'));
   assert.ok(summary.includes('| 戦略上限 | `fast` |'));
@@ -338,16 +339,35 @@ test('summary redacts invalid route tier fields to fixed unknown values', () => 
     selectedRoute: {
       decision_proposal: 'private prompt text',
       proposed_strategy: 'private strategy',
-      selected_strategy: 'fast',
+      selected_strategy: 'private selection',
       risk_floor: 'private risk',
       strategy_ceiling: 'private ceiling',
       selected_model_id: modelId,
       route_source: 'deterministic_fallback',
     },
   });
-  assert.doesNotMatch(summary, /private prompt text|private strategy|private risk|private ceiling/);
+  assert.doesNotMatch(summary, /private prompt text|private strategy|private selection|private risk|private ceiling/);
   assert.ok(summary.includes('| 判断LLMの提案 | 未確認 |'));
+  assert.ok(summary.includes('| ポリシー適用後の提案戦略 | 未確認 |'));
   assert.ok(summary.includes('| 実効レビュー戦略 | 未確認 |'));
   assert.ok(summary.includes('| リスク下限 | 未確認 |'));
   assert.ok(summary.includes('| 戦略上限 | 未確認 |'));
+});
+
+test('summary does not present a shadow proposal as the effective strategy', () => {
+  const summary = formatModelSummary({
+    mode: 'shadow',
+    enabled: 'true',
+    selectedRoute: {
+      decision_proposal: 'deep',
+      proposed_strategy: 'fast',
+      selected_strategy: null,
+      risk_floor: 'fast',
+      strategy_ceiling: 'fast',
+      selected_model_id: null,
+      route_source: 'deterministic_fallback',
+    },
+  });
+  assert.ok(summary.includes('| ポリシー適用後の提案戦略 | `fast` |'));
+  assert.ok(summary.includes('| 実効レビュー戦略 | 未確認 |'));
 });

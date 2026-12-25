@@ -104,7 +104,8 @@ export function formatModelSummary({
   }
   const routeSource = selectedRoute ? enumValue(selectedRoute.route_source, ROUTE_SOURCES) : UNKNOWN;
   const decisionProposal = selectedRoute ? enumValue(selectedRoute.decision_proposal, STRATEGIES) : UNKNOWN;
-  const effectiveStrategy = selectedRoute ? enumValue(selectedRoute.proposed_strategy, STRATEGIES) : UNKNOWN;
+  const proposedStrategy = selectedRoute ? enumValue(selectedRoute.proposed_strategy, STRATEGIES) : UNKNOWN;
+  const effectiveStrategy = selectedRoute ? enumValue(selectedRoute.selected_strategy, STRATEGIES) : UNKNOWN;
   const riskFloor = selectedRoute ? enumValue(selectedRoute.risk_floor, STRATEGIES) : UNKNOWN;
   const strategyCeiling = selectedRoute ? enumValue(selectedRoute.strategy_ceiling, STRATEGIES) : UNKNOWN;
   const rows = [
@@ -116,6 +117,7 @@ export function formatModelSummary({
     ['ルーティングモード', enumValue(mode, MODES)],
     ['レビュー既定モデル（設定）', model(configuredReviewModel, trustedReviewModelIds)],
     ['判断LLMの提案', decisionProposal],
+    ['ポリシー適用後の提案戦略', proposedStrategy],
     ['実効レビュー戦略', effectiveStrategy],
     ['リスク下限', riskFloor],
     ['戦略上限', strategyCeiling],
