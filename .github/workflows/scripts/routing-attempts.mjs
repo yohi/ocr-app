@@ -359,7 +359,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
       if (inTerminal ? model !== terminal : index < prior) invalid();
       if (!inTerminal) { prior = index; seenStandard.add(index); }
       const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
-      if (strategyCeiling !== undefined &&
+      if (strategyCeiling !== undefined && entry &&
           (!Object.hasOwn(RANK, entry?.capability_tier) ||
             RANK[entry.capability_tier] < RANK[required] ||
             RANK[entry.capability_tier] > RANK[strategyCeiling])) invalid();

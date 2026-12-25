@@ -986,7 +986,10 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
       effective_mode: 'off', decision_llm_enabled: true, cli_binary_sha256: pinnedInventory.cli_binary_sha256,
       repo_id: 42, repo: 'owner/repo' } };
   assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: selected,
-    certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence() } }), /AUDIT_EVENT_INVALID/);
+    certifiedBundle: { catalog: bundle.catalog, evidence: pinnedEvidence() } }), /AUDIT_EVENT_INVALID/);
+  assert.equal(validateRoutingAttempts({ attempts: chain, selectedRoute: selected,
+    certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence(),
+      terminalAuthorization: bundle.terminalAuthorization } }).successModel, terminal);
   const audited = finalizeStoredAttemptChain({ attempts: chain, runBinding: run,
     selectedRoute: selected, certifiedBundle: bundle, reviewStatus: 'success' });
   assert.equal(audited.host_success_model, terminal);
