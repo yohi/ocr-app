@@ -772,7 +772,11 @@ async function runMode({
     }
     if (terminalCandidateEnabled && hasCeiling) {
       const terminalEntry = byId.get(terminalModel);
-      if (!eligible(terminalEntry) || rank[terminalEntry.capability_tier] < rank[selectedStrategy] ||
+      const independentlyAuthorizedCandidate = independentTerminalModel === terminalModel &&
+        isSafeTerminalModelId(terminalModel) && typeof authorizeBeforeSpawn === 'function';
+      if ((!eligible(terminalEntry) && !independentlyAuthorizedCandidate) ||
+          !Object.hasOwn(rank, terminalEntry?.capability_tier) ||
+          rank[terminalEntry.capability_tier] < rank[selectedStrategy] ||
           rank[terminalEntry.capability_tier] > rank[strategyCeiling]) {
         terminalCandidateEnabled = false;
       }

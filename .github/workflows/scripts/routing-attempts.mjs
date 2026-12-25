@@ -343,10 +343,6 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   if (strategyCeiling !== undefined) {
     if (!Object.hasOwn(RANK, strategyCeiling) || !Object.hasOwn(RANK, required) ||
         RANK[required] > RANK[strategyCeiling]) invalid();
-    const terminalEntry = certifiedBundle?.catalog?.models?.find(item => item.model_id === terminal);
-    if (advisory && (!Object.hasOwn(RANK, terminalEntry?.capability_tier) ||
-        RANK[terminalEntry.capability_tier] < RANK[required] ||
-        RANK[terminalEntry.capability_tier] > RANK[strategyCeiling])) invalid();
   }
   const validateSequence = models => {
     let prior = 0;
@@ -362,14 +358,16 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
           prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
       if (inTerminal ? model !== terminal : index < prior) invalid();
       if (!inTerminal) { prior = index; seenStandard.add(index); }
+      const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
+      if (strategyCeiling !== undefined &&
+          (!Object.hasOwn(RANK, entry?.capability_tier) ||
+            RANK[entry.capability_tier] < RANK[required] ||
+            RANK[entry.capability_tier] > RANK[strategyCeiling])) invalid();
       if (inTerminal && independent === model) continue;
       if (certifiedBundle && (!Array.isArray(available) || !available.includes(model))) invalid();
-      const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
       if ((!entry && certifiedBundle) ||
           (inTerminal && (!entry || entry.certification_status !== 'certified')) ||
-          (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required]) ||
-          (strategyCeiling !== undefined && (!Object.hasOwn(RANK, entry?.capability_tier) ||
-            RANK[entry.capability_tier] > RANK[strategyCeiling]))) invalid();
+          (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required])) invalid();
       if (inTerminal) {
         if (!validatePinnedModelCertification({ model: entry, evidence: pinnedEvidence })) invalid();
       }
