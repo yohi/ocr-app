@@ -1095,6 +1095,26 @@ test('enforce requires explicit valid fallbackModels before spawning', async () 
   assert.equal(absent.message, 'INVALID_FALLBACK_MODELS');
 });
 
+test('enforce rejects a primary or fallback outside the selected strategy ceiling before spawning', async () => {
+  for (const overrides of [
+    { model: 'cert-deep', fallbackModels: [] },
+    { model: 'cert-primary', fallbackModels: ['cert-deep'] },
+  ]) {
+    let spawnCount = 0;
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+      selectedStrategy: 'fast', strategyCeiling: 'fast',
+      modelCatalog: certifiedCatalog,
+      onAttemptEvent: () => {},
+      ...overrides,
+      spawn: () => { spawnCount++; return childFor(JSON.stringify(validReview)); },
+    });
+    assert.equal(spawnCount, 0);
+    assert.equal(result.status, 'failed');
+    assert.equal(result.message, 'INVALID_FALLBACK_MODELS');
+  }
+});
+
 test('enforce fallbackModels array controls ordered fallback attempts and empty disables fallback', async () => {
   for (const [fallbackModels, expected] of [[[], ['cert-primary']], [['cert-fallback-b', 'cert-fallback-a'], ['cert-primary', 'cert-fallback-b']]]) {
     const seenModels = [];

@@ -339,6 +339,15 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   if (independent && (allowed.includes(independent) || terminalModelDenialReason({ model: independent,
     catalog: certifiedBundle.catalog, evidence: pinnedEvidence }))) invalid();
   const required = selectedRoute.selected_strategy ?? selectedRoute.proposed_strategy;
+  const strategyCeiling = selectedRoute.strategy_ceiling;
+  if (strategyCeiling !== undefined) {
+    if (!Object.hasOwn(RANK, strategyCeiling) || !Object.hasOwn(RANK, required) ||
+        RANK[required] > RANK[strategyCeiling]) invalid();
+    const terminalEntry = certifiedBundle?.catalog?.models?.find(item => item.model_id === terminal);
+    if (advisory && (!Object.hasOwn(RANK, terminalEntry?.capability_tier) ||
+        RANK[terminalEntry.capability_tier] < RANK[required] ||
+        RANK[terminalEntry.capability_tier] > RANK[strategyCeiling])) invalid();
+  }
   const validateSequence = models => {
     let prior = 0;
     let inTerminal = false;
@@ -358,7 +367,9 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
       const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
       if ((!entry && certifiedBundle) ||
           (inTerminal && (!entry || entry.certification_status !== 'certified')) ||
-          (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required])) invalid();
+          (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required]) ||
+          (strategyCeiling !== undefined && (!Object.hasOwn(RANK, entry?.capability_tier) ||
+            RANK[entry.capability_tier] > RANK[strategyCeiling]))) invalid();
       if (inTerminal) {
         if (!validatePinnedModelCertification({ model: entry, evidence: pinnedEvidence })) invalid();
       }

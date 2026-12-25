@@ -984,6 +984,38 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
   assert.deepEqual(audited.attempted_review_models, planned);
 });
 
+test('off+Decision audit rejects a Terminal outside the fast strategy ceiling', () => {
+  const fast = realCatalog.models.find(model => model.model_id === realCatalog.strategies.fast.preferred_model_id);
+  const terminal = realCatalog.strategies.deep.preferred_model_id;
+  const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
+  const selected = {
+    ...deepPublishRoute,
+    selected_model_id: fast.model_id,
+    selected_strategy: 'fast',
+    proposed_strategy: 'fast',
+    strategy_ceiling: 'fast',
+    fallback_models: [],
+    effective_mode: 'off',
+    decision_llm_enabled: true,
+    workflow_run_id: run.workflowRunId,
+    run_attempt: run.runAttempt,
+    head_sha: run.headSha,
+    terminal_model_id: terminal,
+  };
+  const chain = [
+    event({ model: fast.model_id }),
+    event({ event: 'attempt_completed', model: fast.model_id, result: 'model_reported_failure', duration_ms: 1 }),
+    event({ event: 'attempt_started', attempt_index: 2, model: terminal }),
+    event({ event: 'attempt_completed', attempt_index: 2, model: terminal, result: 'host_validated_success', duration_ms: 1 }),
+    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 2, host_status: 'success' }),
+  ];
+  assert.throws(() => validateRoutingAttempts({
+    attempts: chain,
+    selectedRoute: selected,
+    certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence() },
+  }), /AUDIT_EVENT_INVALID/);
+});
+
 // Reproduce the production quota path from Run #2422, including an
 // independent terminal model, a failed batch and a recovery probe.
 test('quota-skipped candidates are auditable across batches without fabricated attempts', () => {

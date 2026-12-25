@@ -78,7 +78,7 @@ export async function runRoutingReview({
   if (mode === 'off' && !globalOptIn) return host(legacy);
 
   try {
-    const { resolvePinnedModels, resolveCertifiedModels, isPinnedTerminalModelApproved } =
+    const { capResolvedModels, resolvePinnedModels, resolveCertifiedModels, isPinnedTerminalModelApproved } =
       await import('./validate-review-model-catalog.mjs');
     if (globalOptIn && (expectedBinding?.mode !== 'off' || expectedBinding.decisionLlmEnabled !== true)) denied('RUN_BINDING_MISMATCH');
     if (!globalOptIn && !['shadow', 'enforce'].includes(mode)) denied('ROUTING_EXECUTION_CONTEXT_INVALID');
@@ -133,18 +133,21 @@ export async function runRoutingReview({
       if (route.strategy_ceiling !== undefined && !Object.hasOwn(STRATEGY_RANK, route.strategy_ceiling)) {
         denied('ROUTING_ACTIVATION_DENIED');
       }
-      const allowedFallbackModels = route.strategy_ceiling === undefined
-        ? resolved.allowedFallbackModels
-        : resolved.allowedFallbackModels.filter(modelId => {
-          const model = freshInputs.catalog?.models?.find(entry => entry.model_id === modelId);
-          return model && Object.hasOwn(STRATEGY_RANK, model.capability_tier)
-            && STRATEGY_RANK[model.capability_tier] <= STRATEGY_RANK[route.strategy_ceiling];
-        });
-      if (resolved.primaryModelId !== route.selected_model_id
-        || allowedFallbackModels.join('\0') !== route.fallback_models.join('\0')) denied('ROUTING_ACTIVATION_DENIED');
+      let canonical;
+      try {
+        canonical = capResolvedModels(freshInputs.catalog, resolved, route.selected_strategy, route.strategy_ceiling);
+      } catch { denied('ROUTING_ACTIVATION_DENIED'); }
+      if (canonical.primaryModelId !== route.selected_model_id
+        || canonical.allowedFallbackModels.join('\0') !== route.fallback_models.join('\0')) denied('ROUTING_ACTIVATION_DENIED');
       if (globalOptIn && attemptedModel != null && attemptedModel !== route.selected_model_id &&
           !route.fallback_models.includes(attemptedModel) && attemptedModel !== terminalDefault) denied('ROUTING_ACTIVATION_DENIED');
       if (globalOptIn && attemptedModel != null && attemptedModel === terminalDefault) {
+        const terminalEntry = freshInputs.catalog?.models?.find(entry => entry.model_id === terminalDefault);
+        const terminalWithinCeiling = route.strategy_ceiling === undefined ||
+          (terminalEntry && Object.hasOwn(STRATEGY_RANK, terminalEntry.capability_tier) &&
+            STRATEGY_RANK[terminalEntry.capability_tier] >= STRATEGY_RANK[route.selected_strategy] &&
+            STRATEGY_RANK[terminalEntry.capability_tier] <= STRATEGY_RANK[route.strategy_ceiling]);
+        if (!terminalWithinCeiling) denied('ROUTING_ACTIVATION_DENIED');
         if (terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence }) ||
             (independentTerminal === terminalDefault
               ? env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED !== 'true' || typeof env.OCR_LLM_MODEL !== 'string' ||
@@ -243,6 +246,10 @@ export async function runRoutingReview({
       if (error?.code === 'RUN_BINDING_INVALID' || error?.code === 'RUN_BINDING_MISMATCH') throw error;
       denied('RUN_BINDING_INVALID');
     }
+    if (route.strategy_ceiling !== undefined && route.strategy_ceiling !== null &&
+        (route.strategy_ceiling !== route.risk_floor || route.strategy_ceiling !== decision.risk_floor)) {
+      denied('ROUTING_ACTIVATION_DENIED');
+    }
     if (appliedRoute && route.reviewable_file_count > 0) {
       const checked = await revalidateExecutionContext({ context: sealed, expectedBinding,
         trustedInputs: { ...freshInputs, needsModel: true }, repoIdentity, now: now(),
@@ -250,7 +257,14 @@ export async function runRoutingReview({
       certification = await verifyCertifiedRoute(checked);
       if (globalOptIn) {
         const { resolveEvidence } = getCertifiedRouteEvidence(checked);
-        let reason = terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence });
+        const terminalEntry = freshInputs.catalog?.models?.find(entry => entry.model_id === terminalDefault);
+        const terminalWithinCeiling = route.strategy_ceiling === undefined ||
+          (terminalEntry && Object.hasOwn(STRATEGY_RANK, terminalEntry.capability_tier) &&
+            STRATEGY_RANK[terminalEntry.capability_tier] >= STRATEGY_RANK[route.selected_strategy] &&
+            STRATEGY_RANK[terminalEntry.capability_tier] <= STRATEGY_RANK[route.strategy_ceiling]);
+        let reason = terminalWithinCeiling
+          ? terminalModelDenialReason({ model: terminalDefault, catalog: freshInputs.catalog, evidence: resolveEvidence })
+          : 'strategy_ceiling';
         if (!reason && !isPinnedTerminalModelApproved(freshInputs.catalog, terminalDefault, resolveEvidence)) {
           if (env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED !== 'true') reason = 'owner_configuration_missing';
           else if (typeof env.OCR_LLM_MODEL !== 'string' || !env.OCR_LLM_MODEL.trim() ||
@@ -296,6 +310,10 @@ export async function runRoutingReview({
       ...(appliedRoute && route.reviewable_file_count > 0 ? {
         model: route.selected_model_id,
         fallbackModels: [...route.fallback_models],
+        ...(route.strategy_ceiling !== undefined ? {
+          selectedStrategy: route.selected_strategy,
+          strategyCeiling: route.strategy_ceiling,
+        } : {}),
         modelCatalog: certification,
         ...(globalOptIn && terminalDefault ? { terminalDefaultModel: terminalDefault } : {}),
         ...(globalOptIn && independentTerminal ? { independentTerminalModel: independentTerminal } : {}),

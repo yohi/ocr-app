@@ -1026,12 +1026,48 @@ test('spawn-time revalidation keeps deep fallbacks outside a fast strategy ceili
       return { status: 'success' };
     },
   });
+  fixture.args.readDecision = async () => ({
+    ...fixture.decision,
+    risk_floor: 'fast',
+    selected_strategy: 'fast',
+    proposed_strategy: 'fast',
+  });
 
   const result = await runRoutingReview(fixture.args);
 
   assert.equal(result.status, 'success');
   assert.equal(hostOptions.model, 'certified-fast');
   assert.deepEqual(hostOptions.fallbackModels, []);
+});
+
+test('off+Decision does not offer an over-ceiling Terminal to Host', async () => {
+  for (const terminalModel of [pendingCatalog.strategies.deep.preferred_model_id, 'uncatalogued-terminal']) {
+    const scenario = offModeTerminalFixture({ terminalModel, ownerFlag: 'true', probeAvailable: true });
+    scenario.fixture.args.readRoute = async () => ({
+      selected_model_id: pendingCatalog.strategies.fast.preferred_model_id,
+      selected_strategy: 'fast',
+      proposed_strategy: 'fast',
+      risk_floor: 'fast',
+      strategy_ceiling: 'fast',
+      fallback_models: [],
+      terminal_model_id: terminalModel,
+      reviewable_file_count: 1,
+      status: 'prepared',
+    });
+    scenario.fixture.args.readDecision = async () => ({
+      ...scenario.fixture.decision,
+      risk_floor: 'fast',
+      selected_strategy: 'fast',
+      proposed_strategy: 'fast',
+    });
+
+    const result = await runRoutingReview(scenario.fixture.args);
+
+    assert.equal(result.status, 'success');
+    assert.equal(scenario.probeCalls.length, 0);
+    assert.equal(scenario.hostOptions.terminalDefaultModel, undefined);
+    assert.deepEqual(scenario.diagnostics, ['OCR_TERMINAL_MODEL_SKIPPED reason=strategy_ceiling']);
+  }
 });
 
 test('Global Opt-In Phase A does not spawn after fresh routing authority is lost', async () => {

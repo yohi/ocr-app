@@ -273,6 +273,27 @@ test('fast risk ceiling applies to failed, invalid, and weak decisions', () => {
   }
 });
 
+test('fast strategy rejects a certified deep-tier preferred primary', () => {
+  const deepPrimaryCatalog = structuredClone(certifiedCatalog);
+  deepPrimaryCatalog.strategies.fast.preferred_model_id = deepPrimaryCatalog.strategies.deep.preferred_model_id;
+  assert.throws(() => select({
+    features: { risk_floor: 'fast' },
+    decision: confidentFast,
+    certifiedCatalog: {
+      catalog: deepPrimaryCatalog,
+      evidence: {
+        verifiedCertificationRefs: deepPrimaryCatalog.models.map(model => ({
+          certification_reference: model.certification_reference,
+          model_id: model.model_id,
+          capability_tier: model.capability_tier,
+          catalog_version: model.catalog_version,
+        })),
+        cliAvailableModels: deepPrimaryCatalog.models.map(model => model.model_id),
+      },
+    },
+  }), error => error.message === 'review_model_unavailable');
+});
+
 test('unknown risk floor fails before selecting a model', () => {
   assert.throws(() => select({
     features: { risk_floor: 'unknown' },

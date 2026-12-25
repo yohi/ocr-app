@@ -1,6 +1,6 @@
 import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals, assertReviewConcurrency } from './ocr-run-binding.mjs';
 import { validateRoutingAudit, validateRoutingDecisionRecord, validateRoutingAttempts, assertAuditProtocol } from './ocr-routing-audit.mjs';
-import { resolveCertifiedModels } from './validate-review-model-catalog.mjs';
+import { capResolvedModels, resolveCertifiedModels } from './validate-review-model-catalog.mjs';
 
 const result = reason => ({ authorized: false, reason });
 const APPROVAL_REF = /^[A-Za-z0-9_.:/-]+$/;
@@ -46,7 +46,10 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
     const selectedStrategyRank = tierRank[selectedRoute?.selected_strategy];
     const riskFloorRank = tierRank[decisionRecord.risk_floor];
     if (!selectedStrategyRank || !riskFloorRank || selectedStrategyRank < riskFloorRank
-      || decisionRecord.selected_strategy !== selectedRoute.selected_strategy) return result('ROUTING_ACTIVATION_DENIED');
+      || decisionRecord.selected_strategy !== selectedRoute.selected_strategy
+      || (selectedRoute.strategy_ceiling !== undefined &&
+        (selectedRoute.strategy_ceiling !== decisionRecord.risk_floor ||
+          selectedRoute.risk_floor !== decisionRecord.risk_floor))) return result('ROUTING_ACTIVATION_DENIED');
   }
   if (finalAudit.review_validation_status !== 'passed') return result('REVIEW_VALIDATION_FAILED');
   if (finalAudit.head_validation_status !== 'passed') return result('HEAD_VALIDATION_FAILED');
@@ -93,10 +96,12 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
     const evidence = certifiedBundle?.evidence;
     let canonicalRoute;
     try {
-      canonicalRoute = resolveCertifiedModels(certifiedBundle?.catalog, selectedRoute.selected_strategy, {
+      const resolved = resolveCertifiedModels(certifiedBundle?.catalog, selectedRoute.selected_strategy, {
         verifiedCertificationRefs: evidence?.verifiedCertificationRefs ?? evidence?.certification_refs,
         cliAvailableModels: evidence?.cliAvailableModels ?? evidence?.cli_available_models,
       });
+      canonicalRoute = capResolvedModels(certifiedBundle?.catalog, resolved,
+        selectedRoute.selected_strategy, selectedRoute.strategy_ceiling);
     } catch {
       return result('ROUTE_ATTEMPT_MISMATCH');
     }

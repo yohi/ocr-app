@@ -1,4 +1,4 @@
-import { resolveCertifiedModels, resolvePinnedModels } from './validate-review-model-catalog.mjs';
+import { capResolvedModels, resolveCertifiedModels, resolvePinnedModels } from './validate-review-model-catalog.mjs';
 import { assertRunBindingValid } from './ocr-run-binding.mjs';
 
 const RANK = Object.freeze({ fast: 0, deep: 1 });
@@ -90,18 +90,13 @@ function result({ mode, strategy, source, decisionProposal, riskFloor, strategyC
 
   let resolved;
   try {
-    resolved = mode === 'off'
+    const baseResolved = mode === 'off'
       ? resolvePinnedModels(catalog, strategy, evidence)
       : resolveCertifiedModels(catalog, strategy, evidence);
+    resolved = capResolvedModels(catalog, baseResolved, strategy, strategyCeiling);
   } catch {
     throw new Error('review_model_unavailable');
   }
-
-  const fallbackModels = resolved.allowedFallbackModels.filter(modelId => {
-    const model = catalog?.models?.find(entry => entry.model_id === modelId);
-    const tier = model?.capability_tier;
-    return Object.hasOwn(RANK, tier) && RANK[tier] <= RANK[strategyCeiling];
-  });
   const route = {
     selectedStrategy: strategy,
     proposedStrategy: strategy,
@@ -110,7 +105,7 @@ function result({ mode, strategy, source, decisionProposal, riskFloor, strategyC
     strategyCeiling,
     selectedReviewModel: resolved.primaryModelId,
     proposedReviewModel: resolved.primaryModelId,
-    fallbackModels,
+    fallbackModels: resolved.allowedFallbackModels,
     routeSource: source,
     decisionStatus,
     humanAttention: false,
