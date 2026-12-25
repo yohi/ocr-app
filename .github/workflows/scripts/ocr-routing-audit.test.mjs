@@ -1127,7 +1127,7 @@ test('off+Decision audit applies the capability floor to a certified Terminal wh
     terminal);
 });
 
-test('off+Decision Host accepts a pending different-tier Terminal only with independent authorization and audits it', async () => {
+test('off+Decision Host runs an authorized pending same-tier Terminal, and the audit rejects it without proof or a matching tier', async () => {
   const terminal = 'pending-independent-terminal';
   const primary = realCatalog.strategies.deep.preferred_model_id;
   const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
