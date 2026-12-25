@@ -1093,6 +1093,35 @@ test('off+Decision audits normal candidate chains when a configured Terminal is 
   }
 });
 
+test('off+Decision terminal may be below the required capability tier', () => {
+  const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
+  const terminal = realCatalog.strategies.fast.preferred_model_id;
+  const selected = {
+    ...deepPublishRoute,
+    fallback_models: [],
+    effective_mode: 'off',
+    decision_llm_enabled: true,
+    workflow_run_id: run.workflowRunId,
+    run_attempt: run.runAttempt,
+    head_sha: run.headSha,
+    strategy_ceiling: 'deep',
+    terminal_model_id: terminal,
+  };
+  const chain = [
+    event({ model: deepModel }),
+    event({ event: 'attempt_completed', model: deepModel, result: 'model_reported_failure', duration_ms: 1 }),
+    event({ event: 'attempt_started', attempt_index: 2, model: terminal }),
+    event({ event: 'attempt_completed', attempt_index: 2, model: terminal, result: 'host_validated_success', duration_ms: 1 }),
+    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 2, host_status: 'success' }),
+  ];
+
+  assert.equal(validateRoutingAttempts({
+    attempts: chain,
+    selectedRoute: selected,
+    certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence() },
+  }).successModel, terminal);
+});
+
 test('off+Decision Host accepts a pending different-tier Terminal only with independent authorization and audits it', async () => {
   const terminal = 'pending-independent-terminal';
   const primary = realCatalog.strategies.deep.preferred_model_id;

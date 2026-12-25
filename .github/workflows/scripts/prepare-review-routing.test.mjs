@@ -211,6 +211,18 @@ test('off+Decision route seals the configured terminal model and rejects missing
   }), { message: 'ROUTE_SCHEMA_INVALID' });
 });
 
+test('deep risk floor rejects a fast selected strategy', () => {
+  const routeInput = {
+    route: { status: 'prepared', reviewableCount: 1, selectedStrategy: 'fast', proposedStrategy: 'deep',
+      decisionProposal: null, riskFloor: 'deep', strategyCeiling: 'deep', selectedReviewModel: 'model/deep',
+      fallbackModels: [], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
+    runBinding: createRunBindingFromEnv(env('enforce')),
+    policyVersions: { policyVersion: '1.0.0', modelCatalogVersion: '1.2.0' },
+  };
+
+  assert.throws(() => serializeSelectedReviewRoute(routeInput), { message: 'ROUTE_SCHEMA_INVALID' });
+});
+
 test('enforce route carries only selected certified execution fields', () => {
   const routeInput = {
     route: { status: 'prepared', reviewableCount: 1, selectedStrategy: 'deep', proposedStrategy: 'deep', decisionProposal: null, riskFloor: 'deep', strategyCeiling: 'deep', selectedReviewModel: 'model/deep', fallbackModels: ['model/deep-fallback'], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },

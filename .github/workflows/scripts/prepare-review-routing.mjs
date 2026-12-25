@@ -64,7 +64,8 @@ function validateRoute(value) {
       (value.reviewable_file_count === 0 && (value.decision_proposal !== null || value.risk_floor !== null || value.strategy_ceiling !== null)) ||
       (value.decision_status === 'succeeded') !== (value.decision_proposal !== null) ||
       (value.strategy_ceiling === 'fast' && (value.proposed_strategy === 'deep' || value.selected_strategy === 'deep')) ||
-      (value.risk_floor === 'deep' && value.proposed_strategy !== 'deep')) routeError();
+      (value.risk_floor === 'deep' &&
+         (value.proposed_strategy !== 'deep' || value.selected_strategy === 'fast'))) routeError();
   modelId(value.selected_model_id, true);
   if (!Array.isArray(value.fallback_models) || value.fallback_models.length > 16 || new Set(value.fallback_models).size !== value.fallback_models.length) routeError();
   for (const fallback of value.fallback_models) modelId(fallback);
