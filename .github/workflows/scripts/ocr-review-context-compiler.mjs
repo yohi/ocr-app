@@ -938,8 +938,10 @@ export function splitTimedOutReviewBatch({ context, batch, evidence = [], limits
     const limits = normalizeLimits(rawLimits);
     const ids = new Set(batch.recordIds);
     const paths = new Set(batch.files);
-    const records = parts.internal.records.filter(record => ids.has(record.id));
-    const reviewableFiles = parts.reviewableFiles.filter(file => paths.has(file.path));
+    const records = parts.internal.records.filter(record => ids.has(record.id))
+      .sort((left, right) => compareText(left.path, right.path));
+    const reviewableFiles = parts.reviewableFiles.filter(file => paths.has(file.path))
+      .sort((left, right) => compareText(left.path, right.path));
     if (ids.size !== batch.recordIds.length || records.length !== ids.size ||
         paths.size !== batch.files.length || reviewableFiles.length !== paths.size ||
         !verifyChangeCoverage({ expectedRecords: records, batches: [batch] }).complete) return null;

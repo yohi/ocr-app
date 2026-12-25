@@ -339,6 +339,11 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   if (independent && (allowed.includes(independent) || terminalModelDenialReason({ model: independent,
     catalog: certifiedBundle.catalog, evidence: pinnedEvidence }))) invalid();
   const required = selectedRoute.selected_strategy ?? selectedRoute.proposed_strategy;
+  const strategyCeiling = selectedRoute.strategy_ceiling;
+  if (strategyCeiling !== undefined) {
+    if (!Object.hasOwn(RANK, strategyCeiling) || !Object.hasOwn(RANK, required) ||
+        RANK[required] > RANK[strategyCeiling]) invalid();
+  }
   const validateSequence = models => {
     let prior = 0;
     let inTerminal = false;
@@ -353,9 +358,15 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
           prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
       if (inTerminal ? model !== terminal : index < prior) invalid();
       if (!inTerminal) { prior = index; seenStandard.add(index); }
+      const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
+      // A ceiling bounds every candidate, including certified and independent
+      // Terminals, to the same catalog tier range the Host enforces.
+      if (strategyCeiling !== undefined && certifiedBundle &&
+          (!Object.hasOwn(RANK, entry?.capability_tier) ||
+            RANK[entry.capability_tier] < RANK[required] ||
+            RANK[entry.capability_tier] > RANK[strategyCeiling])) invalid();
       if (inTerminal && independent === model) continue;
       if (certifiedBundle && (!Array.isArray(available) || !available.includes(model))) invalid();
-      const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
       if ((!entry && certifiedBundle) ||
           (inTerminal && (!entry || entry.certification_status !== 'certified')) ||
           (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required])) invalid();

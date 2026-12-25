@@ -587,6 +587,8 @@ async function runMode({
   terminalDefaultModel,
   independentTerminalModel,
   routingMode = 'off',
+  selectedStrategy,
+  strategyCeiling,
   runAttemptId,
   onAttemptEvent,
   onAttemptReceipt,
@@ -726,7 +728,7 @@ async function runMode({
     : resolvePrintTimeoutMs(env);
   const effectiveModel = model ? normalizeAntigravityModel(model) : resolveModel(env);
   const terminalFlowEnabled = routingMode === 'off' && decisionLlmEnabled === true;
-  const terminalCandidateEnabled = terminalFlowEnabled && typeof terminalDefaultModel === 'string';
+  let terminalCandidateEnabled = terminalFlowEnabled && typeof terminalDefaultModel === 'string';
   const terminalModel = terminalCandidateEnabled ? resolveModel(env) : null;
   let fallbackCandidates;
   if (certifiedRoute) {
@@ -736,6 +738,13 @@ async function runMode({
     const rank = { fast: 0, deep: 1 };
     const eligible = entry => entry?.certification_status === 'certified' &&
       Number.isInteger(rank[entry.capability_tier]);
+    const hasCeiling = strategyCeiling !== undefined;
+    if (hasCeiling && (!Object.hasOwn(rank, strategyCeiling) || !Object.hasOwn(rank, selectedStrategy) ||
+        rank[selectedStrategy] > rank[strategyCeiling] || !eligible(primary) ||
+        rank[primary.capability_tier] < rank[selectedStrategy] ||
+        rank[primary.capability_tier] > rank[strategyCeiling])) {
+      return fixedFailure('INVALID_FALLBACK_MODELS');
+    }
     if (!Object.hasOwn(arguments[0] ?? {}, 'fallbackModels') || !Array.isArray(fallbackModels) ||
         typeof onAttemptEvent !== 'function' || !eligible(primary)) {
       return fixedFailure('INVALID_FALLBACK_MODELS');
@@ -746,7 +755,9 @@ async function runMode({
     for (const id of fallbackModels) {
       const entry = typeof id === 'string' ? byId.get(id) : null;
       if (!entry || !eligible(entry) || seen.has(id) || !allowedFallbacks.has(id) ||
-          rank[entry.capability_tier] < rank[primary.capability_tier]) {
+          rank[entry.capability_tier] < rank[primary.capability_tier] ||
+          (hasCeiling && (rank[entry.capability_tier] < rank[selectedStrategy] ||
+            rank[entry.capability_tier] > rank[strategyCeiling]))) {
         return fixedFailure('INVALID_FALLBACK_MODELS');
       }
       seen.add(id);
@@ -758,6 +769,17 @@ async function runMode({
     // an otherwise valid primary review from succeeding.
     if (terminalCandidateEnabled && terminalDefaultModel !== terminalModel) {
       return fixedFailure('INVALID_FALLBACK_MODELS');
+    }
+    if (terminalCandidateEnabled && hasCeiling) {
+      const terminalEntry = byId.get(terminalModel);
+      const independentlyAuthorizedCandidate = independentTerminalModel === terminalModel &&
+        isSafeTerminalModelId(terminalModel) && typeof authorizeBeforeSpawn === 'function';
+      if ((!eligible(terminalEntry) && !independentlyAuthorizedCandidate) ||
+          !Object.hasOwn(rank, terminalEntry?.capability_tier) ||
+          rank[terminalEntry.capability_tier] < rank[selectedStrategy] ||
+          rank[terminalEntry.capability_tier] > rank[strategyCeiling]) {
+        terminalCandidateEnabled = false;
+      }
     }
   } else {
     const configuredFallbackModel = fallbackModel || env?.ANTIGRAVITY_FALLBACK_MODEL;

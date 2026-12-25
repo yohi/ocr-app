@@ -67,11 +67,14 @@ raw provider responses.
 
 ## Terminal Model（off + Decision）
 
-`OCR_LLM_MODEL` は管理者が選択する最終救済モデルであり、動的ルーティングの
-認定カタログとは別の設定である。認定済みの従来モデルは既存の認定経路を維持する。
-カタログ未登録または未認定のモデルでも、設定とRun-bound routeが一致し、信頼済み
-CLIの現在の `models` 一覧に存在し、明示的な禁止・失効がない場合は最終候補となる。
-利用可能性を確認できない場合は候補から除外し、通常のルーティングは維持する。
+`OCR_LLM_MODEL` は管理者が選択する最終救済モデルであり、通常の認定経路とは独立した
+承認証跡を持つ。ただし、off + Decision のRun-bound routeにstrategy ceilingがある場合、
+Terminalもその下限・上限内でcatalogに明示されたtierを持つ必要がある。tier不明、
+未登録、または上限外のTerminalは試行しない。認定済みモデルは既存の認定経路を維持し、
+独立Terminalは既存のRun-bound承認・失効検査を維持する。
+上記の範囲内で、信頼済みCLIの現在の `models` 一覧に存在し、明示的な禁止・失効がない
+Terminalを最終候補にできる。利用可能性を確認できない場合は候補から除外し、
+通常のルーティングは維持する。
 実際にレビューを実行できることや利用枠が残っていることを保証するものではない。
 
 独立承認の証跡はRunner内の `ocr-routing/terminal-authorization.json` に保存され、

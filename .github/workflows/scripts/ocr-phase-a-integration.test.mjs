@@ -88,7 +88,7 @@ test('ocr-engine.yml propagates the same authorized evidence through compilation
   );
   assert.match(
     hostStep,
-    /const result = await runBatchedReview\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,\s*prNumber,\s*limits,/,
+    /result = await runBatchedReview\(\{\s*context,\s*batches: compiledPlan\.batches,\s*evidence,\s*prNumber,\s*limits,/,
   );
 });
 

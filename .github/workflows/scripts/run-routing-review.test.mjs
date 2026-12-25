@@ -125,13 +125,13 @@ function offModeTerminalFixture({ terminalModel, configuredModel = terminalModel
     get hostOptions() { return hostOptions; } };
 }
 
-function hostChild() {
+function hostChild(payload = { schema_version: '1.0', mode: 'review', status: 'success', coverage: 1, findings: [], message: 'ok' }) {
   const child = new EventEmitter();
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.stdin = { write: () => {}, once: () => {}, end: () => {} };
   queueMicrotask(() => {
-    child.stdout.emit('data', JSON.stringify({ schema_version: '1.0', mode: 'review', status: 'success', coverage: 1, findings: [], message: 'ok' }));
+    child.stdout.emit('data', JSON.stringify(payload));
     child.emit('close', 0, null);
   });
   return child;
@@ -989,6 +989,119 @@ test('enabled Phase A reuses Global Opt-In primary, fallback and terminal reauth
     assert.equal(hostCalls, 1);
     assert.equal(checks, 2 + scenario.fallback.length + Number(probeAvailable));
   }
+});
+
+test('spawn-time revalidation keeps deep fallbacks outside a fast strategy ceiling', async () => {
+  let hostOptions;
+  const fixture = input({
+    readRoute: async () => ({
+      schema_version: 2,
+      selected_model_id: 'certified-fast',
+      selected_strategy: 'fast',
+      proposed_strategy: 'fast',
+      decision_proposal: 'deep',
+      risk_floor: 'fast',
+      strategy_ceiling: 'fast',
+      fallback_models: [],
+      reviewable_file_count: 1,
+      status: 'prepared',
+      effective_mode: 'enforce',
+      decision_llm_enabled: false,
+    }),
+    trustedInputs: {
+      needsModel: true,
+      catalog: {
+        models: [
+          { model_id: 'certified-fast', certification_status: 'certified', capability_tier: 'fast', allowed_fallbacks: ['certified-deep'] },
+          { model_id: 'certified-deep', certification_status: 'certified', capability_tier: 'deep' },
+        ],
+      },
+    },
+    resolveModels: () => ({
+      primaryModelId: 'certified-fast',
+      allowedFallbackModels: ['certified-deep'],
+    }),
+    runHost: async options => {
+      hostOptions = options;
+      return { status: 'success' };
+    },
+  });
+  fixture.args.readDecision = async () => ({
+    ...fixture.decision,
+    risk_floor: 'fast',
+    selected_strategy: 'fast',
+    proposed_strategy: 'fast',
+  });
+
+  const result = await runRoutingReview(fixture.args);
+
+  assert.equal(result.status, 'success');
+  assert.equal(hostOptions.model, 'certified-fast');
+  assert.deepEqual(hostOptions.fallbackModels, []);
+});
+
+test('off+Decision does not offer an over-ceiling Terminal to Host', async () => {
+  for (const terminalModel of [pendingCatalog.strategies.deep.preferred_model_id, 'uncatalogued-terminal']) {
+    const scenario = offModeTerminalFixture({ terminalModel, ownerFlag: 'true', probeAvailable: true });
+    scenario.fixture.args.readRoute = async () => ({
+      selected_model_id: pendingCatalog.strategies.fast.preferred_model_id,
+      selected_strategy: 'fast',
+      proposed_strategy: 'fast',
+      risk_floor: 'fast',
+      strategy_ceiling: 'fast',
+      fallback_models: [],
+      terminal_model_id: terminalModel,
+      reviewable_file_count: 1,
+      status: 'prepared',
+    });
+    scenario.fixture.args.readDecision = async () => ({
+      ...scenario.fixture.decision,
+      risk_floor: 'fast',
+      selected_strategy: 'fast',
+      proposed_strategy: 'fast',
+    });
+
+    const result = await runRoutingReview(scenario.fixture.args);
+
+    assert.equal(result.status, 'success');
+    assert.equal(scenario.probeCalls.length, 0);
+    assert.equal(scenario.hostOptions.terminalDefaultModel, undefined);
+    assert.deepEqual(scenario.diagnostics, ['OCR_TERMINAL_MODEL_SKIPPED reason=strategy_ceiling']);
+  }
+});
+
+test('off+Decision Host runs a catalogued independent Terminal that is absent from the pinned inventory', async () => {
+  const terminalModel = 'pending-independent-terminal';
+  const unrelatedModel = 'pending-unrelated-model';
+  const pending = modelId => ({ model_id: modelId, capability_tier: 'deep', certification_status: 'pending',
+    certification_reference: null, allowed_fallbacks: [], catalog_version: pendingCatalog.catalog_version });
+  const catalog = { ...pendingCatalog,
+    models: [...pendingCatalog.models, pending(terminalModel), pending(unrelatedModel)] };
+  const scenario = offModeTerminalFixture({ terminalModel, ownerFlag: 'true', probeAvailable: true });
+  const spawned = [];
+  let hostModelIds;
+  Object.assign(scenario.fixture.args, {
+    trustedInputs: { catalog, index: pinnedIndex, readEvidence: readPinnedEvidence },
+    revalidateExecutionContext: async () => ({ certifiedBundle: { catalog, evidence: pinnedEvidence() } }),
+    readRoute: async () => ({ selected_model_id: scenario.primary, selected_strategy: 'deep',
+      proposed_strategy: 'deep', risk_floor: 'deep', strategy_ceiling: 'deep',
+      fallback_models: scenario.fallback, terminal_model_id: terminalModel,
+      reviewable_file_count: 1, status: 'prepared' }),
+    runHost: options => {
+      hostModelIds = options.modelCatalog.models.map(entry => entry.model_id);
+      return runHost({ ...options, cwd: '/tmp/repo', maxRetries: 0, spawn: (_command, args) => {
+        const modelId = args[args.indexOf('--model') + 1];
+        spawned.push(modelId);
+        return hostChild(modelId === terminalModel ? undefined : { error: 'No capacity available' });
+      } });
+    },
+  });
+
+  const result = await runRoutingReview(scenario.fixture.args);
+
+  assert.equal(result.status, 'success');
+  assert.deepEqual(spawned, [scenario.primary, ...scenario.fallback, terminalModel]);
+  assert.equal(hostModelIds.includes(unrelatedModel), false);
 });
 
 test('Global Opt-In Phase A does not spawn after fresh routing authority is lost', async () => {

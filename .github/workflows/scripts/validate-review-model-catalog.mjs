@@ -174,3 +174,24 @@ export function resolveCertifiedModels(catalog, strategy, evidence) {
     capabilityTier: primary.capability_tier,
   };
 }
+
+export function capResolvedModels(catalog, resolved, strategy, strategyCeiling) {
+  if (strategyCeiling === undefined) return resolved;
+  if (!['fast', 'deep'].includes(strategy) || !Object.hasOwn(tierRank, strategyCeiling) ||
+      tierRank[strategy] > tierRank[strategyCeiling]) fail('review_model_unavailable');
+  const models = new Map(catalog?.models?.map(model => [model.model_id, model]) ?? []);
+  const primary = models.get(resolved?.primaryModelId);
+  if (!Object.hasOwn(tierRank, primary?.capability_tier) ||
+      tierRank[primary.capability_tier] < tierRank[strategy] ||
+      tierRank[primary.capability_tier] > tierRank[strategyCeiling] ||
+      !Array.isArray(resolved?.allowedFallbackModels)) fail('review_model_unavailable');
+  return {
+    ...resolved,
+    allowedFallbackModels: resolved.allowedFallbackModels.filter(modelId => {
+      const model = models.get(modelId);
+      return Object.hasOwn(tierRank, model?.capability_tier) &&
+        tierRank[model.capability_tier] >= tierRank[strategy] &&
+        tierRank[model.capability_tier] <= tierRank[strategyCeiling];
+    }),
+  };
+}

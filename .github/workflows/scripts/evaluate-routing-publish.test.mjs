@@ -57,6 +57,27 @@ const attempts = [
 ];
 const delivery = { outcome: 'success', artifactId: 'artifact-1', runId: binding.workflowRunId, runAttempt: 2 };
 const args = (overrides = {}) => ({ mode: 'enforce', expectedBinding: binding, decisionRecord, finalAudit, delivery, checkRunId: '123', startupAuthorization, headSha: binding.headSha, selectedRoute, attempts, certifiedBundle, ...overrides });
+const fastRoutePublicationFixture = ({ strategyCeiling, fallbackModels }) => ({
+  route: {
+    selected_model_id: fastModel.model_id,
+    fallback_models: fallbackModels,
+    selected_strategy: 'fast',
+    proposed_strategy: 'fast',
+    risk_floor: 'fast',
+    strategy_ceiling: strategyCeiling,
+  },
+  audit: {
+    ...fastFinalAudit,
+    executed_review_model: fastModel.model_id,
+    host_success_model: fastModel.model_id,
+    attempted_review_models: [fastModel.model_id],
+  },
+  chain: [
+    event({ model: fastModel.model_id }),
+    event({ event: 'attempt_completed', model: fastModel.model_id, result: 'host_validated_success', duration_ms: 5 }),
+    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 5, host_status: 'success' }),
+  ],
+});
 
 test('publishing requires a fully matching sealed and delivered audit', () => {
   assert.deepEqual(evaluatePublishEligibility(args()), { authorized: true, reason: 'PUBLISH_AUTHORIZED' });
@@ -186,16 +207,60 @@ test('delivery, check run, and route constraints remain publication requirements
   assert.equal(evaluatePublishEligibility(args({ certifiedBundle: tooLowBundle })).reason, 'ROUTE_ATTEMPT_MISMATCH');
 });
 
-test('fast primary failure followed by allowed deep fallback is publishable', () => {
-  const route = { ...selectedRoute, selected_model_id: fastModel.model_id, fallback_models: fastModel.allowed_fallbacks, selected_strategy: 'fast', proposed_strategy: 'fast' };
+test('deep primary failure followed by a deep fallback remains publishable', () => {
+  const deepFallback = deepRoute.allowedFallbackModels[0];
+  const route = {
+    selected_model_id: deepRoute.primaryModelId,
+    fallback_models: deepRoute.allowedFallbackModels,
+    selected_strategy: 'deep',
+    proposed_strategy: 'deep',
+    risk_floor: 'deep',
+    strategy_ceiling: 'deep',
+  };
+  const audit = {
+    ...finalAudit,
+    attempted_review_models: [deepRoute.primaryModelId, deepFallback],
+    executed_review_model: deepFallback,
+    host_success_model: deepFallback,
+  };
   const chain = [
-    event({ model: fastModel.model_id }),
-    event({ event: 'attempt_completed', model: fastModel.model_id, result: 'model_reported_failure', duration_ms: 5 }),
-    event({ event: 'attempt_started', attempt_index: 2, model: deepFallbackModel.model_id }),
-    event({ event: 'attempt_completed', attempt_index: 2, model: deepFallbackModel.model_id, result: 'host_validated_success', duration_ms: 5 }),
+    event({ model: deepRoute.primaryModelId }),
+    event({ event: 'attempt_completed', model: deepRoute.primaryModelId, result: 'model_reported_failure', duration_ms: 5 }),
+    event({ event: 'attempt_started', attempt_index: 2, model: deepFallback }),
+    event({ event: 'attempt_completed', attempt_index: 2, model: deepFallback, result: 'host_validated_success', duration_ms: 5 }),
     event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 10, host_status: 'success' }),
   ];
-  assert.deepEqual(evaluatePublishEligibility(args({ decisionRecord: fastDecisionRecord, finalAudit: fastFinalAudit, selectedRoute: route, attempts: chain })), { authorized: true, reason: 'PUBLISH_AUTHORIZED' });
+  assert.deepEqual(evaluatePublishEligibility(args({
+    finalAudit: audit,
+    selectedRoute: route,
+    attempts: chain,
+  })), { authorized: true, reason: 'PUBLISH_AUTHORIZED' });
+});
+
+test('publish accepts a fast route whose deep-tier fallback was excluded by its ceiling', () => {
+  const { route, audit, chain } = fastRoutePublicationFixture({
+    strategyCeiling: 'fast',
+    fallbackModels: [],
+  });
+  assert.deepEqual(evaluatePublishEligibility(args({
+    decisionRecord: fastDecisionRecord,
+    finalAudit: audit,
+    selectedRoute: route,
+    attempts: chain,
+  })), { authorized: true, reason: 'PUBLISH_AUTHORIZED' });
+});
+
+test('publish rejects a route whose ceiling exceeds its deterministic risk floor', () => {
+  const { route, audit, chain } = fastRoutePublicationFixture({
+    strategyCeiling: 'deep',
+    fallbackModels: fastModel.allowed_fallbacks,
+  });
+  assert.equal(evaluatePublishEligibility(args({
+    decisionRecord: fastDecisionRecord,
+    finalAudit: audit,
+    selectedRoute: route,
+    attempts: chain,
+  })).reason, 'ROUTING_ACTIVATION_DENIED');
 });
 
 test('multi-model success cannot publish when review quality was not measured', () => {

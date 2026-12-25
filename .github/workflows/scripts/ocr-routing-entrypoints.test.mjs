@@ -139,17 +139,20 @@ function fixture(count = 1) {
   };
   const modules = {
     'node:fs': { default: fakeFs }, 'node:crypto': crypto, 'node:path': path,
+    'run-routing-review.mjs': { runRoutingReview },
     'antigravity-host.mjs': {
       resolveBatchLimits: () => ({ maxDiffChars: 20_000, maxFilesPerBatch: 10 }),
       runHost: async options => {
         hostInputs.push(options);
         const modelId = options.model ?? 'offline-mock';
-        const allowed = await options.authorizePhaseAAttempt({
-          ...options.phaseAAttempt,
-          mode: options.routingMode ?? 'off',
-          modelId,
-          now: '2026-12-04T00:00:00.000Z',
-        });
+        const allowed = typeof options.authorizePhaseAAttempt === 'function'
+          ? await options.authorizePhaseAAttempt({
+            ...options.phaseAAttempt,
+            mode: options.routingMode ?? 'off',
+            modelId,
+            now: '2026-12-04T00:00:00.000Z',
+          })
+          : options.routingMode === 'off';
         options.onPhaseAAttemptReceipt?.({
           attemptIndex: 1,
           modelId,
@@ -302,7 +305,7 @@ test('HEAD abort at the final write boundary cannot leave a successful result', 
   const execution = await execute('Run Antigravity review host', value.imports, { ...value.env, DECISION_ROUTING_MODE: 'off' });
   const result = JSON.parse(value.files.get('/tmp/ocr-result.json'));
   assert.equal(result.status, 'failed');
-  assert.equal(result.message, 'HEAD_CHANGED');
+  assert.equal(result.message, 'HEAD_CHANGED', JSON.stringify(execution.logs));
   assert.equal(execution.exitCode, 1);
   assert.ok(value.outputs.some(output => output.includes('REVIEW_HEAD_STOP_REASON=HEAD_CHANGED')));
 });
