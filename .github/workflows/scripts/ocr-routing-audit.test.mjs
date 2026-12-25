@@ -973,7 +973,7 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
     ...realCatalog,
     models: [...realCatalog.models, {
       model_id: terminal,
-      capability_tier: 'fast',
+      capability_tier: 'deep',
       certification_status: 'pending',
       certification_reference: null,
       allowed_fallbacks: [],
@@ -995,7 +995,7 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
   assert.deepEqual(audited.attempted_review_models, planned);
 });
 
-test('off+Decision audit rejects a Terminal outside the fast strategy ceiling', () => {
+test('off+Decision audit rejects an independently authorized Terminal outside the fast strategy ceiling', () => {
   const fast = realCatalog.models.find(model => model.model_id === realCatalog.strategies.fast.preferred_model_id);
   const terminal = realCatalog.strategies.deep.preferred_model_id;
   const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
@@ -1025,6 +1025,28 @@ test('off+Decision audit rejects a Terminal outside the fast strategy ceiling', 
     attempts: chain,
     selectedRoute: selected,
     certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence() },
+  }), /AUDIT_EVENT_INVALID/);
+  assert.throws(() => validateRoutingAttempts({
+    attempts: chain,
+    selectedRoute: selected,
+    certifiedBundle: {
+      catalog: realCatalog,
+      evidence: pinnedEvidence(),
+      terminalAuthorization: {
+        schema_version: '1',
+        source: 'owner_configured_live_cli',
+        owner_configuration_explicitly_configured: true,
+        model_id: terminal,
+        workflow_run_id: run.workflowRunId,
+        run_attempt: run.runAttempt,
+        head_sha: run.headSha,
+        effective_mode: 'off',
+        decision_llm_enabled: true,
+        cli_binary_sha256: pinnedInventory.cli_binary_sha256,
+        repo_id: 42,
+        repo: 'owner/repo',
+      },
+    },
   }), /AUDIT_EVENT_INVALID/);
 });
 
@@ -1187,11 +1209,11 @@ test('off+Decision Host accepts a pending different-tier Terminal only with inde
       ? { ...entry, capability_tier: 'fast' }
       : entry),
   };
-  assert.equal(validateRoutingAttempts({
+  assert.throws(() => validateRoutingAttempts({
     attempts: events,
     selectedRoute: selected,
     certifiedBundle: { catalog: wrongTierCatalog, evidence: pinnedEvidence(), terminalAuthorization: proof },
-  }).successModel, terminal);
+  }), /AUDIT_EVENT_INVALID/);
 
   const unknownTierCatalog = {
     ...catalog,
@@ -1199,11 +1221,11 @@ test('off+Decision Host accepts a pending different-tier Terminal only with inde
       ? { ...entry, capability_tier: 'unknown' }
       : entry),
   };
-  assert.equal(validateRoutingAttempts({
+  assert.throws(() => validateRoutingAttempts({
     attempts: events,
     selectedRoute: selected,
     certifiedBundle: { catalog: unknownTierCatalog, evidence: pinnedEvidence(), terminalAuthorization: proof },
-  }).successModel, terminal);
+  }), /AUDIT_EVENT_INVALID/);
 });
 
 // Reproduce the production quota path from Run #2422, including an
