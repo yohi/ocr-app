@@ -359,10 +359,11 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
       if (inTerminal ? model !== terminal : index < prior) invalid();
       if (!inTerminal) { prior = index; seenStandard.add(index); }
       const entry = certifiedBundle?.catalog?.models?.find(item => item.model_id === model);
-      if (strategyCeiling !== undefined && entry &&
+      // A ceiling bounds every candidate, including certified and independent
+      // Terminals, to the same catalog tier range the Host enforces.
+      if (strategyCeiling !== undefined && certifiedBundle &&
           (!Object.hasOwn(RANK, entry?.capability_tier) ||
-            ((!inTerminal || entry.certification_status !== 'certified') &&
-              RANK[entry.capability_tier] < RANK[required]) ||
+            RANK[entry.capability_tier] < RANK[required] ||
             RANK[entry.capability_tier] > RANK[strategyCeiling])) invalid();
       if (inTerminal && independent === model) continue;
       if (certifiedBundle && (!Array.isArray(available) || !available.includes(model))) invalid();

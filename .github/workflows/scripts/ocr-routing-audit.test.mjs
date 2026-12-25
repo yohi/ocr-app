@@ -987,9 +987,13 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
       repo_id: 42, repo: 'owner/repo' } };
   assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: selected,
     certifiedBundle: { catalog: bundle.catalog, evidence: pinnedEvidence() } }), /AUDIT_EVENT_INVALID/);
-  assert.equal(validateRoutingAttempts({ attempts: chain, selectedRoute: selected,
-    certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence(),
-      terminalAuthorization: bundle.terminalAuthorization } }).successModel, terminal);
+  const uncatalogued = { catalog: realCatalog, evidence: pinnedEvidence(),
+    terminalAuthorization: bundle.terminalAuthorization };
+  assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: selected,
+    certifiedBundle: uncatalogued }), /AUDIT_EVENT_INVALID/);
+  const { strategy_ceiling: _ceiling, ...uncapped } = selected;
+  assert.equal(validateRoutingAttempts({ attempts: chain, selectedRoute: uncapped,
+    certifiedBundle: uncatalogued }).successModel, terminal);
   const audited = finalizeStoredAttemptChain({ attempts: chain, runBinding: run,
     selectedRoute: selected, certifiedBundle: bundle, reviewStatus: 'success' });
   assert.equal(audited.host_success_model, terminal);
@@ -1093,7 +1097,7 @@ test('off+Decision audits normal candidate chains when a configured Terminal is 
   }
 });
 
-test('off+Decision terminal may be below the required capability tier', () => {
+test('off+Decision audit applies the capability floor to a certified Terminal when the route has a ceiling', () => {
   const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
   const terminal = realCatalog.strategies.fast.preferred_model_id;
   const selected = {
@@ -1115,11 +1119,12 @@ test('off+Decision terminal may be below the required capability tier', () => {
     event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 2, host_status: 'success' }),
   ];
 
-  assert.equal(validateRoutingAttempts({
-    attempts: chain,
-    selectedRoute: selected,
-    certifiedBundle: { catalog: realCatalog, evidence: pinnedEvidence() },
-  }).successModel, terminal);
+  const certifiedBundle = { catalog: realCatalog, evidence: pinnedEvidence() };
+  assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: selected, certifiedBundle }),
+    /AUDIT_EVENT_INVALID/);
+  const { strategy_ceiling: _ceiling, ...uncapped } = selected;
+  assert.equal(validateRoutingAttempts({ attempts: chain, selectedRoute: uncapped, certifiedBundle }).successModel,
+    terminal);
 });
 
 test('off+Decision Host accepts a pending different-tier Terminal only with independent authorization and audits it', async () => {
