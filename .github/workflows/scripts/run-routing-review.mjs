@@ -304,6 +304,12 @@ export async function runRoutingReview({
       return result;
     }
     const isThread = hostOptions.mode === 'thread';
+    // The Host reads the Terminal's tier from its catalog, but an independently authorized
+    // Terminal can be absent from the pinned inventory. Restore only that entry.
+    const terminalEntry = freshInputs.catalog?.models?.find(entry => entry.model_id === independentTerminal);
+    const hostCatalog = terminalEntry && !certification.models.includes(terminalEntry)
+      ? { ...certification, models: [...certification.models, terminalEntry] }
+      : certification;
     return runAuthorizedHost({ ...legacy,
       routingMode: mode,
       decisionLlmEnabled,
@@ -314,7 +320,7 @@ export async function runRoutingReview({
           selectedStrategy: route.selected_strategy,
           strategyCeiling: route.strategy_ceiling,
         } : {}),
-        modelCatalog: certification,
+        modelCatalog: hostCatalog,
         ...(globalOptIn && terminalDefault ? { terminalDefaultModel: terminalDefault } : {}),
         ...(globalOptIn && independentTerminal ? { independentTerminalModel: independentTerminal } : {}),
         executablePath: cliIdentity.resolvedPath,
