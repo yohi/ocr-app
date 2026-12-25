@@ -694,3 +694,9 @@ test('route v2 preserves the raw decision proposal and deterministic strategy ce
     readFileSync: () => JSON.stringify({ ...serialized, strategy_ceiling: 'deep' }),
   }), error => error.message === 'ROUTE_SCHEMA_INVALID');
 });
+
+test('route v2 rejects a non-string head SHA even when its string coercion is valid', () => {
+  assert.throws(() => loadRouteFromFile('unused', {
+    readFileSync: () => JSON.stringify({ ...route(), head_sha: ['a'.repeat(40)] }),
+  }), error => error.message === 'ROUTE_SCHEMA_INVALID');
+});

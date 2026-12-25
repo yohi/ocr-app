@@ -54,7 +54,8 @@ function validateRoute(value) {
   if (value.schema_version !== 2 || !['off', 'shadow', 'enforce'].includes(value.effective_mode)
       || typeof value.decision_llm_enabled !== 'boolean' || (value.effective_mode === 'off' && !value.decision_llm_enabled) || !ROUTE_STATUSES.includes(value.status) ||
       typeof value.workflow_run_id !== 'string' || !/^[1-9][0-9]{0,31}$/.test(value.workflow_run_id) || !Number.isSafeInteger(value.run_attempt) || value.run_attempt < 1 ||
-      !/^[a-f0-9]{40}$/.test(value.head_sha) || !Number.isSafeInteger(value.reviewable_file_count) || value.reviewable_file_count < 0 ||
+      typeof value.head_sha !== 'string' || !/^[a-f0-9]{40}$/.test(value.head_sha) ||
+      !Number.isSafeInteger(value.reviewable_file_count) || value.reviewable_file_count < 0 ||
       !STRATEGIES.includes(value.selected_strategy) || !STRATEGIES.includes(value.proposed_strategy) ||
       !STRATEGIES.includes(value.decision_proposal) || !STRATEGIES.includes(value.risk_floor) || !STRATEGIES.includes(value.strategy_ceiling) ||
       !DECISION_STATUSES.includes(value.decision_status) || !ROUTE_SOURCES.includes(value.route_source)) routeError();

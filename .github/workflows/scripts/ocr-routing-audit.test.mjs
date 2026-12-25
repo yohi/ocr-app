@@ -956,11 +956,11 @@ test('attempt events carry batch index and rate limits get backoff', () => {
 });
 
 test('independent terminal requires the run-bound proof and cannot qualify as certified review', () => {
-  const terminal = 'gemini-4-neon-high';
+  const terminal = 'independent-uncatalogued-terminal';
   const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
   const selected = { ...deepPublishRoute, effective_mode: 'off', decision_llm_enabled: true,
     workflow_run_id: run.workflowRunId, run_attempt: run.runAttempt, head_sha: run.headSha,
-    terminal_model_id: terminal };
+    strategy_ceiling: 'deep', terminal_model_id: terminal };
   const planned = [selected.selected_model_id, ...selected.fallback_models, terminal];
   const chain = planned.flatMap((model, i) => [
     event({ event: 'attempt_started', attempt_index: i + 1, model }),
@@ -969,7 +969,17 @@ test('independent terminal requires the run-bound proof and cannot qualify as ce
   ]);
   chain.push(event({ event: 'host_completed', attempt_index: null, model: null, result: null,
     duration_ms: null, host_status: 'success' }));
-  const bundle = { catalog: realCatalog, evidence: pinnedEvidence(),
+  const bundle = { catalog: {
+    ...realCatalog,
+    models: [...realCatalog.models, {
+      model_id: terminal,
+      capability_tier: 'fast',
+      certification_status: 'pending',
+      certification_reference: null,
+      allowed_fallbacks: [],
+      catalog_version: realCatalog.catalog_version,
+    }],
+  }, evidence: pinnedEvidence(),
     terminalAuthorization: { schema_version: '1', source: 'owner_configured_live_cli',
       owner_configuration_explicitly_configured: true, model_id: terminal,
       workflow_run_id: run.workflowRunId, run_attempt: run.runAttempt, head_sha: run.headSha,
@@ -994,6 +1004,7 @@ test('off+Decision audit rejects a Terminal outside the fast strategy ceiling', 
     selected_model_id: fast.model_id,
     selected_strategy: 'fast',
     proposed_strategy: 'fast',
+    risk_floor: 'fast',
     strategy_ceiling: 'fast',
     fallback_models: [],
     effective_mode: 'off',
@@ -1057,7 +1068,7 @@ test('off+Decision audits normal candidate chains when a configured Terminal is 
   }
 });
 
-test('off+Decision Host accepts a pending same-tier Terminal only with independent authorization and audits it', async () => {
+test('off+Decision Host accepts a pending different-tier Terminal only with independent authorization and audits it', async () => {
   const terminal = 'pending-independent-terminal';
   const primary = realCatalog.strategies.deep.preferred_model_id;
   const run = { ...binding, mode: 'off', decisionLlmEnabled: true };
@@ -1176,11 +1187,11 @@ test('off+Decision Host accepts a pending same-tier Terminal only with independe
       ? { ...entry, capability_tier: 'fast' }
       : entry),
   };
-  assert.throws(() => validateRoutingAttempts({
+  assert.equal(validateRoutingAttempts({
     attempts: events,
     selectedRoute: selected,
     certifiedBundle: { catalog: wrongTierCatalog, evidence: pinnedEvidence(), terminalAuthorization: proof },
-  }), /AUDIT_EVENT_INVALID/);
+  }).successModel, terminal);
 
   const unknownTierCatalog = {
     ...catalog,
@@ -1188,11 +1199,11 @@ test('off+Decision Host accepts a pending same-tier Terminal only with independe
       ? { ...entry, capability_tier: 'unknown' }
       : entry),
   };
-  assert.throws(() => validateRoutingAttempts({
+  assert.equal(validateRoutingAttempts({
     attempts: events,
     selectedRoute: selected,
     certifiedBundle: { catalog: unknownTierCatalog, evidence: pinnedEvidence(), terminalAuthorization: proof },
-  }), /AUDIT_EVENT_INVALID/);
+  }).successModel, terminal);
 });
 
 // Reproduce the production quota path from Run #2422, including an

@@ -303,7 +303,7 @@ test('summary distinguishes decision proposal, effective strategy, risk floor, a
   const modelId = catalogFixture.strategies.fast.preferred_model_id;
   const summary = formatModelSummary({
     mode: 'enforce',
-    enabled: true,
+    enabled: 'true',
     configuredReviewModel: modelId,
     reviewModelCatalog: catalogFixture,
     selectedRoute: {
@@ -321,6 +321,7 @@ test('summary distinguishes decision proposal, effective strategy, risk floor, a
       attempted_review_models: [modelId],
     },
   });
+  assert.ok(summary.includes('| 判断特化LLM | 有効 |'));
   assert.ok(summary.includes('| 判断LLMの提案 | `deep` |'));
   assert.ok(summary.includes('| 実効レビュー戦略 | `fast` |'));
   assert.ok(summary.includes('| リスク下限 | `fast` |'));
@@ -331,7 +332,7 @@ test('summary redacts invalid route tier fields to fixed unknown values', () => 
   const modelId = catalogFixture.strategies.fast.preferred_model_id;
   const summary = formatModelSummary({
     mode: 'enforce',
-    enabled: true,
+    enabled: 'true',
     configuredReviewModel: modelId,
     reviewModelCatalog: catalogFixture,
     selectedRoute: {
