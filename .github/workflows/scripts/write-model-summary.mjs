@@ -11,6 +11,7 @@ const MODES = new Set(['off', 'shadow', 'enforce']);
 const DECISION_STATUSES = new Set(['succeeded', 'unavailable', 'not_requested', 'invalid_response']);
 const EGRESS_STATUSES = new Set(['allowed', 'denied', 'not_checked']);
 const ROUTE_SOURCES = new Set(['model_decision', 'deterministic_fallback', 'not_requested']);
+const STRATEGIES = new Set(['fast', 'deep']);
 const UNKNOWN = '未確認';
 const BACKTICK = String.fromCharCode(96);
 const enumValue = (value, allowed) => allowed.has(value) ? BACKTICK + value + BACKTICK : UNKNOWN;
@@ -102,6 +103,10 @@ export function formatModelSummary({
     egress = '未要求（無効）';
   }
   const routeSource = selectedRoute ? enumValue(selectedRoute.route_source, ROUTE_SOURCES) : UNKNOWN;
+  const decisionProposal = selectedRoute ? enumValue(selectedRoute.decision_proposal, STRATEGIES) : UNKNOWN;
+  const effectiveStrategy = selectedRoute ? enumValue(selectedRoute.proposed_strategy, STRATEGIES) : UNKNOWN;
+  const riskFloor = selectedRoute ? enumValue(selectedRoute.risk_floor, STRATEGIES) : UNKNOWN;
+  const strategyCeiling = selectedRoute ? enumValue(selectedRoute.strategy_ceiling, STRATEGIES) : UNKNOWN;
   const rows = [
     ['判断特化LLM', decisionSetting],
     ['判断特化LLMモデル（設定）', decisionModelSetting(configuredDecisionModel)],
@@ -110,6 +115,10 @@ export function formatModelSummary({
     ['判断API送信状態', egress],
     ['ルーティングモード', enumValue(mode, MODES)],
     ['レビュー既定モデル（設定）', model(configuredReviewModel, trustedReviewModelIds)],
+    ['判断LLMの提案', decisionProposal],
+    ['実効レビュー戦略', effectiveStrategy],
+    ['リスク下限', riskFloor],
+    ['戦略上限', strategyCeiling],
     ['レビュー選択モデル（実行証明ではない）', chosen],
     ['モデル選択元', routeSource],
     ['レビュー実行モデル（監査記録）', actual],

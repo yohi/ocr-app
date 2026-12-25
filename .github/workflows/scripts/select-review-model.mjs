@@ -22,7 +22,9 @@ function assertMode(mode, runBinding, decisionLlmEnabled) {
 }
 
 function localFloor(features) {
-  return features?.risk_floor === 'fast' ? 'fast' : 'deep';
+  const floor = features?.risk_floor;
+  if (floor === 'fast' || floor === 'deep') return floor;
+  throw new Error('review_model_unavailable');
 }
 
 function normalizedDecision(decision) {
@@ -46,11 +48,13 @@ function strategyFor(floor, decision) {
   if (decision.status !== DECISION_STATUS.available) {
     return { strategy: floor, source: 'deterministic_fallback' };
   }
+
   const probability = decision.probabilities[decision.choice];
   const margin = Math.abs(decision.probabilities.fast - decision.probabilities.deep);
   if (probability < MIN_CHOICE_PROBABILITY || margin < MIN_PROBABILITY_MARGIN) {
-    return { strategy: 'deep', source: 'deterministic_fallback' };
+    return { strategy: floor, source: 'deterministic_fallback' };
   }
+
   const strategy = RANK[decision.choice] < RANK[floor] ? floor : decision.choice;
   return { strategy, source: strategy === decision.choice ? 'model_decision' : 'deterministic_fallback' };
 }
@@ -65,13 +69,16 @@ function boundedRoute(route) {
   return route;
 }
 
-function result({ mode, strategy, source, decisionStatus, certifiedCatalog }) {
+function result({ mode, strategy, source, decisionProposal, riskFloor, strategyCeiling, decisionStatus, certifiedCatalog }) {
   const catalog = certifiedCatalog?.catalog ?? certifiedCatalog;
   const evidence = certifiedCatalog?.evidence ?? {};
   if (mode === 'shadow') {
     return boundedRoute({
       selectedStrategy: null,
       proposedStrategy: strategy,
+      decisionProposal,
+      riskFloor,
+      strategyCeiling,
       selectedReviewModel: null,
       proposedReviewModel: catalogProposal(catalog, strategy),
       fallbackModels: [],
@@ -83,16 +90,27 @@ function result({ mode, strategy, source, decisionStatus, certifiedCatalog }) {
 
   let resolved;
   try {
-    resolved = mode === 'off' ? resolvePinnedModels(catalog, strategy, evidence) : resolveCertifiedModels(catalog, strategy, evidence);
+    resolved = mode === 'off'
+      ? resolvePinnedModels(catalog, strategy, evidence)
+      : resolveCertifiedModels(catalog, strategy, evidence);
   } catch {
     throw new Error('review_model_unavailable');
   }
+
+  const fallbackModels = resolved.allowedFallbackModels.filter(modelId => {
+    const model = catalog?.models?.find(entry => entry.model_id === modelId);
+    const tier = model?.capability_tier;
+    return Object.hasOwn(RANK, tier) && RANK[tier] <= RANK[strategyCeiling];
+  });
   const route = {
     selectedStrategy: strategy,
     proposedStrategy: strategy,
+    decisionProposal,
+    riskFloor,
+    strategyCeiling,
     selectedReviewModel: resolved.primaryModelId,
     proposedReviewModel: resolved.primaryModelId,
-    fallbackModels: [...resolved.allowedFallbackModels],
+    fallbackModels,
     routeSource: source,
     decisionStatus,
     humanAttention: false,
@@ -106,28 +124,35 @@ export function selectReviewRoute({ mode, decisionLlmEnabled = false, features, 
     return {
       selectedStrategy: null,
       proposedStrategy: null,
+      decisionProposal: null,
+      riskFloor: null,
+      strategyCeiling: null,
       selectedReviewModel: null,
       proposedReviewModel: null,
       fallbackModels: [],
       routeSource: 'not_requested',
-      decisionStatus: 'not_requested',
+      decisionStatus: DECISION_STATUS.notRequested,
       humanAttention: false,
     };
   }
 
-  const local = localFloor(features);
+  const riskFloor = localFloor(features);
   const normalized = normalizedDecision(decision);
-  const candidate = strategyFor(local, normalized);
-  let strategy = candidate.strategy;
-  let source = candidate.source;
-  if (features?.classification_status === 'allowlisted_low_risk_code' && !(normalized.status === 'succeeded' && candidate.strategy === 'fast')) {
-    strategy = 'deep';
-    if (candidate.strategy === 'fast') source = 'deterministic_fallback';
-  }
+  const candidate = strategyFor(riskFloor, normalized);
+  const strategyCeiling = riskFloor;
+  const strategy = RANK[candidate.strategy] > RANK[strategyCeiling]
+    ? strategyCeiling
+    : candidate.strategy;
+  const source = strategy === candidate.strategy ? candidate.source : 'deterministic_fallback';
+  const decisionProposal = normalized.status === DECISION_STATUS.available ? normalized.choice : null;
+
   return result({
     mode,
     strategy,
     source,
+    decisionProposal,
+    riskFloor,
+    strategyCeiling,
     decisionStatus: normalized.status,
     certifiedCatalog,
   });

@@ -39,14 +39,14 @@ test('a deep local risk floor cannot be downgraded by a confident fast decision'
   assert.equal(result.selectedReviewModel, certifiedCatalog.strategies.deep.preferred_model_id);
 });
 
-test('low choice probability selects deep', () => {
+test('low choice probability stays within the fast risk floor', () => {
   const result = select({ decision: { ...confidentFast, probabilities: { fast: 0.64, deep: 0.36 } } });
-  assert.equal(result.selectedStrategy, 'deep');
+  assert.equal(result.selectedStrategy, 'fast');
 });
 
-test('a probability margin below the threshold selects deep', () => {
+test('a weak probability margin stays within the fast risk floor', () => {
   const result = select({ decision: { ...confidentFast, probabilities: { fast: 0.57, deep: 0.43 } } });
-  assert.equal(result.selectedStrategy, 'deep');
+  assert.equal(result.selectedStrategy, 'fast');
 });
 
 test('invalid decision uses the local risk floor', () => {
@@ -106,8 +106,8 @@ test('shadow proposes a strategy with pending catalog but selects no Host model 
   assert.equal(result.selectedStrategy, null);
   assert.equal(result.selectedReviewModel, null);
   assert.deepEqual(result.fallbackModels, []);
-  assert.equal(result.proposedStrategy, 'deep');
-  assert.equal(result.proposedReviewModel, pendingCatalog.strategies.deep.preferred_model_id);
+  assert.equal(result.proposedStrategy, 'fast');
+  assert.equal(result.proposedReviewModel, pendingCatalog.strategies.fast.preferred_model_id);
 });
 
 test('enforce returns an explicit empty fallback list when the certified primary has no fallback', () => {
@@ -131,7 +131,7 @@ test('enforce returns an explicit empty fallback list when the certified primary
 test('enforce returns only the certified primary model allowed by its fallback policy', () => {
   const result = select();
   assert.equal(result.selectedReviewModel, certifiedCatalog.strategies.fast.preferred_model_id);
-  assert.deepEqual(result.fallbackModels, certifiedCatalog.models[0].allowed_fallbacks);
+  assert.deepEqual(result.fallbackModels, certifiedCatalog.models[0].allowed_fallbacks.filter(modelId => certifiedCatalog.models.find(entry => entry.model_id === modelId)?.capability_tier === 'fast'));
 });
 
 test('no reviewable files returns a not-requested route without selecting a model', () => {
@@ -190,17 +190,17 @@ test('choice probability of 0.65 is sufficient when the margin is clear', () => 
   assert.equal(result.selectedStrategy, 'fast');
 });
 
-test('C10: code-fast classification falls back to deep when decision did not succeed or is weak', () => {
+test('code-fast classification remains within its fast risk ceiling', () => {
   const codeFastFeatures = { risk_floor: 'fast', classification_status: 'allowlisted_low_risk_code' };
   for (const [decision, expectedSource] of [
     [{ status: 'decision_unavailable', reason: '429' }, 'deterministic_fallback'],
     [{ status: 'invalid_response' }, 'deterministic_fallback'],
     [{ status: 'decision_available', choice: 'fast', probabilities: { fast: 0.64, deep: 0.36 } }, 'deterministic_fallback'],
     [{ status: 'decision_available', choice: 'fast', probabilities: { fast: 0.57, deep: 0.43 } }, 'deterministic_fallback'],
-    [{ status: 'decision_available', choice: 'deep', probabilities: { fast: 0.2, deep: 0.8 } }, 'model_decision'],
+    [{ status: 'decision_available', choice: 'deep', probabilities: { fast: 0.2, deep: 0.8 } }, 'deterministic_fallback'],
   ]) {
     const result = select({ features: codeFastFeatures, decision });
-    assert.equal(result.selectedStrategy, 'deep', JSON.stringify(decision));
+    assert.equal(result.selectedStrategy, 'fast', JSON.stringify(decision));
     assert.equal(result.routeSource, expectedSource, JSON.stringify(decision));
     assert.equal(result.decisionStatus, decision.status === 'decision_unavailable' ? 'unavailable' : decision.status === 'invalid_response' ? 'invalid_response' : 'succeeded');
   }
@@ -237,4 +237,73 @@ test('RED 3-2: deep risk floor cannot downgrade to fast even with a certified fa
   const result = select({ features: { risk_floor: 'deep' }, decision: confidentFast });
   assert.equal(result.selectedStrategy, 'deep');
   assert.equal(result.routeSource, 'deterministic_fallback');
+});
+
+test('fast risk ceiling caps a deep decision and excludes deep-tier fallback models', () => {
+  const result = select({
+    features: { risk_floor: 'fast', classification_status: 'allowlisted_low_risk_code' },
+    decision: deepResult,
+  });
+  assert.equal(result.decisionProposal, 'deep');
+  assert.equal(result.proposedStrategy, 'fast');
+  assert.equal(result.riskFloor, 'fast');
+  assert.equal(result.strategyCeiling, 'fast');
+  assert.equal(result.selectedStrategy, 'fast');
+  assert.equal(result.selectedReviewModel, certifiedCatalog.strategies.fast.preferred_model_id);
+  assert.equal(result.fallbackModels.some(modelId => {
+    const model = certifiedCatalog.models.find(entry => entry.model_id === modelId);
+    return model?.capability_tier === 'deep';
+  }), false);
+});
+
+test('fast risk ceiling applies to failed, invalid, and weak decisions', () => {
+  const decisions = [
+    { status: 'decision_unavailable', reason: '429' },
+    { status: 'invalid_response' },
+    { status: 'decision_available', choice: 'fast', probabilities: { fast: 0.64, deep: 0.36 } },
+    deepResult,
+  ];
+  for (const decision of decisions) {
+    const result = select({
+      features: { risk_floor: 'fast', classification_status: 'allowlisted_low_risk_code' },
+      decision,
+    });
+    assert.equal(result.selectedStrategy, 'fast', JSON.stringify(decision));
+    assert.equal(result.strategyCeiling, 'fast', JSON.stringify(decision));
+  }
+});
+
+test('unknown risk floor fails before selecting a model', () => {
+  assert.throws(() => select({
+    features: { risk_floor: 'unknown' },
+  }), error => error.message === 'review_model_unavailable');
+});
+
+test('off mode with an explicit decision LLM opt-in applies the same fast ceiling', () => {
+  const optedInBinding = { ...runBinding, mode: 'off', decisionLlmEnabled: true };
+  const pinned = {
+    catalog: pendingCatalog,
+    evidence: {
+      cliAvailableModels: pinnedInventory.models,
+      index: pinnedIndex,
+      revokedRefs: [],
+      inventorySha256: pinnedIndex.cli_inventory.sha256,
+      cliBinarySha256: pinnedInventory.cli_binary_sha256,
+      readEvidence: readConfig,
+    },
+  };
+  const result = select({
+    mode: 'off',
+    decisionLlmEnabled: true,
+    runBinding: optedInBinding,
+    features: { risk_floor: 'fast', classification_status: 'allowlisted_low_risk_code' },
+    decision: deepResult,
+    certifiedCatalog: pinned,
+  });
+  assert.equal(result.selectedStrategy, 'fast');
+  assert.equal(result.selectedReviewModel, pendingCatalog.strategies.fast.preferred_model_id);
+  assert.equal(result.fallbackModels.some(modelId => {
+    const model = pendingCatalog.models.find(entry => entry.model_id === modelId);
+    return model?.capability_tier === 'deep';
+  }), false);
 });

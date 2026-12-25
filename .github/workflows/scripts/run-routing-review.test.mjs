@@ -991,6 +991,49 @@ test('enabled Phase A reuses Global Opt-In primary, fallback and terminal reauth
   }
 });
 
+test('spawn-time revalidation keeps deep fallbacks outside a fast strategy ceiling', async () => {
+  let hostOptions;
+  const fixture = input({
+    readRoute: async () => ({
+      schema_version: 2,
+      selected_model_id: 'certified-fast',
+      selected_strategy: 'fast',
+      proposed_strategy: 'fast',
+      decision_proposal: 'deep',
+      risk_floor: 'fast',
+      strategy_ceiling: 'fast',
+      fallback_models: [],
+      reviewable_file_count: 1,
+      status: 'prepared',
+      effective_mode: 'enforce',
+      decision_llm_enabled: false,
+    }),
+    trustedInputs: {
+      needsModel: true,
+      catalog: {
+        models: [
+          { model_id: 'certified-fast', certification_status: 'certified', capability_tier: 'fast', allowed_fallbacks: ['certified-deep'] },
+          { model_id: 'certified-deep', certification_status: 'certified', capability_tier: 'deep' },
+        ],
+      },
+    },
+    resolveModels: () => ({
+      primaryModelId: 'certified-fast',
+      allowedFallbackModels: ['certified-deep'],
+    }),
+    runHost: async options => {
+      hostOptions = options;
+      return { status: 'success' };
+    },
+  });
+
+  const result = await runRoutingReview(fixture.args);
+
+  assert.equal(result.status, 'success');
+  assert.equal(hostOptions.model, 'certified-fast');
+  assert.deepEqual(hostOptions.fallbackModels, []);
+});
+
 test('Global Opt-In Phase A does not spawn after fresh routing authority is lost', async () => {
   const scenario = offModeTerminalFixture({ terminalModel: 'gemini-4-neon-high',
     ownerFlag: 'true', probeAvailable: true });

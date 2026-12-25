@@ -9,6 +9,8 @@ import { resolvePhaseAMode } from './ocr-phase-a-config.mjs';
 import { terminalModelDenialReason, probeTerminalModelAvailability, writeTerminalAuthorization } from './terminal-model-authorization.mjs';
 import { normalizeAntigravityModel } from './antigravity-host.mjs';
 
+const STRATEGY_RANK = Object.freeze({ fast: 0, deep: 1 });
+
 function denied(code) {
   const error = Object.assign(new Error(code), { code });
   throw error;
@@ -128,8 +130,18 @@ export async function runRoutingReview({
       const { models, resolveEvidence } = getCertifiedRouteEvidence(checked);
       const resolver = resolveModels ?? (globalOptIn ? resolvePinnedModels : resolveCertifiedModels);
       const resolved = resolver(globalOptIn ? freshInputs.catalog : { ...freshInputs.catalog, models }, route.selected_strategy, resolveEvidence);
+      if (route.strategy_ceiling !== undefined && !Object.hasOwn(STRATEGY_RANK, route.strategy_ceiling)) {
+        denied('ROUTING_ACTIVATION_DENIED');
+      }
+      const allowedFallbackModels = route.strategy_ceiling === undefined
+        ? resolved.allowedFallbackModels
+        : resolved.allowedFallbackModels.filter(modelId => {
+          const model = freshInputs.catalog?.models?.find(entry => entry.model_id === modelId);
+          return model && Object.hasOwn(STRATEGY_RANK, model.capability_tier)
+            && STRATEGY_RANK[model.capability_tier] <= STRATEGY_RANK[route.strategy_ceiling];
+        });
       if (resolved.primaryModelId !== route.selected_model_id
-        || resolved.allowedFallbackModels.join('\0') !== route.fallback_models.join('\0')) denied('ROUTING_ACTIVATION_DENIED');
+        || allowedFallbackModels.join('\0') !== route.fallback_models.join('\0')) denied('ROUTING_ACTIVATION_DENIED');
       if (globalOptIn && attemptedModel != null && attemptedModel !== route.selected_model_id &&
           !route.fallback_models.includes(attemptedModel) && attemptedModel !== terminalDefault) denied('ROUTING_ACTIVATION_DENIED');
       if (globalOptIn && attemptedModel != null && attemptedModel === terminalDefault) {

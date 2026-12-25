@@ -18,7 +18,7 @@ const env = mode => ({ GITHUB_RUN_ID: '9007199254740993', GITHUB_RUN_ATTEMPT: '2
   OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalogFixture) });
 const binding = () => createRunBindingFromEnv(env('shadow'));
 const preparation = () => ({
-  route: { status: 'degraded', reviewableCount: 2, selectedStrategy: null, proposedStrategy: 'deep', selectedReviewModel: null, fallbackModels: [], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
+  route: { status: 'degraded', reviewableCount: 2, selectedStrategy: null, proposedStrategy: 'fast', decisionProposal: null, riskFloor: 'fast', strategyCeiling: 'fast', selectedReviewModel: null, fallbackModels: [], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
   runBinding: binding(),
   policyVersions: { policyVersion: '1.0.0', modelCatalogVersion: '1.2.0' },
 });
@@ -157,11 +157,11 @@ test('run binding keeps canonical run ID and freezes runner identity', () => {
   assert.equal(Object.isFrozen(binding), true);
 });
 
-test('route serializer emits the exact 17-key contract and writer seals the standalone route privately', () => {
+test('route serializer emits the exact 20-key version-2 contract and writer seals the standalone route privately', () => {
   const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-'));
   try {
     const serialized = route();
-    assert.deepEqual(Object.keys(serialized), ['schema_version', 'workflow_run_id', 'run_attempt', 'head_sha', 'effective_mode', 'decision_llm_enabled', 'status', 'reviewable_file_count', 'proposed_strategy', 'selected_strategy', 'selected_model_id', 'fallback_models', 'terminal_model_id', 'route_source', 'decision_status', 'policy_version', 'model_catalog_version']);
+    assert.deepEqual(Object.keys(serialized), ['schema_version', 'workflow_run_id', 'run_attempt', 'head_sha', 'effective_mode', 'decision_llm_enabled', 'status', 'reviewable_file_count', 'proposed_strategy', 'decision_proposal', 'risk_floor', 'strategy_ceiling', 'selected_strategy', 'selected_model_id', 'fallback_models', 'terminal_model_id', 'route_source', 'decision_status', 'policy_version', 'model_catalog_version']);
     const path = join(runTemp, 'ocr-selected-route.json');
     writeSelectedReviewRoute({ runTemp, result: preparation() });
     assert.equal(statSync(path).mode & 0o777, 0o600);
@@ -169,6 +169,9 @@ test('route serializer emits the exact 17-key contract and writer seals the stan
     assert.throws(() => writeSelectedReviewRoute({ runTemp, result: preparation() }));
     const invalid = { ...route(), extra: 'no' };
     assert.throws(() => loadRouteFromFile(path, { readFileSync: () => JSON.stringify(invalid) }));
+    assert.throws(() => loadRouteFromFile(path, {
+      readFileSync: () => JSON.stringify({ ...serialized, workflow_run_id: '09007199254740993' }),
+    }), { message: 'ROUTE_SCHEMA_INVALID' });
   } finally { rmSync(runTemp, { recursive: true, force: true }); }
 });
 
@@ -178,7 +181,7 @@ test('off+Decision route seals the configured terminal model and rejects missing
   });
   const base = {
     route: { status: 'prepared', reviewableCount: 1, selectedStrategy: 'deep',
-      proposedStrategy: 'deep', selectedReviewModel: 'model/deep', fallbackModels: ['model/fallback'],
+      proposedStrategy: 'deep', decisionProposal: null, riskFloor: 'deep', strategyCeiling: 'deep', selectedReviewModel: 'model/deep', fallbackModels: ['model/fallback'],
       terminalModelId: 'model/configured-terminal', routeSource: 'deterministic_fallback',
       decisionStatus: 'unavailable' },
     runBinding,
@@ -210,7 +213,7 @@ test('off+Decision route seals the configured terminal model and rejects missing
 
 test('enforce route carries only selected certified execution fields', () => {
   const routeInput = {
-    route: { status: 'prepared', reviewableCount: 1, selectedStrategy: 'deep', proposedStrategy: 'deep', selectedReviewModel: 'model/deep', fallbackModels: ['model/deep-fallback'], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
+    route: { status: 'prepared', reviewableCount: 1, selectedStrategy: 'deep', proposedStrategy: 'deep', decisionProposal: null, riskFloor: 'deep', strategyCeiling: 'deep', selectedReviewModel: 'model/deep', fallbackModels: ['model/deep-fallback'], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
     runBinding: createRunBindingFromEnv(env('enforce')),
     policyVersions: { policyVersion: '1.0.0', modelCatalogVersion: '1.2.0' },
   };
@@ -223,7 +226,7 @@ test('enforce route carries only selected certified execution fields', () => {
 
 test('enforce route rejects a missing model when reviewable files exist', () => {
   const routeInput = {
-    route: { status: 'degraded', reviewableCount: 1, selectedStrategy: 'deep', proposedStrategy: 'deep', selectedReviewModel: null, fallbackModels: [], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
+    route: { status: 'degraded', reviewableCount: 1, selectedStrategy: 'deep', proposedStrategy: 'deep', decisionProposal: null, riskFloor: 'deep', strategyCeiling: 'deep', selectedReviewModel: null, fallbackModels: [], routeSource: 'deterministic_fallback', decisionStatus: 'unavailable' },
     runBinding: createRunBindingFromEnv(env('enforce')),
     policyVersions: { policyVersion: '1.0.0', modelCatalogVersion: '1.2.0' },
   };
@@ -662,4 +665,32 @@ test('shadow startup revocation is re-evaluated before a Decision POST', async (
     assert.equal(freshReads, 1);
     assert.equal(decisionPosts, 0);
   } finally { rmSync(runTemp, { recursive: true, force: true }); }
+});
+
+test('route v2 preserves the raw decision proposal and deterministic strategy ceiling', () => {
+  const serialized = serializeSelectedReviewRoute({
+    route: {
+      status: 'prepared',
+      reviewableCount: 1,
+      decisionProposal: 'deep',
+      riskFloor: 'fast',
+      strategyCeiling: 'fast',
+      selectedStrategy: 'fast',
+      proposedStrategy: 'fast',
+      selectedReviewModel: 'model-fast',
+      fallbackModels: [],
+      routeSource: 'deterministic_fallback',
+      decisionStatus: 'succeeded',
+    },
+    runBinding: createRunBindingFromEnv(env('enforce')),
+    policyVersions: { policyVersion: '1.0.0', modelCatalogVersion: '1.2.0' },
+  });
+  assert.equal(serialized.schema_version, 2);
+  assert.equal(serialized.decision_proposal, 'deep');
+  assert.equal(serialized.risk_floor, 'fast');
+  assert.equal(serialized.strategy_ceiling, 'fast');
+  assert.equal(serialized.proposed_strategy, 'fast');
+  assert.throws(() => loadRouteFromFile('unused', {
+    readFileSync: () => JSON.stringify({ ...serialized, strategy_ceiling: 'deep' }),
+  }), error => error.message === 'ROUTE_SCHEMA_INVALID');
 });

@@ -21,8 +21,9 @@ import { normalizeAntigravityModel } from './antigravity-host.mjs';
 
 const ROUTE_KEYS = Object.freeze([
   'schema_version', 'workflow_run_id', 'run_attempt', 'head_sha', 'effective_mode', 'decision_llm_enabled', 'status',
-  'reviewable_file_count', 'proposed_strategy', 'selected_strategy', 'selected_model_id',
-  'fallback_models', 'terminal_model_id', 'route_source', 'decision_status', 'policy_version', 'model_catalog_version',
+  'reviewable_file_count', 'proposed_strategy', 'decision_proposal', 'risk_floor', 'strategy_ceiling',
+  'selected_strategy', 'selected_model_id', 'fallback_models', 'terminal_model_id', 'route_source',
+  'decision_status', 'policy_version', 'model_catalog_version',
 ]);
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const STRATEGIES = ['fast', 'deep', null];
@@ -50,20 +51,26 @@ function validateRoute(value) {
   if (!plainRecord(value)) routeError();
   const keys = Reflect.ownKeys(value);
   if (keys.length !== ROUTE_KEYS.length || keys.some(key => typeof key !== 'string' || !ROUTE_KEYS.includes(key) || value[key] === undefined)) routeError();
-  if (value.schema_version !== '1' || !['off', 'shadow', 'enforce'].includes(value.effective_mode)
+  if (value.schema_version !== 2 || !['off', 'shadow', 'enforce'].includes(value.effective_mode)
       || typeof value.decision_llm_enabled !== 'boolean' || (value.effective_mode === 'off' && !value.decision_llm_enabled) || !ROUTE_STATUSES.includes(value.status) ||
-      !/^[1-9][0-9]{0,31}$/.test(value.workflow_run_id) || !Number.isSafeInteger(value.run_attempt) || value.run_attempt < 1 ||
-      !/^[0-9a-f]{40}$/.test(value.head_sha) || !Number.isSafeInteger(value.reviewable_file_count) || value.reviewable_file_count < 0 ||
+      typeof value.workflow_run_id !== 'string' || !/^[1-9][0-9]{0,31}$/.test(value.workflow_run_id) || !Number.isSafeInteger(value.run_attempt) || value.run_attempt < 1 ||
+      !/^[a-f0-9]{40}$/.test(value.head_sha) || !Number.isSafeInteger(value.reviewable_file_count) || value.reviewable_file_count < 0 ||
       !STRATEGIES.includes(value.selected_strategy) || !STRATEGIES.includes(value.proposed_strategy) ||
+      !STRATEGIES.includes(value.decision_proposal) || !STRATEGIES.includes(value.risk_floor) || !STRATEGIES.includes(value.strategy_ceiling) ||
       !DECISION_STATUSES.includes(value.decision_status) || !ROUTE_SOURCES.includes(value.route_source)) routeError();
+  if (value.risk_floor !== value.strategy_ceiling ||
+      (value.reviewable_file_count > 0 && value.risk_floor === null) ||
+      (value.reviewable_file_count === 0 && (value.decision_proposal !== null || value.risk_floor !== null || value.strategy_ceiling !== null)) ||
+      (value.decision_status === 'succeeded') !== (value.decision_proposal !== null) ||
+      (value.strategy_ceiling === 'fast' && (value.proposed_strategy === 'deep' || value.selected_strategy === 'deep')) ||
+      (value.risk_floor === 'deep' && value.proposed_strategy !== 'deep')) routeError();
   modelId(value.selected_model_id, true);
   if (!Array.isArray(value.fallback_models) || value.fallback_models.length > 16 || new Set(value.fallback_models).size !== value.fallback_models.length) routeError();
   for (const fallback of value.fallback_models) modelId(fallback);
   if (value.effective_mode === 'off') {
     modelId(value.terminal_model_id);
     if (isCredentialShapedModelId(value.terminal_model_id)) routeError();
-  }
-  else if (value.terminal_model_id !== null) routeError();
+  } else if (value.terminal_model_id !== null) routeError();
   for (const key of ['policy_version', 'model_catalog_version']) {
     if (typeof value[key] !== 'string' || value[key].length < 1 || value[key].length > 128 || /[\r\n]/.test(value[key])) routeError();
   }
@@ -73,6 +80,7 @@ function validateRoute(value) {
   if (value.route_source === 'not_requested' && value.reviewable_file_count !== 0) routeError();
   return value;
 }
+
 
 function writeCatalogSnapshot({ runTemp, catalog, catalogSha256, fileSystem }) {
   const canonicalJson = canonicalizeReviewModelCatalog(catalog);
@@ -101,7 +109,7 @@ export function serializeSelectedReviewRoute({ route, runBinding, policyVersions
   assertRunBindingValid(runBinding);
   if (!plainRecord(route) || !plainRecord(policyVersions)) routeError();
   const serialized = {
-    schema_version: '1',
+    schema_version: 2,
     workflow_run_id: runBinding.workflowRunId,
     run_attempt: runBinding.runAttempt,
     head_sha: runBinding.headSha,
@@ -110,6 +118,9 @@ export function serializeSelectedReviewRoute({ route, runBinding, policyVersions
     status: route.status,
     reviewable_file_count: route.reviewableCount,
     proposed_strategy: route.proposedStrategy,
+    decision_proposal: route.decisionProposal ?? null,
+    risk_floor: route.riskFloor ?? null,
+    strategy_ceiling: route.strategyCeiling ?? null,
     selected_strategy: route.selectedStrategy,
     selected_model_id: route.selectedModelId ?? route.selectedReviewModel ?? null,
     fallback_models: runBinding.mode === 'shadow' ? [] : [...route.fallbackModels],
@@ -123,6 +134,7 @@ export function serializeSelectedReviewRoute({ route, runBinding, policyVersions
   validateRoute(serialized);
   return Object.freeze({ ...serialized, fallback_models: Object.freeze([...serialized.fallback_models]) });
 }
+
 
 export function readSelectedReviewRoute({ runBinding, runTemp, fs: fileSystem = fs }) {
   assertRunBindingValid(runBinding);

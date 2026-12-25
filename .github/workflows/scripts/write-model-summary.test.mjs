@@ -298,3 +298,55 @@ test('summary displays a run-audited independent terminal without claiming certi
   });
   assert.match(summary, /gemini-4-neon-high.*Terminal・品質保証対象外/);
 });
+
+test('summary distinguishes decision proposal, effective strategy, risk floor, and ceiling', () => {
+  const modelId = catalogFixture.strategies.fast.preferred_model_id;
+  const summary = formatModelSummary({
+    mode: 'enforce',
+    enabled: true,
+    configuredReviewModel: modelId,
+    reviewModelCatalog: catalogFixture,
+    selectedRoute: {
+      decision_proposal: 'deep',
+      proposed_strategy: 'fast',
+      selected_strategy: 'fast',
+      risk_floor: 'fast',
+      strategy_ceiling: 'fast',
+      selected_model_id: modelId,
+      route_source: 'deterministic_fallback',
+    },
+    audit: {
+      selected_review_model: modelId,
+      executed_review_model: modelId,
+      attempted_review_models: [modelId],
+    },
+  });
+  assert.ok(summary.includes('| 判断LLMの提案 | `deep` |'));
+  assert.ok(summary.includes('| 実効レビュー戦略 | `fast` |'));
+  assert.ok(summary.includes('| リスク下限 | `fast` |'));
+  assert.ok(summary.includes('| 戦略上限 | `fast` |'));
+});
+
+test('summary redacts invalid route tier fields to fixed unknown values', () => {
+  const modelId = catalogFixture.strategies.fast.preferred_model_id;
+  const summary = formatModelSummary({
+    mode: 'enforce',
+    enabled: true,
+    configuredReviewModel: modelId,
+    reviewModelCatalog: catalogFixture,
+    selectedRoute: {
+      decision_proposal: 'private prompt text',
+      proposed_strategy: 'private strategy',
+      selected_strategy: 'fast',
+      risk_floor: 'private risk',
+      strategy_ceiling: 'private ceiling',
+      selected_model_id: modelId,
+      route_source: 'deterministic_fallback',
+    },
+  });
+  assert.doesNotMatch(summary, /private prompt text|private strategy|private risk|private ceiling/);
+  assert.ok(summary.includes('| 判断LLMの提案 | 未確認 |'));
+  assert.ok(summary.includes('| 実効レビュー戦略 | 未確認 |'));
+  assert.ok(summary.includes('| リスク下限 | 未確認 |'));
+  assert.ok(summary.includes('| 戦略上限 | 未確認 |'));
+});
