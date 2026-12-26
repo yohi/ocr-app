@@ -34,7 +34,7 @@ const candidateCatalog = json('./fixtures/review-model-catalog.candidate.json');
 const OPUS = 'claude-opus-5-5-high';
 const SONNET = 'claude-sonnet-5-5-high';
 const HYDROGEN = 'gemini-4-hydrogen-high';
-const FLASH = 'gemini-3.8-flash-medium';
+const HYDROGEN_MEDIUM = 'gemini-4-hydrogen-medium';
 const NEON = 'gemini-4-neon-high';
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -82,7 +82,7 @@ test('a safe allowlisted code change selects a non-Opus fast primary', async () 
   assert.equal(features.classification_status, 'allowlisted_low_risk_code');
   const route = select(features);
   assert.equal(route.selectedStrategy, 'fast');
-  assert.equal(route.selectedReviewModel, FLASH);
+  assert.equal(route.selectedReviewModel, HYDROGEN_MEDIUM);
   assert.deepEqual(route.fallbackModels, []);
 });
 
@@ -91,7 +91,7 @@ test('a companion regression test keeps the change fast only while it is inside 
   const reviewed = await classify(files);
   assert.equal(reviewed.test_files_changed, true);
   assert.equal(reviewed.review_scope_gap, false);
-  assert.equal(select(reviewed).selectedReviewModel, FLASH);
+  assert.equal(select(reviewed).selectedReviewModel, HYDROGEN_MEDIUM);
 
   const unreviewed = await classify(files, { excluded: ['tests/test_web.cjs'] });
   assert.equal(unreviewed.review_scope_gap, true);

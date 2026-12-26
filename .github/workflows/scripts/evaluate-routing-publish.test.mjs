@@ -13,7 +13,16 @@ const decisionRecord = {
   decision_latency_ms: null, decision_api_cost: null, policy_version: '1.0.0', feature_schema_version: '3', decision_state_version: '1', model_catalog_version: '1.0.0',
 };
 const realCatalog = JSON.parse(readFileSync(new URL('../config/review-model-catalog.json', import.meta.url), 'utf8'));
-const catalog = { ...realCatalog, models: realCatalog.models.map(model => ({ ...model, certification_status: 'certified', certification_reference: `sha256:${'b'.repeat(64)}` })) };
+// This file-level fixture exercises a hypothetical fast route with a deep
+// fallback so the strategy-ceiling gate remains covered independently of the
+// production Hydrogen Fast route, which intentionally has no fallback.
+const catalog = { ...realCatalog, models: realCatalog.models.map(model => ({
+  ...model,
+  ...(model.model_id === realCatalog.strategies.fast.preferred_model_id
+    ? { allowed_fallbacks: ['claude-opus-5-5-high'] } : {}),
+  certification_status: 'certified',
+  certification_reference: `sha256:${'b'.repeat(64)}`,
+})) };
 const certifiedBundle = { catalog, evidence: {
   verifiedCertificationRefs: catalog.models.map(model => ({ model_id: model.model_id,
     certification_reference: model.certification_reference, capability_tier: model.capability_tier,
@@ -22,7 +31,7 @@ const certifiedBundle = { catalog, evidence: {
   cli_available_models: catalog.models.map(model => model.model_id),
 } };
 const primaryModel = catalog.strategies.deep.preferred_model_id;
-const fastModel = catalog.models.find(model => model.capability_tier === 'fast');
+const fastModel = catalog.models.find(model => model.model_id === catalog.strategies.fast.preferred_model_id);
 const deepFallbackModel = catalog.models.find(model => model.model_id === fastModel.allowed_fallbacks[0]);
 const fastDecisionRecord = { ...decisionRecord, risk_floor: 'fast', selected_strategy: 'fast', proposed_strategy: 'fast' };
 const deepRoute = resolveCertifiedModels(catalog, 'deep', {

@@ -568,7 +568,7 @@ test('Given off mode with decision opt-in, When invoked, Then the certified sele
   let startupEvaluations = 0;
   const registry = { schema_version: '1', approvals: [], activations: [], revoked_refs: [] };
   const primary = 'claude-opus-5-5-high';
-  const fallbacks = ['gemini-4-argon-high', 'claude-sonnet-5-5-high'];
+  const fallbacks = ['claude-sonnet-5-5-high', 'gemini-4-hydrogen-high'];
   const fixture = input({
     env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true', TARGET_REPO_PATH: '/tmp/justice' },
     readRoute: async () => ({ schema_version: '1', effective_mode: 'off', decision_llm_enabled: true,

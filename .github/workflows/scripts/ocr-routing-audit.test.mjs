@@ -132,8 +132,25 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 test('anchors the catalog and certified publish fixture to the Pro CLI inventory', () => {
   assert.equal(realCatalog.catalog_version, catalogVersion);
-  assert.deepEqual(realCatalog.strategies, certifiedRealCatalog.strategies);
-  assert.deepEqual(realCatalog.models.map(({ model_id, capability_tier, allowed_fallbacks }) => ({ model_id, capability_tier, allowed_fallbacks })), proCliModelInventory);
+  assert.equal(realCatalog.strategies.fast.preferred_model_id, 'gemini-4-hydrogen-medium');
+  assert.equal(realCatalog.strategies.deep.preferred_model_id, deepModel);
+  assert.deepEqual(realCatalog.models.filter(model =>
+    !['gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high', 'claude-opus-5-5-high'].includes(model.model_id))
+    .map(({ model_id, capability_tier, allowed_fallbacks }) => ({ model_id, capability_tier, allowed_fallbacks })),
+  proCliModelInventory.filter(model =>
+    !['gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high', 'claude-opus-5-5-high'].includes(model.model_id)));
+  assert.deepEqual(realCatalog.models.find(model => model.model_id === 'claude-opus-5-5-high').allowed_fallbacks,
+    ['claude-sonnet-5-5-high', 'gemini-4-hydrogen-high']);
+  assert.equal(realCatalog.models.find(model => model.model_id === 'gemini-4-hydrogen-high').certification_status, 'certified');
+  const hydrogenMedium = realCatalog.models.find(model => model.model_id === 'gemini-4-hydrogen-medium');
+  assert.deepEqual(hydrogenMedium, {
+    model_id: 'gemini-4-hydrogen-medium',
+    capability_tier: 'fast',
+    certification_status: 'certified',
+    certification_reference: 'sha256:53153bbbd1a60877c1f2d95a38abe0d4bd87eec319ea0e7113155cbd5df84f6d',
+    allowed_fallbacks: [],
+    catalog_version: catalogVersion,
+  });
   assert.deepEqual(certifiedRealCatalog.models.map(({ model_id, certification_reference, capability_tier, catalog_version }) => ({ model_id, certification_reference, capability_tier, catalog_version })),
     proCliModelInventory.map(({ model_id, capability_tier }) => ({ model_id, certification_reference: certificationReference, capability_tier, catalog_version: catalogVersion })));
   assert.deepEqual(realBundle.evidence.cli_available_models, proCliModelInventory.map(({ model_id }) => model_id));
