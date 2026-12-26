@@ -19,6 +19,27 @@ async function calculateSignature(secret: string, body: string): Promise<string>
   return `sha256=${Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
+const commentAuthor = { id: 1001, login: "alice", type: "User" };
+
+const commentPayload = {
+  action: "created",
+  issue: { number: 1, pull_request: { url: "https://api.github.com/repos/owner/repo/pulls/1" } },
+  comment: { id: 123, body: "@opencodereview-app review", user: commentAuthor },
+  repository: { id: 777, full_name: "owner/repo", owner: { login: "owner" }, name: "repo" },
+  sender: commentAuthor,
+  installation: { id: 456 },
+};
+
+const writePermission = { permission: "write", role_name: "write", user: { id: 1001, login: "alice" } };
+
+function permissionResponse(data: unknown = writePermission) {
+  return { ok: true, status: 200, json: async () => data };
+}
+
+function pullRequest(head: Record<string, unknown> = { sha: "abc123" }) {
+  return { number: 1, head, base: { ref: "main", repo: { id: 777, full_name: "owner/repo" } } };
+}
+
 function createIssueCommentRequest(payload: unknown, signature: string): Request {
   return new Request("https://example.com/webhook", {
     method: "POST",
@@ -125,13 +146,7 @@ describe("issue_comment mention flow", () => {
     GITHUB_APP_SLUG: "opencodereview-app",
   };
 
-  const basePayload = {
-    action: "created",
-    issue: { number: 1, pull_request: { url: "https://api.github.com/repos/owner/repo/pulls/1" } },
-    comment: { id: 123, body: "@opencodereview-app review" },
-    repository: { owner: { login: "owner" }, name: "repo" },
-    installation: { id: 456 },
-  };
+  const basePayload = commentPayload;
 
   const fetchMock = vi.fn();
 
@@ -144,10 +159,11 @@ describe("issue_comment mention flow", () => {
     vi.restoreAllMocks();
   });
 
-  it("adds reaction, fetches pull request, creates check run, and dispatches", async () => {
+  it("authorizes, fetches pull request, adds reaction, creates check run, and dispatches", async () => {
     fetchMock
+      .mockResolvedValueOnce(permissionResponse())
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => pullRequest({ sha: "abc123", repo: { full_name: "owner/repo" } }) }) // PR
       .mockResolvedValueOnce({ ok: true, status: 201, text: async () => "" }) // reaction
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ head: { sha: "abc123", repo: { full_name: "owner/repo" } }, base: { ref: "main" } }) }) // PR
       .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({ id: 98765 }) }) // create check run
       .mockResolvedValueOnce({ ok: true, status: 204, text: async () => "" }); // dispatch
 
@@ -156,8 +172,10 @@ describe("issue_comment mention flow", () => {
     const response = await worker.fetch(request, env);
     expect(response.status).toBe(200);
 
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    const [reactionCall, prCall, checkRunCall, dispatchCall] = fetchMock.mock.calls;
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    const [permissionCall, prCall, reactionCall, checkRunCall, dispatchCall] = fetchMock.mock.calls;
+    expect(permissionCall[0]).toBe("https://api.github.com/repos/owner/repo/collaborators/alice/permission");
+    expect((permissionCall[1] as RequestInit).headers).toMatchObject({ Authorization: "Bearer test-token" });
     expect(reactionCall[0]).toBe("https://api.github.com/repos/owner/repo/issues/comments/123/reactions");
     expect((reactionCall[1] as RequestInit | undefined)?.method).toBe("POST");
     expect((reactionCall[1] as RequestInit | undefined)?.body).toBe(JSON.stringify({ content: "eyes" }));
@@ -183,8 +201,9 @@ describe("issue_comment mention flow", () => {
     ["empty", { full_name: "" }, "owner/repo"],
   ])("uses the fetched PR head repository for an issue_comment %s case", async (_label, headRepo, expected) => {
     fetchMock
+      .mockResolvedValueOnce(permissionResponse())
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => pullRequest({ sha: "abc123", repo: headRepo }) })
       .mockResolvedValueOnce({ ok: true, status: 201, text: async () => "" })
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ head: { sha: "abc123", repo: headRepo }, base: { ref: "main" } }) })
       .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({ id: 98765 }) })
       .mockResolvedValueOnce({ ok: true, status: 204, text: async () => "" });
 
@@ -192,14 +211,15 @@ describe("issue_comment mention flow", () => {
     const request = createIssueCommentRequest(basePayload, await calculateSignature(env.WEBHOOK_SECRET, body));
     await worker.fetch(request, env);
 
-    const dispatchBody = JSON.parse((fetchMock.mock.calls[3][1] as RequestInit | undefined)?.body as string);
+    const dispatchBody = JSON.parse((fetchMock.mock.calls[4][1] as RequestInit | undefined)?.body as string);
     expect(dispatchBody.client_payload.target_repo).toBe("owner/repo");
     expect(dispatchBody.client_payload.head_repo).toBe(expected);
   });
   it("continues pull request fetch, check run creation and dispatch when reaction fails", async () => {
     fetchMock
+      .mockResolvedValueOnce(permissionResponse())
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => pullRequest() }) // PR
       .mockResolvedValueOnce({ ok: false, status: 500, text: async () => "Internal Server Error" }) // reaction fails
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ head: { sha: "abc123" }, base: { ref: "main" } }) }) // PR
       .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({ id: 98765 }) }) // create check run
       .mockResolvedValueOnce({ ok: true, status: 204, text: async () => "" }); // dispatch
 
@@ -208,8 +228,8 @@ describe("issue_comment mention flow", () => {
     const response = await worker.fetch(request, env);
     expect(response.status).toBe(200);
 
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    const [reactionCall, prCall, checkRunCall, dispatchCall] = fetchMock.mock.calls;
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    const [, prCall, reactionCall, checkRunCall, dispatchCall] = fetchMock.mock.calls;
     expect(reactionCall[0]).toContain("/issues/comments/123/reactions");
     expect(prCall[0]).toContain("/pulls/1");
     expect(checkRunCall[0]).toContain("/check-runs");
@@ -220,8 +240,9 @@ describe("issue_comment mention flow", () => {
 
   it("dispatches successfully when check run creation returns null", async () => {
     fetchMock
+      .mockResolvedValueOnce(permissionResponse())
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => pullRequest() }) // PR
       .mockResolvedValueOnce({ ok: true, status: 201, text: async () => "" }) // reaction
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ head: { sha: "abc123" }, base: { ref: "main" } }) }) // PR
       .mockResolvedValueOnce({ ok: false, status: 500, text: async () => "Internal Server Error" }) // create check run fails
       .mockResolvedValueOnce({ ok: true, status: 204, text: async () => "" }); // dispatch
 
@@ -230,8 +251,8 @@ describe("issue_comment mention flow", () => {
     const response = await worker.fetch(request, env);
     expect(response.status).toBe(200);
 
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    const [, , checkRunCall, dispatchCall] = fetchMock.mock.calls;
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    const [, , , checkRunCall, dispatchCall] = fetchMock.mock.calls;
     expect(checkRunCall[0]).toBe("https://api.github.com/repos/owner/repo/check-runs");
     expect((checkRunCall[1] as RequestInit | undefined)?.method).toBe("POST");
     expect(dispatchCall[0]).toBe("https://api.github.com/repos/yohi/ocr-app/dispatches");
@@ -244,11 +265,11 @@ describe("issue_comment mention flow", () => {
 
   it("returns 502 when pull request head.sha is empty", async () => {
     fetchMock
-      .mockResolvedValueOnce({ ok: true, status: 201, text: async () => "" }) // reaction
+      .mockResolvedValueOnce(permissionResponse())
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
-        json: async () => ({ head: { sha: "" }, base: { ref: "main" } }),
+        json: async () => pullRequest({ sha: "" }),
       }); // PR with empty sha
 
     const body = JSON.stringify(basePayload);
@@ -260,7 +281,7 @@ describe("issue_comment mention flow", () => {
 
   it("returns 502 when pull request response is not valid JSON", async () => {
     fetchMock
-      .mockResolvedValueOnce({ ok: true, status: 201, text: async () => "" }) // reaction
+      .mockResolvedValueOnce(permissionResponse())
       .mockResolvedValueOnce({
         ok: true,
         status: 200,

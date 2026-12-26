@@ -32,9 +32,32 @@ GitHub App (Zero-YAML 構成) として提供するための専用バックエ�
 | 署名検証 | `X-Hub-Signature-256` ヘッダー（`sha256=<64桁の16進数>`） |
 | 送信イベント種別 | `open_code_review_trigger` |
 | GitHub App 権限（dispatch 先） | `TARGET_DISPATCH_REPO` の `Contents: write` |
-| Mention トリガー | PR コメントで `@<GITHUB_APP_SLUG> review` と入力 |
+| Mention トリガー | PR コメントで `@<GITHUB_APP_SLUG> review` と入力（[起動できる利用者](#mention-トリガーの起動認可)に限る） |
 
 > **注意**: Webhook の Secret と Worker の環境変数 `WEBHOOK_SECRET` には必ず同じ値を設定してください。
+
+### Mention トリガーの起動認可
+
+Webhook の署名は配送元が GitHub であることを示すだけで、起動する権限は示しません。
+Worker はコメント投稿者の対象リポジトリに対する実効権限を
+`GET /repos/{owner}/{repo}/collaborators/{username}/permission` で確認します。
+
+| 投稿者の権限 | レビュー起動 |
+| --- | --- |
+| Admin / Maintain / Write（カスタムロールはその基本権限） | 許可 |
+| Triage / Read / 権限なし | 拒否 |
+| Bot アカウント（本 App を含む） | 拒否 |
+| 判定不能（API エラー、タイムアウト、不正な応答、Identity 不一致） | 拒否 |
+
+- `author_association`、Organization への所属、PR 作成者であることは判定に使いません。
+- 拒否した要求には、リアクション、Check run、`repository_dispatch` のいずれも実行しません。
+- この API に必要な GitHub App 権限は `Metadata: read`（全 App に自動付与）で、追加の権限は不要です。
+- 応答は、確定した拒否が `200`、GitHub API の失敗が `503`（配送履歴から手動で再配送可能）、
+  不正な payload が `400` です。
+- 判定結果は `"event":"review_authorization"` の JSON ログに出力します（`wrangler tail` で確認できます）。
+
+ラベルによる `pull_request` の自動レビューには、この利用者権限判定を適用しません。
+対象ラベルを付与できる権限（Triage 以上）がそのままレビュー対象の指定になります。
 
 ## GitHub Apps 経由の実行フロー
 
@@ -102,7 +125,9 @@ sequenceDiagram
     CW->>CW: Webhook 署名検証
     CW->>CW: コメント本文から mention を検出
     CW->>GH: GitHub App token 発行
+    CW->>GH: GET /repos/{owner}/{repo}/collaborators/{username}/permission
     CW->>GH: GET /repos/{owner}/{repo}/pulls/{number}
+    CW->>GH: POST /repos/{owner}/{repo}/issues/comments/{comment_id}/reactions
     CW->>GH: POST /repos/{owner}/{repo}/check-runs
     CW->>CR: repository_dispatch<br/>(open_code_review_trigger)
     CR->>GH: GitHub App token 発行
@@ -122,16 +147,19 @@ sequenceDiagram
    - `issue_comment` イベントのうち `created` のみを処理します。
    - `issue.pull_request` の存在を確認し、PR コメントのみを対象とします。
    - コメント本文から `@<GITHUB_APP_SLUG>(?:\[bot\])?\s+review` のパターンを検出します。
-3. **PR 詳細の取得と Check run の作成**
+3. **起動認可**
+   - [Mention トリガーの起動認可](#mention-トリガーの起動認可)を満たさない場合は、ここで終了します。
+4. **PR 詳細の取得と Check run の作成**
    - GitHub API で `GET /repos/{owner}/{repo}/pulls/{number}` を呼び出し、
      最新の `head.sha` と `base.ref` を取得します。
+     PR 番号と Base リポジトリが webhook と一致することを確認してから、受付リアクション（:eyes:）を付けます。
    - 取得した `head.sha` を使って `POST /repos/{owner}/{repo}/check-runs` で
      queued 状態の check run を作成します。初期リンクは `CHECK_RUN_DETAILS_URL` が未設定の場合に対象PRを指し、実行開始後は該当する Actions 実行へ更新されます。
      check run 名は `CHECK_RUN_NAME`（未設定時は `OpenCodeReview`）です。
    - 取得した `base.ref` は `base_ref` として `repository_dispatch` の payload に含まれます。
    - 作成した check run の ID は `check_run_id` として payload に含まれ、
      `ocr-engine.yml` により in_progress → completed に更新されます。完了時にはレビュー概要・失敗理由とPR上のレビューコメントへのリンクも表示します。
-4. **`repository_dispatch` の送信**
+5. **`repository_dispatch` の送信**
    - `check_run_id` も含めて `open_code_review_trigger` タイプの dispatch を送信します。
    - 以降のフローは「GitHub Apps 経由の実行フロー」の Step 3 以降と同じです。
 
@@ -273,6 +301,21 @@ GitHub Actions で自動化しています。
    - Secrets: `GH_APP_PRIVATE_KEY` / `WEBHOOK_SECRET` → Worker の `GITHUB_APP_PRIVATE_KEY` / `WEBHOOK_SECRET`
    - Vars: `GH_APP_ID` / `GH_TARGET_DISPATCH_REPO` → Worker の `GITHUB_APP_ID` / `TARGET_DISPATCH_REPO`
    `wrangler.toml` の編集は不要です（[GitHub App の作成と設定](#github-app-の作成と設定) 参照）。
+
+#### ロールバック
+
+`cloudflare-worker` ディレクトリで、Cloudflare の認証情報を設定した状態で実行します。
+
+```bash
+npx wrangler deployments list          # 直前の version ID を確認
+npx wrangler rollback <version-id>     # その version に戻す
+```
+
+ロールバックするとコードは指定した version の内容に戻ります。起動認可の導入前に戻すと、
+未認可のコメントからレビューを起動できる状態に戻る点に注意してください。
+
+> **注意**: デプロイには上記のワークフローを使用してください。ローカルの `wrangler deploy` は
+> `wrangler.toml` の空の `[vars]` で本番の `GITHUB_APP_ID` / `GITHUB_APP_SLUG` を上書きします。
 
 ### 2. OCR レビューエンジンの実行
 
