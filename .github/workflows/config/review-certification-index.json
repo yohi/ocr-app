@@ -30,6 +30,16 @@
       "path": "routing-evidence/pro-model-certification-gemini-4-hydrogen-high-20261113.json",
       "sha256": "f4788e9f3d705b8ee668e0b5d87d3db554425b5fd91bc9097b730a3c86accc27",
       "approval_ref": "OWNER-MODEL-CERT-GEMINI-4-HYDROGEN-HIGH-20261113"
+    },
+    {
+      "path": "routing-evidence/pro-model-certification-gemini-4-hydrogen-medium-20261226.json",
+      "sha256": "53153bbbd1a60877c1f2d95a38abe0d4bd87eec319ea0e7113155cbd5df84f6d",
+      "approval_ref": "OWNER-MODEL-CERT-GEMINI-4-HYDROGEN-MEDIUM-ISSUE-176-20261226"
+    },
+    {
+      "path": "routing-evidence/pro-model-certification-gemini-4-hydrogen-high-20261226.json",
+      "sha256": "2aaae95c51e6dc847999c7a2e6166945c2731ca23bc5886173132de0164f1da6",
+      "approval_ref": "OWNER-MODEL-CERT-GEMINI-4-HYDROGEN-HIGH-ISSUE-176-20261226"
     }
   ],
   "cli_inventory": {

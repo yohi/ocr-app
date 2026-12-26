@@ -504,6 +504,42 @@
       "subject_sha256": "sha256:f4788e9f3d705b8ee668e0b5d87d3db554425b5fd91bc9097b730a3c86accc27",
       "issued_at": "2026-11-13T12:19:18.911Z",
       "expires_at": "2026-11-20T06:54:37.000Z"
+    },
+    {
+      "ref": "OWNER-CAPABILITY-GEMINI-4-HYDROGEN-MEDIUM-ISSUE-176-20261226",
+      "kind": "model",
+      "repo_id": 1318645969,
+      "full_name": "yohi/ocr-app",
+      "subject_sha256": "sha256:9561a4fc8c678f0240f45c28ba24fb5c9d1938961e5e230ac244929e08f30a93",
+      "issued_at": "2026-12-26T07:20:25.255Z",
+      "expires_at": "2027-01-02T07:20:25.255Z"
+    },
+    {
+      "ref": "OWNER-MODEL-CERT-GEMINI-4-HYDROGEN-MEDIUM-ISSUE-176-20261226",
+      "kind": "model",
+      "repo_id": 1318645969,
+      "full_name": "yohi/ocr-app",
+      "subject_sha256": "sha256:53153bbbd1a60877c1f2d95a38abe0d4bd87eec319ea0e7113155cbd5df84f6d",
+      "issued_at": "2026-12-26T07:20:25.255Z",
+      "expires_at": "2027-01-02T07:20:25.255Z"
+    },
+    {
+      "ref": "OWNER-CAPABILITY-GEMINI-4-HYDROGEN-HIGH-ISSUE-176-20261226",
+      "kind": "model",
+      "repo_id": 1318645969,
+      "full_name": "yohi/ocr-app",
+      "subject_sha256": "sha256:441a588eecb5fc90b75f74217f7cae53e5c24aba3630fe7de49f4ff85c0b635d",
+      "issued_at": "2026-12-26T07:20:25.255Z",
+      "expires_at": "2027-01-02T07:20:25.255Z"
+    },
+    {
+      "ref": "OWNER-MODEL-CERT-GEMINI-4-HYDROGEN-HIGH-ISSUE-176-20261226",
+      "kind": "model",
+      "repo_id": 1318645969,
+      "full_name": "yohi/ocr-app",
+      "subject_sha256": "sha256:2aaae95c51e6dc847999c7a2e6166945c2731ca23bc5886173132de0164f1da6",
+      "issued_at": "2026-12-26T07:20:25.255Z",
+      "expires_at": "2027-01-02T07:20:25.255Z"
     }
   ],
   "activations": [

@@ -30,10 +30,18 @@ test('agy 1.5.8 is fixed by Owner with strict hashes and inventory binding', () 
   assert.match(workflow, /AGY_CLI_DISABLE_AUTO_UPDATE: 'true'/);
 });
 
-test('existing model certifications are unchanged and Hydrogen is not auto-certified', () => {
-  assert.equal(catalog.strategies.fast.preferred_model_id, 'gemini-3.8-flash-medium');
-  assert.ok(!catalog.models.some(item => item.model_id === 'gemini-4-hydrogen-medium' &&
-    item.certification_status === 'certified'));
+test('Issue 176 activates only the scoped Hydrogen routes without rewriting unrelated certifications', () => {
+  assert.equal(catalog.strategies.fast.preferred_model_id, 'gemini-4-hydrogen-medium');
+  assert.equal(catalog.models.find(item => item.model_id === 'gemini-4-hydrogen-medium')
+    .certification_status, 'certified');
+  assert.deepEqual(catalog.models.find(item => item.model_id === 'claude-opus-5-5-high')
+    .allowed_fallbacks, ['claude-sonnet-5-5-high', 'gemini-4-hydrogen-high']);
+  assert.equal(catalog.models.find(item => item.model_id === 'gemini-4-hydrogen-high')
+    .certification_status, 'certified');
+  assert.equal(catalog.models.find(item => item.model_id === 'claude-opus-5-5-high')
+    .certification_reference, 'sha256:cbfbe5dd693d768548eaaa74b8d79f8ec0c451325dbd762c37d13437f15b9c75');
+  assert.equal(catalog.models.find(item => item.model_id === 'claude-sonnet-5-5-high')
+    .certification_reference, 'sha256:73b369d25711391daa41078a09d4a6db9608f21548a3a9efd2d2aed1ad97337a');
   assert.equal(index.cli_inventory.path, 'routing-evidence/pro-cli-inventory-20261113.json');
   assert.equal(index.cli_inventory.sha256, 'a136c087bd5fec2bfb4eb116c43bfa9a3fdb5bceb23738b823fc4d48aa1b288b');
   assert.equal(catalog.models.find(item => item.model_id === 'claude-opus-5-5-high')

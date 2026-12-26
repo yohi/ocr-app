@@ -1,0 +1,10 @@
+{
+  "schema_version": "1",
+  "model_id": "gemini-4-hydrogen-medium",
+  "capability_tier": "fast",
+  "catalog_version": "1.0.1",
+  "issued_at": "2026-12-26T07:20:25.255Z",
+  "expires_at": "2027-01-02T07:20:25.255Z",
+  "capability_evidence_sha256": "9561a4fc8c678f0240f45c28ba24fb5c9d1938961e5e230ac244929e08f30a93",
+  "cli_evidence_sha256": "a136c087bd5fec2bfb4eb116c43bfa9a3fdb5bceb23738b823fc4d48aa1b288b"
+}

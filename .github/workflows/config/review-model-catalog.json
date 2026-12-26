@@ -20,8 +20,8 @@
       "certification_status": "certified",
       "certification_reference": "sha256:cbfbe5dd693d768548eaaa74b8d79f8ec0c451325dbd762c37d13437f15b9c75",
       "allowed_fallbacks": [
-        "gemini-4-argon-high",
-        "claude-sonnet-5-5-high"
+        "claude-sonnet-5-5-high",
+        "gemini-4-hydrogen-high"
       ],
       "catalog_version": "1.0.1"
     },
@@ -123,22 +123,22 @@
       "model_id": "gemini-4-hydrogen-high",
       "capability_tier": "deep",
       "certification_status": "certified",
-      "certification_reference": "sha256:f4788e9f3d705b8ee668e0b5d87d3db554425b5fd91bc9097b730a3c86accc27",
+      "certification_reference": "sha256:2aaae95c51e6dc847999c7a2e6166945c2731ca23bc5886173132de0164f1da6",
       "allowed_fallbacks": [],
       "catalog_version": "1.0.1"
     },
     {
       "model_id": "gemini-4-hydrogen-medium",
       "capability_tier": "fast",
-      "certification_status": "pending",
-      "certification_reference": null,
+      "certification_status": "certified",
+      "certification_reference": "sha256:53153bbbd1a60877c1f2d95a38abe0d4bd87eec319ea0e7113155cbd5df84f6d",
       "allowed_fallbacks": [],
       "catalog_version": "1.0.1"
     }
   ],
   "strategies": {
     "fast": {
-      "preferred_model_id": "gemini-3.8-flash-medium"
+      "preferred_model_id": "gemini-4-hydrogen-medium"
     },
     "deep": {
       "preferred_model_id": "claude-opus-5-5-high"

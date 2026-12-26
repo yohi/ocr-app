@@ -9,13 +9,16 @@ import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 
 const runBinding = { workflowRunId: '9007199254740993', runAttempt: 2, headSha: 'a'.repeat(40), mode: 'enforce' };
 const catalog = JSON.parse(readFileSync(new URL('../config/review-model-catalog.json', import.meta.url), 'utf8'));
-const fastEntry = catalog.models.find(model => model.capability_tier === 'fast');
-const selectedModel = fastEntry.model_id;
-const fallbackModel = fastEntry.allowed_fallbacks[0];
+const selectedModel = catalog.strategies.fast.preferred_model_id;
+const fallbackModel = 'claude-opus-5-5-high';
 const resultBytes = Buffer.from('{"status":"success","coverage":1,"findings":[]}\n');
 const resultSha256 = createHash('sha256').update(resultBytes).digest('hex');
+// Keep these publication-order tests focused on a synthetic fallback chain;
+// the checked-in Hydrogen Fast route itself is covered separately as fallback-free.
 const certifiedCatalog = { ...catalog, models: catalog.models.map(model => ({ ...model,
+  ...(model.model_id === selectedModel ? { allowed_fallbacks: [fallbackModel] } : {}),
   certification_status: 'certified', certification_reference: `sha256:${'b'.repeat(64)}` })) };
+const fastEntry = certifiedCatalog.models.find(model => model.model_id === selectedModel);
 const verifiedCertificationRefs = certifiedCatalog.models.map(model => ({
   certification_reference: model.certification_reference,
   model_id: model.model_id,

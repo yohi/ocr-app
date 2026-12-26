@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "subject": "review-model-capability-dossier/v1",
+  "model_id": "gemini-4-hydrogen-medium",
+  "capability_tier": "fast",
+  "issuing_repo": "yohi/ocr-app",
+  "quality_basis": [
+    "Capability_tier=fast is a routing classification for low-risk document-only review and is not a measured review-quality certification.",
+    "GitHub Actions workflow_dispatch runs 51886061803 and 51886241188 completed successfully on 2026-12-26. Both used agy 1.5.8, binary SHA-256 9db59b6371107b939befa9c507c0a24989fda974e75d81d8529f3689ef7322e5, the existing Google OAuth model-list check, and bounded strict-permission inference smoke.",
+    "Both existing runs reported successful Hydrogen Medium inference. Model listing and bounded inference establish execution capability only; they do not establish review quality, Precision, Recall, quota availability, or current remaining quota.",
+    "Human Owner instruction for Issue #176 explicitly approves Hydrogen Medium as the Fast Primary only for existing-policy-eligible low-risk document-only review with DECISION_ROUTING_MODE=off and DECISION_LLM_ENABLED=true. Fast code-change allowlist remains empty."
+  ],
+  "decision": "Human Owner approved this limited Fast capability classification and off+Decision LLM use for low-risk document-only review. No review-quality metric is claimed. No shadow/enforce approval or code-change authorization is granted.",
+  "issued_at": "2026-12-26T07:20:25.255Z",
+  "expires_at": "2027-01-02T07:20:25.255Z"
+}
