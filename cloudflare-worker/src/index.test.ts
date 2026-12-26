@@ -197,8 +197,9 @@ describe("issue_comment mention flow", () => {
 
   it.each([
     ["fork", { full_name: "contributor/repo" }, "contributor/repo"],
-    ["missing", undefined, "owner/repo"],
-    ["empty", { full_name: "" }, "owner/repo"],
+    ["missing", undefined, null],
+    ["deleted fork", null, null],
+    ["empty", { full_name: "" }, null],
   ])("uses the fetched PR head repository for an issue_comment %s case", async (_label, headRepo, expected) => {
     fetchMock
       .mockResolvedValueOnce(permissionResponse())

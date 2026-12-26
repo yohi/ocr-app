@@ -130,9 +130,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function resolveHeadRepository(value: unknown, fallback: string): string {
+// HEAD の出所が分からない場合に Base で代用すると内部 PR と判定されるため、null を返す
+function resolveHeadRepository(value: unknown): string | null {
   if (!isRecord(value) || typeof value.full_name !== "string" || value.full_name.trim().length === 0) {
-    return fallback;
+    return null;
   }
   return value.full_name;
 }
@@ -362,7 +363,7 @@ async function sendRepositoryDispatch(
   token: string,
   clientPayload: {
     target_repo: string;
-    head_repo: string;
+    head_repo: string | null;
     pr_number: number;
     commit_sha: string;
     base_ref: string;
@@ -548,7 +549,7 @@ export default {
           );
           const dispatchResponse = await sendRepositoryDispatch(env, token, {
             target_repo: `${repoOwner}/${repoName}`,
-            head_repo: resolveHeadRepository(payload.pull_request.head.repo, `${repoOwner}/${repoName}`),
+            head_repo: resolveHeadRepository(payload.pull_request.head.repo),
             pr_number: prNumber,
             commit_sha: payload.pull_request.head.sha,
             base_ref: payload.pull_request.base.ref,
@@ -666,7 +667,7 @@ export default {
 
           const dispatchResponse = await sendRepositoryDispatch(env, token, {
             target_repo: `${repoOwner}/${repoName}`,
-            head_repo: resolveHeadRepository(pullRequestPayload.head.repo, `${repoOwner}/${repoName}`),
+            head_repo: resolveHeadRepository(pullRequestPayload.head.repo),
             pr_number: prNumber,
             commit_sha: pullRequestPayload.head.sha,
             base_ref: pullRequestPayload.base.ref,

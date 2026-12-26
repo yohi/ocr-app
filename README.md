@@ -95,7 +95,9 @@ sequenceDiagram
 4. **`repository_dispatch` の送信**
    - `TARGET_DISPATCH_REPO`（未設定時は `yohi/ocr-app`）に対して、
      `open_code_review_trigger` タイプの dispatch を送信します。
-   - payload には `target_repo`、`pr_number`、`commit_sha`、`base_ref`、`installation_id` が含まれます。
+   - payload には `target_repo`、`head_repo`、`pr_number`、`commit_sha`、`base_ref`、`installation_id` が含まれます。
+   - 削除済み fork などで HEAD リポジトリが分からない場合、`head_repo` は `null` です。
+     `ocr-engine.yml` は `head_repo` が `target_repo` と一致する PR だけをレビューし、それ以外はレビューを実行しません。
 5. **中央リポジトリの `ocr-engine.yml` が起動**
    - GitHub App token を発行します。
    - 対象リポジトリ・コミットを checkout します。

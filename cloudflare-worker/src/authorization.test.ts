@@ -368,3 +368,54 @@ describe("label-based automatic review keeps its existing contract", () => {
     },
   );
 });
+
+describe("head repository identity in the dispatch payload", () => {
+  // The engine treats a PR as internal only when head_repo equals target_repo.
+  const unknownHeads: Array<[string, Record<string, unknown>]> = [
+    ["a deleted fork (repo: null)", { repo: null }],
+    ["no head repository", {}],
+    ["no full_name", { repo: {} }],
+    ["an empty full_name", { repo: { full_name: "" } }],
+    ["a blank full_name", { repo: { full_name: "   " } }],
+    ["a non-string full_name", { repo: { full_name: 5 } }],
+  ];
+  const knownHeads: Array<[string, Record<string, unknown>, string]> = [
+    ["an internal pull request", { repo: { full_name: "owner/repo" } }, "owner/repo"],
+    ["an external fork", { repo: { full_name: "contributor/repo" } }, "contributor/repo"],
+  ];
+  const cases: Array<[string, Record<string, unknown>, string | null]> = [
+    ...knownHeads,
+    ...unknownHeads.map(([label, head]): [string, Record<string, unknown>, null] => [label, head, null]),
+  ];
+
+  function dispatched(): Record<string, unknown> {
+    const call = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/dispatches"));
+    return JSON.parse((call?.[1] as RequestInit).body as string).client_payload;
+  }
+
+  it.each(cases)("label path: %s", async (_label, head, expected) => {
+    const payload = {
+      action: "synchronize",
+      number: 1,
+      pull_request: {
+        head: { sha: "abc123", ...head },
+        base: { ref: "main", repo: { full_name: "owner/repo" } },
+        labels: [{ name: "review" }],
+      },
+      repository: { id: 777, full_name: "owner/repo", owner: { login: "owner" }, name: "repo" },
+      installation: { id: 456 },
+    };
+
+    expect((await deliver(payload, "pull_request")).status).toBe(200);
+
+    expect(dispatched()).toMatchObject({ target_repo: "owner/repo", head_repo: expected });
+  });
+
+  it.each(cases)("comment path: %s", async (_label, head, expected) => {
+    pullRequestReply = () => reply(200, { ...pullRequest, head: { sha: "abc123", ...head } });
+
+    expect((await deliver(commentPayload())).status).toBe(200);
+
+    expect(dispatched()).toMatchObject({ target_repo: "owner/repo", head_repo: expected });
+  });
+});
