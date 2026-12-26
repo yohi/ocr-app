@@ -397,6 +397,9 @@ OCRのレビュー対象に含まれることが前提です。
 
 高リスク、未分類、レビュー範囲が欠ける変更はDeepになります。
 
+現在、`fast_repository_rules` に登録しているRepositoryはありません。判定はパス、ファイル種別、行数だけを見て
+内容を読まないため、認証、URL検証、完全性検証などを行うファイルは登録しないでください。
+
 **監査**: Routing監査Artifactの `route-explanation.json` に、分類、リスク下限、戦略上限、
 判断LLMの提案・確率・確信度、Primary、Fallback候補を記録します。実試行と候補スキップは
 `attempts.ndjson`、適格なレビュー成功モデルは `final.json` を参照してください。

@@ -20,7 +20,11 @@ import { selectReviewRoute } from './select-review-model.mjs';
 
 const readConfig = name => readFileSync(new URL('../config/' + name, import.meta.url));
 const json = url => JSON.parse(readFileSync(new URL(url, import.meta.url), 'utf8'));
-const riskPolicy = json('../config/review-risk-policy.json');
+const productionPolicy = json('../config/review-risk-policy.json');
+// The production policy registers no repository rule; the mechanism is exercised with this fixture only.
+const fixtureRule = Object.freeze({ repository: 'example/static-portal', code_paths: ['^web/(app|changelog)\\.js$'],
+  test_paths: ['^tests/test_web\\.cjs$', '^tests/test_changelog_web\\.cjs$'] });
+const riskPolicy = { ...productionPolicy, fast_repository_rules: [fixtureRule] };
 const quotaPools = json('../config/review-model-quota-pools.json');
 const pinnedIndex = json('../config/review-certification-index.json');
 const pinnedInventory = JSON.parse(readConfig(pinnedIndex.cli_inventory.path));
@@ -34,7 +38,7 @@ const FLASH = 'gemini-3.8-flash-medium';
 const NEON = 'gemini-4-neon-high';
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
-const FAST_REPOSITORY = 'yohi/agent-compass';
+const FAST_REPOSITORY = fixtureRule.repository;
 
 const binding = Object.freeze({ workflowRunId: '176', runAttempt: 1, headSha: HEAD, mode: 'off', decisionLlmEnabled: true });
 const evidence = (overrides = {}) => ({
@@ -52,7 +56,7 @@ const recommend = choice => ({ status: 'decision_available', choice,
   probabilities: choice === 'fast' ? { fast: 0.9, deep: 0.1 } : { fast: 0.1, deep: 0.9 }, confidence: 0.9 });
 
 // Drives the real extractor, so test detection and review scope gaps are not hand-written.
-async function classify(files, { repository = FAST_REPOSITORY, excluded = [] } = {}) {
+async function classify(files, { repository = FAST_REPOSITORY, excluded = [], policy = riskPolicy } = {}) {
   const records = files.map(file => ({ status: 'M', additions: 5, deletions: 1, ...(typeof file === 'string' ? { path: file } : file) }));
   const nul = lines => Buffer.from(lines.map(line => line + '\0').join(''));
   const runGit = async (_command, args) => {
@@ -66,7 +70,7 @@ async function classify(files, { repository = FAST_REPOSITORY, excluded = [] } =
   const preview = { reviewable_files: records.filter(r => !excluded.includes(r.path)).map(r => ({ path: r.path })) };
   const features = await extractPRFeatures({ cwd: '/unused', baseRef: 'master', headSha: HEAD, preview, runGit });
   assert.equal(features.features_incomplete, false);
-  return classifyPRRisk(features, riskPolicy, { repository });
+  return classifyPRRisk(features, policy, { repository });
 }
 
 const select = (features, { catalog = candidateCatalog, decision = rateLimited, evidenceOverrides } = {}) =>
@@ -143,7 +147,7 @@ test('unclassified, out-of-scope and test-weakening changes are never forced to 
 
 test('repository rules reject broad or malformed trusted policy entries', async () => {
   const features = await classify(['web/app.js']);
-  const rule = riskPolicy.fast_repository_rules[0];
+  const rule = fixtureRule;
   for (const rules of [
     {},
     [{ ...rule, code_paths: [] }],
@@ -155,6 +159,15 @@ test('repository rules reject broad or malformed trusted policy entries', async 
   ]) {
     assert.throws(() => classifyPRRisk(features, { ...riskPolicy, fast_repository_rules: rules }, { repository: FAST_REPOSITORY }),
       /Trusted risk policy is invalid/);
+  }
+});
+
+// Classification sees paths and sizes only, so a file that performs verification cannot be
+// listed: deleting its HTTPS or digest check would still look like a small listed change.
+test('the production policy keeps URL and integrity verification code out of the fast path', async () => {
+  for (const path of ['web/app.js', 'web/changelog.js']) {
+    const features = await classify([path], { repository: 'yohi/agent-compass', policy: productionPolicy });
+    assert.equal(features.risk_floor, 'deep', path);
   }
 });
 
