@@ -1,0 +1,50 @@
+{
+  "schema_version": "1",
+  "catalog_version": "1.0.1",
+  "models": [
+    {
+      "model_id": "gemini-3.8-flash-medium",
+      "capability_tier": "fast",
+      "certification_status": "certified",
+      "certification_reference": "sha256:f312317614e4c2ef00ea9eee5e392a04aff06c25cde375b97a485e26ba476d9b",
+      "allowed_fallbacks": [],
+      "catalog_version": "1.0.1"
+    },
+    {
+      "model_id": "claude-opus-5-5-high",
+      "capability_tier": "deep",
+      "certification_status": "certified",
+      "certification_reference": "sha256:cbfbe5dd693d768548eaaa74b8d79f8ec0c451325dbd762c37d13437f15b9c75",
+      "allowed_fallbacks": [
+        "claude-sonnet-5-5-high",
+        "gemini-4-hydrogen-high"
+      ],
+      "catalog_version": "1.0.1"
+    },
+    {
+      "model_id": "claude-sonnet-5-5-high",
+      "capability_tier": "deep",
+      "certification_status": "certified",
+      "certification_reference": "sha256:73b369d25711391daa41078a09d4a6db9608f21548a3a9efd2d2aed1ad97337a",
+      "allowed_fallbacks": [],
+      "catalog_version": "1.0.1"
+    },
+    {
+      "model_id": "gemini-4-hydrogen-high",
+      "capability_tier": "deep",
+      "certification_status": "certified",
+      "certification_reference": "sha256:f4788e9f3d705b8ee668e0b5d87d3db554425b5fd91bc9097b730a3c86accc27",
+      "allowed_fallbacks": [],
+      "catalog_version": "1.0.1"
+    }
+  ],
+  "strategies": {
+    "fast": {
+      "preferred_model_id": "gemini-3.8-flash-medium"
+    },
+    "deep": {
+      "preferred_model_id": "claude-opus-5-5-high"
+    }
+  },
+  "unknown_risk_strategy": "deep"
+}

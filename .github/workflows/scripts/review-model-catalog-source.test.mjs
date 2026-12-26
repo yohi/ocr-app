@@ -142,7 +142,12 @@ test('hash CLI prints only the canonical digest without importing Ajv', () => {
   try {
     const file = join(directory, 'catalog.json');
     const preload = join(directory, 'deny-ajv.cjs');
-    writeFileSync(file, JSON.stringify(catalog));
+    const model = (model_id, capability_tier) => ({ ...catalog.models[0], model_id, capability_tier,
+      certification_status: 'certified', certification_reference: `sha256:${'a'.repeat(64)}` });
+    const activatable = { ...catalog, models: [model('fast-model', 'fast'), model('sample-model', 'deep'), model('deep-model', 'deep')],
+      strategies: { fast: { preferred_model_id: 'fast-model' }, deep: { preferred_model_id: 'deep-model' } } };
+    activatable.models[2].allowed_fallbacks = ['sample-model'];
+    writeFileSync(file, JSON.stringify(activatable));
     writeFileSync(preload, [
       "const Module = require('node:module');",
       'const originalLoad = Module._load;',
@@ -159,7 +164,7 @@ test('hash CLI prints only the canonical digest without importing Ajv', () => {
       env: { ...process.env, NODE_OPTIONS: `--require=${preload}` },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, digest(canonicalCatalog) + '\n');
+    assert.equal(result.stdout, invoke('reviewModelCatalogSha256', activatable) + '\n');
     assert.equal(result.stderr, '');
   } finally {
     rmSync(directory, { recursive: true, force: true });
