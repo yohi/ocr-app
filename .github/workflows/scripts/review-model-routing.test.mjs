@@ -162,6 +162,46 @@ test('repository rules reject broad or malformed trusted policy entries', async 
   }
 });
 
+const withRule = overrides => ({ ...riskPolicy, fast_repository_rules: [{ ...fixtureRule, ...overrides }] });
+
+async function fastChangeSets(changeSets, policy) {
+  const fast = [];
+  for (const files of changeSets) {
+    if ((await classify(files, { policy })).risk_floor === 'fast') fast.push(files);
+  }
+  return fast;
+}
+
+// F-177-01: a leading ^ and a trailing $ do not anchor every branch of an alternation, so
+// code_paths and test_paths have to match the whole path however the expression is grouped.
+const listedCode = [['web/app.js'], ['web/changelog.js']];
+const unlistedCode = [['web/app.js.backup.js'], ['xweb/changelog.js'], ['vendor/web/app.js'],
+  ['archive/web/changelog.js'], ['web/changelog.js.backup.js']];
+const listedTests = [['web/app.js', 'tests/test_web.cjs'], ['web/app.js', 'tests/test_changelog_web.cjs']];
+const unlistedTests = ['tests/test_web.cjs.backup.cjs', 'xtests/test_changelog_web.cjs', 'vendor/tests/test_web.cjs',
+  'archive/tests/test_changelog_web.cjs'].map(path => ['web/app.js', path]);
+
+test('repository code_paths match the whole path, including every alternation branch', async () => {
+  for (const pattern of ['^web/app\\.js|web/changelog\\.js$', '^web/(app|changelog)\\.js$',
+    '^(?:web/app\\.js|web/changelog\\.js)$', '^web/app\\.js$|^web/changelog\\.js$']) {
+    assert.deepEqual(await fastChangeSets([...listedCode, ...unlistedCode], withRule({ code_paths: [pattern] })),
+      listedCode, pattern);
+  }
+});
+
+test('repository test_paths match the whole path, including every alternation branch', async () => {
+  for (const pattern of ['^tests/test_web\\.cjs|tests/test_changelog_web\\.cjs$',
+    '^tests/test_(web|changelog_web)\\.cjs$', '^(?:tests/test_web\\.cjs|tests/test_changelog_web\\.cjs)$',
+    '^tests/test_web\\.cjs$|^tests/test_changelog_web\\.cjs$']) {
+    assert.deepEqual(await fastChangeSets([...listedTests, ...unlistedTests], withRule({ test_paths: [pattern] })),
+      listedTests, pattern);
+  }
+});
+
+test('a trailing escaped dollar is a literal character, not an end anchor that admits longer paths', async () => {
+  assert.deepEqual(await fastChangeSets([['web/app.js$.js']], withRule({ code_paths: ['^web/app\\.js\\$'] })), []);
+});
+
 // Classification sees paths and sizes only, so a file that performs verification cannot be
 // listed: deleting its HTTPS or digest check would still look like a small listed change.
 test('the production policy keeps URL and integrity verification code out of the fast path', async () => {

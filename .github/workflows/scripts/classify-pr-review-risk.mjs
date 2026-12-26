@@ -31,8 +31,8 @@ function validPolicy(policy) {
   validRepositoryRules(policy.fast_repository_rules);
 }
 
-// Repository rules must name one repository and anchor every pattern, so a rule
-// cannot silently widen into a cross-repository or substring allowlist.
+// Repository rules must name one repository and mark every pattern with ^ and $. Those
+// markers do not anchor each alternation branch, so matching goes through matchesWholePath.
 function validRepositoryRules(rules) {
   if (rules === undefined) return;
   const invalid = () => { throw new Error('Trusted risk policy is invalid'); };
@@ -53,6 +53,12 @@ function validRepositoryRules(rules) {
 
 function pathsMatch(paths, rules) {
   return paths.some(path => rules.some(rule => new RegExp(rule).test(path)));
+}
+
+// Used by repository rules only. The wrapper cannot be escaped: every pattern already
+// compiled on its own, so its groups are balanced.
+function matchesWholePath(path, patterns) {
+  return patterns.some(pattern => new RegExp(`^(?:${pattern})$`).test(path));
 }
 
 function isValidRecord(file) {
@@ -155,10 +161,10 @@ function matchesRepositoryRule(features, { paths, known, normalText }, rule, tru
   let testFiles = 0;
   for (const file of features.all_changed_files) {
     if (isTestPath(file.path)) {
-      if (!pathsMatch([file.path], rule.test_paths)) return false;
+      if (!matchesWholePath(file.path, rule.test_paths)) return false;
       testFiles++;
     } else if (isCodeFile(file)) {
-      if (!pathsMatch([file.path], rule.code_paths)) return false;
+      if (!matchesWholePath(file.path, rule.code_paths)) return false;
       codeFiles++;
       codeLines += file.additions + file.deletions;
     } else if (!pathsMatch([file.path], trustedRiskPolicy.allow_paths) || pathsMatch([file.path], trustedRiskPolicy.deny_paths)) {
