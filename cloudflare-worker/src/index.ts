@@ -1,5 +1,13 @@
 import { createAppAuth } from "@octokit/auth-app";
 
+import {
+  auditReviewAuthorization,
+  checkReviewPermission,
+  denialResponse,
+  readReviewRequest,
+  verifyPullRequestIdentity,
+} from "./authorization";
+
 // --- PKCS#1 → PKCS#8 変換（WebCrypto は PKCS#8 のみサポート）---
 function pemToDer(pem: string): Uint8Array {
   const base64 = pem
@@ -122,9 +130,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function resolveHeadRepository(value: unknown, fallback: string): string {
+// HEAD の出所が分からない場合に Base で代用すると内部 PR と判定されるため、null を返す
+function resolveHeadRepository(value: unknown): string | null {
   if (!isRecord(value) || typeof value.full_name !== "string" || value.full_name.trim().length === 0) {
-    return fallback;
+    return null;
   }
   return value.full_name;
 }
@@ -354,7 +363,7 @@ async function sendRepositoryDispatch(
   token: string,
   clientPayload: {
     target_repo: string;
-    head_repo: string;
+    head_repo: string | null;
     pr_number: number;
     commit_sha: string;
     base_ref: string;
@@ -540,7 +549,7 @@ export default {
           );
           const dispatchResponse = await sendRepositoryDispatch(env, token, {
             target_repo: `${repoOwner}/${repoName}`,
-            head_repo: resolveHeadRepository(payload.pull_request.head.repo, `${repoOwner}/${repoName}`),
+            head_repo: resolveHeadRepository(payload.pull_request.head.repo),
             pr_number: prNumber,
             commit_sha: payload.pull_request.head.sha,
             base_ref: payload.pull_request.base.ref,
@@ -563,12 +572,28 @@ export default {
           payload.issue.pull_request !== undefined &&
           isMentioningReviewer(appSlug, payload.comment.body)
         ) {
-          const repoOwner = payload.repository.owner.login;
-          const repoName = payload.repository.name;
-          const prNumber = payload.issue.number;
+          // 認可が成立するまで、状態を変える GitHub API は呼ばない
+          const requested = readReviewRequest(payload);
+          if (!requested.ok) {
+            auditReviewAuthorization("deny", requested.reason);
+            return denialResponse(requested.reason);
+          }
+          const reviewRequest = requested.request;
+          const { owner: repoOwner, repo: repoName, prNumber } = reviewRequest;
 
-          const token = await getInstallationToken(env, payload.installation.id);
-          await addReaction(token, repoOwner, repoName, payload.comment.id);
+          let token: string;
+          try {
+            token = await getInstallationToken(env, reviewRequest.installationId);
+          } catch {
+            auditReviewAuthorization("deny", "github_api_failure", reviewRequest);
+            return denialResponse("github_api_failure");
+          }
+
+          const access = await checkReviewPermission(token, reviewRequest);
+          if (!access.ok) {
+            auditReviewAuthorization("deny", access.reason, reviewRequest, access);
+            return denialResponse(access.reason);
+          }
 
           const prAbortController = new AbortController();
           const prTimeout = setTimeout(() => prAbortController.abort(), 10_000);
@@ -590,6 +615,9 @@ export default {
             clearTimeout(prTimeout);
           }
           if (!pullRequestResponse.ok) {
+            auditReviewAuthorization("deny", "github_api_failure", reviewRequest, {
+              githubStatus: pullRequestResponse.status,
+            });
             return new Response("Pull request lookup failed", {
               status: pullRequestResponse.status,
             });
@@ -600,6 +628,7 @@ export default {
             pullRequestPayload = await pullRequestResponse.json();
           } catch (error: unknown) {
             console.error("Error parsing pull request response:", error instanceof Error ? error.message : error);
+            auditReviewAuthorization("deny", "github_api_failure", reviewRequest);
             return new Response("Invalid pull request response", { status: 502 });
           }
 
@@ -611,8 +640,21 @@ export default {
             !isRecord(pullRequestPayload.base) ||
             typeof pullRequestPayload.base.ref !== "string"
           ) {
+            auditReviewAuthorization("deny", "github_api_failure", reviewRequest);
             return new Response("Invalid pull request response", { status: 502 });
           }
+
+          const identity = verifyPullRequestIdentity(pullRequestPayload, reviewRequest);
+          if (!identity.ok) {
+            auditReviewAuthorization("deny", identity.reason, reviewRequest);
+            // 欠落した応答は他の不正な PR 応答と同じ 502 にする
+            return identity.reason === "github_api_failure"
+              ? new Response("Invalid pull request response", { status: 502 })
+              : denialResponse(identity.reason);
+          }
+
+          auditReviewAuthorization("allow", "authorized", reviewRequest, access);
+          await addReaction(token, repoOwner, repoName, reviewRequest.commentId);
 
           const checkRunId = await createCheckRunWithWarn(
             env,
@@ -625,11 +667,11 @@ export default {
 
           const dispatchResponse = await sendRepositoryDispatch(env, token, {
             target_repo: `${repoOwner}/${repoName}`,
-            head_repo: resolveHeadRepository(pullRequestPayload.head.repo, `${repoOwner}/${repoName}`),
+            head_repo: resolveHeadRepository(pullRequestPayload.head.repo),
             pr_number: prNumber,
             commit_sha: pullRequestPayload.head.sha,
             base_ref: pullRequestPayload.base.ref,
-            installation_id: payload.installation.id,
+            installation_id: reviewRequest.installationId,
             check_run_id: checkRunId,
           });
           if (dispatchResponse !== null) {
