@@ -108,6 +108,7 @@ export function formatModelSummary({
   const effectiveStrategy = selectedRoute ? enumValue(selectedRoute.selected_strategy, STRATEGIES) : UNKNOWN;
   const riskFloor = selectedRoute ? enumValue(selectedRoute.risk_floor, STRATEGIES) : UNKNOWN;
   const strategyCeiling = selectedRoute ? enumValue(selectedRoute.strategy_ceiling, STRATEGIES) : UNKNOWN;
+  const decisionBounded = STRATEGIES.has(selectedRoute?.risk_floor) && selectedRoute.risk_floor === selectedRoute.strategy_ceiling;
   const rows = [
     ['判断特化LLM', decisionSetting],
     ['判断特化LLMモデル（設定）', decisionModelSetting(configuredDecisionModel)],
@@ -121,6 +122,7 @@ export function formatModelSummary({
     ['実効レビュー戦略', effectiveStrategy],
     ['リスク下限', riskFloor],
     ['戦略上限', strategyCeiling],
+    ['判断LLMの最終選択への影響', decisionBounded ? 'なし（リスク下限と戦略上限が一致）' : UNKNOWN],
     ['レビュー選択モデル（実行証明ではない）', chosen],
     ['モデル選択元', routeSource],
     ['レビュー実行モデル（監査記録）', actual],

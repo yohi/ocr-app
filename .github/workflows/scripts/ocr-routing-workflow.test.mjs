@@ -323,6 +323,7 @@ test('routing evidence upload requires fresh upload authorization', () => {
   assert.match(step('Upload routing audit'), /SHADOW_AUDIT_UNAVAILABLE != 'true'/);
   assert.match(step('Upload routing audit'), /continue-on-error: true/);
   assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/review-model-catalog\.json/);
+  assert.match(step('Upload routing audit'), /\$\{\{ runner\.temp \}\}\/ocr-routing\/route-explanation\.json/);
 });
 
 test('independent terminal proof requires an explicitly configured owner model and is shared by audit and upload checks', () => {

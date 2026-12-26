@@ -363,6 +363,17 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
       cliBinarySha256: needsModel ? cliIdentity.binarySha256 : null });
   }
   writeRoutingDecision({ runTemp: env.RUNNER_TEMP, record });
+  // Uploaded with the routing audit. It adds what decision.json cannot express:
+  // ceiling, raw recommendation, primary and fallback candidates.
+  const recommended = serializedRoute.decision_status === 'succeeded';
+  const explanationPath = join(env.RUNNER_TEMP, 'ocr-routing', 'route-explanation.json');
+  fileSystem.writeFileSync(explanationPath, `${JSON.stringify({
+    ...serializedRoute,
+    classification_status: features.classification_status,
+    decision_probabilities: recommended ? { fast: decision.probabilities.fast, deep: decision.probabilities.deep } : null,
+    decision_confidence: recommended ? decision.confidence ?? null : null,
+  })}\n`, { mode: 0o600, flag: 'wx' });
+  fileSystem.chmodSync(explanationPath, 0o600);
   writeSelectedReviewRoute({ runTemp: env.RUNNER_TEMP, result: { route: routeResult, runBinding: binding, policyVersions }, fs: fileSystem });
   fileSystem.writeFileSync(join(env.RUNNER_TEMP, 'ocr-routing-state.json'), `${JSON.stringify({ review_scope_gap: features.review_scope_gap, features_incomplete: features.features_incomplete, owner_approval_ref: grant.approval_ref })}\n`, { mode: 0o600, flag: 'wx' });
   fileSystem.chmodSync(join(env.RUNNER_TEMP, 'ocr-routing-state.json'), 0o600);

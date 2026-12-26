@@ -1182,6 +1182,7 @@ jobs:
             ${{ runner.temp }}/ocr-routing/final.json
             ${{ runner.temp }}/ocr-routing/review-model-catalog.json
             ${{ runner.temp }}/ocr-routing/terminal-authorization.json
+            ${{ runner.temp }}/ocr-routing/route-explanation.json
           if-no-files-found: error
           retention-days: 30
 

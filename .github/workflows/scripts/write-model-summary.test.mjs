@@ -371,3 +371,10 @@ test('summary does not present a shadow proposal as the effective strategy', () 
   assert.ok(summary.includes('| ポリシー適用後の提案戦略 | `fast` |'));
   assert.ok(summary.includes('| 実効レビュー戦略 | 未確認 |'));
 });
+
+test('summary states that the decision cannot change a strategy whose floor equals its ceiling', () => {
+  const row = /\| 判断LLMの最終選択への影響 \| (.*) \|/;
+  const bounded = formatModelSummary({ mode: 'off', enabled: 'true', selectedRoute: { risk_floor: 'deep', strategy_ceiling: 'deep' } });
+  assert.equal(bounded.match(row)?.[1], 'なし（リスク下限と戦略上限が一致）');
+  assert.equal(formatModelSummary({ mode: 'off', enabled: 'true' }).match(row)?.[1], '未確認');
+});

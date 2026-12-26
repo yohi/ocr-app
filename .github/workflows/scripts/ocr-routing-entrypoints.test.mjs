@@ -531,7 +531,8 @@ test('routing artifact upload contains the public audit files and catalog snapsh
   assert.deepEqual(files, ['${{ runner.temp }}/ocr-routing/decision.json',
     '${{ runner.temp }}/ocr-routing/attempts.ndjson', '${{ runner.temp }}/ocr-routing/final.json',
     '${{ runner.temp }}/ocr-routing/review-model-catalog.json',
-    '${{ runner.temp }}/ocr-routing/terminal-authorization.json']);
+    '${{ runner.temp }}/ocr-routing/terminal-authorization.json',
+    '${{ runner.temp }}/ocr-routing/route-explanation.json']);
 });
 
 // Resolve the final step's actual Actions output references, so missing YAML
