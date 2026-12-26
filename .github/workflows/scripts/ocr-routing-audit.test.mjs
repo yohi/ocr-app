@@ -133,7 +133,17 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 test('anchors the catalog and certified publish fixture to the Pro CLI inventory', () => {
   assert.equal(realCatalog.catalog_version, catalogVersion);
   assert.deepEqual(realCatalog.strategies, certifiedRealCatalog.strategies);
-  assert.deepEqual(realCatalog.models.map(({ model_id, capability_tier, allowed_fallbacks }) => ({ model_id, capability_tier, allowed_fallbacks })), proCliModelInventory);
+  assert.deepEqual(realCatalog.models.filter(model => model.model_id !== 'gemini-4-hydrogen-medium')
+    .map(({ model_id, capability_tier, allowed_fallbacks }) => ({ model_id, capability_tier, allowed_fallbacks })), proCliModelInventory);
+  const hydrogenMedium = realCatalog.models.find(model => model.model_id === 'gemini-4-hydrogen-medium');
+  assert.deepEqual(hydrogenMedium, {
+    model_id: 'gemini-4-hydrogen-medium',
+    capability_tier: 'fast',
+    certification_status: 'pending',
+    certification_reference: null,
+    allowed_fallbacks: [],
+    catalog_version: catalogVersion,
+  });
   assert.deepEqual(certifiedRealCatalog.models.map(({ model_id, certification_reference, capability_tier, catalog_version }) => ({ model_id, certification_reference, capability_tier, catalog_version })),
     proCliModelInventory.map(({ model_id, capability_tier }) => ({ model_id, certification_reference: certificationReference, capability_tier, catalog_version: catalogVersion })));
   assert.deepEqual(realBundle.evidence.cli_available_models, proCliModelInventory.map(({ model_id }) => model_id));

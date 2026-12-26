@@ -126,6 +126,14 @@
       "certification_reference": "sha256:f4788e9f3d705b8ee668e0b5d87d3db554425b5fd91bc9097b730a3c86accc27",
       "allowed_fallbacks": [],
       "catalog_version": "1.0.1"
+    },
+    {
+      "model_id": "gemini-4-hydrogen-medium",
+      "capability_tier": "fast",
+      "certification_status": "pending",
+      "certification_reference": null,
+      "allowed_fallbacks": [],
+      "catalog_version": "1.0.1"
     }
   ],
   "strategies": {

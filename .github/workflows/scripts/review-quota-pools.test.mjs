@@ -79,6 +79,17 @@ test('checked-in quota pools use only exact model ids in the registry fixture', 
   }
 });
 
+test('Hydrogen Medium and High share the Gemini quota pool', () => {
+  const config = JSON.parse(readFileSync(new URL('../config/review-model-quota-pools.json', import.meta.url), 'utf8'));
+  const parsed = parseQuotaPoolConfig(config);
+  assert.equal(parsed.modelPools.get('gemini-4-hydrogen-medium'), 'gemini');
+  assert.equal(parsed.modelPools.get('gemini-4-hydrogen-high'), 'gemini');
+
+  const { state } = createTestState({ config });
+  state.observeRateLimited('gemini-4-hydrogen-high');
+  assert.equal(state.evaluate('gemini-4-hydrogen-medium').blocked, true);
+});
+
 test('unknown models form an implicit singleton pool without guessing other pools', () => {
   const { state } = createTestState();
   const gate = state.evaluate('unknown-model-9');
