@@ -26,6 +26,14 @@ commit. Do not put credentials, tokens, or other secrets in the catalog.
    keys recursively, preserves array order, and hashes compact UTF-8 JSON; JSON
    whitespace and a trailing newline do not affect the digest. The catalog is
    limited to 48 KiB when encoded as UTF-8.
+
+   The helper prints no digest, and exits non-zero, when a strategy's preferred
+   model is missing, not certified, or not of that strategy's tier (a `deep`
+   model cannot serve `fast`: the strategy ceiling rejects it). It warns when the
+   `deep` preferred model has no certified same-tier fallback in another quota
+   pool. A routing run reports the same codes as
+   `REVIEW_MODEL_CATALOG_WARNING` without changing how it resolves models. These
+   checks do not replace certification, inventory, or revocation validation.
 3. Update both Repository Variables to the matching JSON and digest. Do not
    start a routing run until both values have been updated; a missing or
    mismatched pair fails closed. Routing-enabled and off-plus-Decision runs do
@@ -114,6 +122,8 @@ OCR_REVIEW_MODEL_CATALOG_SHA256 の候補を生成してください。
    最新のモデル情報は公式情報を優先し、実測・推測・Certificationを区別してください。
    fastは低～中リスク・効率重視、deepは認証、セキュリティ、設計、インフラなど
    複雑なレビューを想定します。ただしTierは既存認定と一致させてください。
+   strategies.fastの preferred_model_id はfast tier、deepはdeep tierに限ります。
+   deepには別Quota Pool（review-model-quota-pools.json）の認定済みdeep Fallbackを含めてください。
 3. schema_versionは"1"、unknown_risk_strategyは"deep"。
    catalog_versionは現行値を維持し、全モデルと一致させてください。
    modelsには model_id, capability_tier, certification_status,

@@ -89,3 +89,30 @@ export function loadReviewModelCatalogForDiagnosticsFromEnv(env = process.env) {
     catalogSha256,
   };
 }
+
+// Activation-time check. A preferred model outside its strategy tier passes the
+// schema but is rejected later by the strategy ceiling, so report it up front.
+// This is not an authorization decision and never widens what may run.
+export function findCatalogAlignmentIssues(catalog, { quotaPools } = {}) {
+  const errors = [];
+  const warnings = [];
+  const byId = new Map((Array.isArray(catalog?.models) ? catalog.models : []).map(model => [model?.model_id, model]));
+  for (const strategy of ['fast', 'deep']) {
+    const preferred = byId.get(catalog?.strategies?.[strategy]?.preferred_model_id);
+    if (!preferred) errors.push({ code: 'PREFERRED_MODEL_MISSING', strategy });
+    else if (preferred.certification_status !== 'certified') errors.push({ code: 'PREFERRED_MODEL_NOT_CERTIFIED', strategy });
+    else if (preferred.capability_tier !== strategy) errors.push({ code: 'STRATEGY_TIER_MISMATCH', strategy });
+  }
+  const deep = byId.get(catalog?.strategies?.deep?.preferred_model_id);
+  if (deep && Array.isArray(quotaPools?.pools)) {
+    // Unmapped models form their own pool, matching the Host's quota handling.
+    const poolOf = id => quotaPools.pools.find(pool => pool.models.includes(id))?.pool_id ?? id;
+    const independent = (Array.isArray(deep.allowed_fallbacks) ? deep.allowed_fallbacks : []).some(id => {
+      const model = byId.get(id);
+      return model?.certification_status === 'certified' && model.capability_tier === 'deep'
+        && poolOf(id) !== poolOf(deep.model_id);
+    });
+    if (!independent) warnings.push({ code: 'INDEPENDENT_FALLBACK_MISSING', strategy: 'deep' });
+  }
+  return { errors, warnings };
+}

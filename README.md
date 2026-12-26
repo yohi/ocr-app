@@ -384,6 +384,26 @@ OCR Engineは変更差分をバッチに分割し、各バッチを逐次レビ�
 例: ActionsのRepository Variablesへ `DECISION_LLM_MODEL_ID=parallel/decisions-fast:free` を登録するとモデルを切り替えられます。
 `OCR_LLM_MODEL` はレビュー実行モデル用であり、判断モデル設定には影響しません。
 
+**最終選択との関係**: レビュー戦略はPRの分類結果（リスク下限）で確定し、戦略上限も同じ値です。
+判断特化LLMの提案は監査に記録されますが、戦略やモデルは変えません。HTTP 429などで利用できない場合も
+同じ戦略になります。
+
+**Fast戦略の対象**: `.github/workflows/config/review-risk-policy.json` で判定します。全ファイルが
+OCRのレビュー対象に含まれることが前提です。
+
+- 許可済みの文書（`allow_paths`）だけの変更
+- `fast_repository_rules` にRepository単位で列挙したコードと回帰テスト、および許可済みの文書で構成される
+  小さな変更（本体コードの追加・削除が100行未満、全体で500行未満、5ファイル以内）
+
+高リスク、未分類、レビュー範囲が欠ける変更はDeepになります。
+
+現在、`fast_repository_rules` に登録しているRepositoryはありません。判定はパス、ファイル種別、行数だけを見て
+内容を読まないため、認証、URL検証、完全性検証などを行うファイルは登録しないでください。
+
+**監査**: Routing監査Artifactの `route-explanation.json` に、分類、リスク下限、戦略上限、
+判断LLMの提案・確率・確信度、Primary、Fallback候補を記録します。実試行と候補スキップは
+`attempts.ndjson`、適格なレビュー成功モデルは `final.json` を参照してください。
+
 **送信先制限**: 既存のegress許可はOpenRouter専用です。別のAPI URLは `egress_denied` となり、APIキーを送信しません。
 別のプロバイダーへ直接接続する場合は、明示的な許可ポリシー変更が別途必要です。
 既存のモデルIDは後方互換性のためデフォルトに残していますが、その利用可能性は保証されません。

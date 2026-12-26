@@ -5,8 +5,14 @@ const HIGH_RISK_TOKENS = new Set([
   'credential', 'credentials', 'token', 'crypto', 'permission', 'permissions', 'policy', 'policies',
   'migration', 'migrations', 'payment', 'payments', 'deploy', 'deployment', 'workflow', 'workflows',
 ]);
-const TEST_GENERATED_DIR = /(?:^|\/)(?:test|tests|spec|specs|__tests__|fixtures|__fixtures__|generated|__generated__)(?:\/|$)/i;
+const TEST_DIR = /(?:^|\/)(?:test|tests|spec|specs|__tests__)(?:\/|$)/i;
+const FIXTURE_GENERATED_DIR = /(?:^|\/)(?:fixtures|__fixtures__|generated|__generated__)(?:\/|$)/i;
 const TEST_SPEC_BASENAME = /(?:^|[._-])(?:test|tests|spec|specs)(?=[._-]|$)/i;
+const RULE_KEYS = ['repository', 'code_paths', 'test_paths'];
+const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+// "Small" bounds the production code only; companion tests and documents are
+// still limited by the total change size.
+const MAX_FAST_CODE_LINES = 100;
 
 
 function validPolicy(policy) {
@@ -22,10 +28,37 @@ function validPolicy(policy) {
     if (seen.has(pattern)) throw new Error('Trusted path rule is invalid');
     seen.add(pattern);
   }
+  validRepositoryRules(policy.fast_repository_rules);
+}
+
+// Repository rules must name one repository and mark every pattern with ^ and $. Those
+// markers do not anchor each alternation branch, so matching goes through matchesWholePath.
+function validRepositoryRules(rules) {
+  if (rules === undefined) return;
+  const invalid = () => { throw new Error('Trusted risk policy is invalid'); };
+  if (!Array.isArray(rules)) invalid();
+  const repositories = new Set();
+  for (const rule of rules) {
+    if (!rule || typeof rule !== 'object' || Object.keys(rule).length !== RULE_KEYS.length ||
+        !RULE_KEYS.every(key => Object.hasOwn(rule, key)) || typeof rule.repository !== 'string' ||
+        !REPOSITORY.test(rule.repository) || repositories.has(rule.repository) ||
+        !Array.isArray(rule.code_paths) || rule.code_paths.length === 0 || !Array.isArray(rule.test_paths)) invalid();
+    repositories.add(rule.repository);
+    for (const pattern of [...rule.code_paths, ...rule.test_paths]) {
+      if (typeof pattern !== 'string' || pattern.length > 256 || !pattern.startsWith('^') || !pattern.endsWith('$')) invalid();
+      try { new RegExp(pattern); } catch { invalid(); }
+    }
+  }
 }
 
 function pathsMatch(paths, rules) {
   return paths.some(path => rules.some(rule => new RegExp(rule).test(path)));
+}
+
+// Used by repository rules only. The wrapper cannot be escaped: every pattern already
+// compiled on its own, so its groups are balanced.
+function matchesWholePath(path, patterns) {
+  return patterns.some(pattern => new RegExp(`^(?:${pattern})$`).test(path));
 }
 
 function isValidRecord(file) {
@@ -79,9 +112,13 @@ function isIncomplete(features, files, validRecords) {
     typeof features.test_files_changed !== 'boolean' ||
     typeof features.review_scope_gap !== 'boolean' || !Array.isArray(features.ocr_reviewable_paths);
 }
+function isTestPath(path) {
+  return TEST_DIR.test(path) || TEST_SPEC_BASENAME.test(path.split('/').pop());
+}
+
 function isTestOrGeneratedPath(path) {
   if (typeof path !== 'string') return false;
-  return TEST_GENERATED_DIR.test(path) || TEST_SPEC_BASENAME.test(path.split('/').pop());
+  return isTestPath(path) || FIXTURE_GENERATED_DIR.test(path);
 }
 
 function isTestOrGeneratedFile(file) {
@@ -108,7 +145,39 @@ function allPathsMatchAllowlist(paths, allowlist) {
 }
 
 
-function decideStatus(features, { paths, code, allCode, known, normalText, unsafeMode }, incomplete, trustedRiskPolicy) {
+// A repository rule admits narrowly listed code together with its listed
+// regression tests and already-allowlisted documents. Every file must be in the
+// OCR review scope; anything else keeps the change out of the fast path.
+function matchesRepositoryRule(features, { paths, known, normalText }, rule, trustedRiskPolicy) {
+  if (!rule || !known || !normalText) return false;
+  if (features.security_signal !== 'metadata_not_observed' || features.migration_signal !== 'metadata_not_observed' ||
+      features.review_scope_gap !== false || features.excluded_file_count !== 0 ||
+      features.reviewable_file_count !== features.all_changed_file_count ||
+      features.all_changed_file_count < 1 || features.all_changed_file_count > 5 ||
+      !['small', 'medium'].includes(features.change_size) ||
+      isNonOverridableCiOrGitHubPath(features, paths) || paths.some(path => FIXTURE_GENERATED_DIR.test(path))) return false;
+  let codeLines = 0;
+  let codeFiles = 0;
+  let testFiles = 0;
+  for (const file of features.all_changed_files) {
+    if (isTestPath(file.path)) {
+      if (!matchesWholePath(file.path, rule.test_paths)) return false;
+      testFiles++;
+    } else if (isCodeFile(file)) {
+      if (!matchesWholePath(file.path, rule.code_paths)) return false;
+      codeFiles++;
+      codeLines += file.additions + file.deletions;
+    } else if (!pathsMatch([file.path], trustedRiskPolicy.allow_paths) || pathsMatch([file.path], trustedRiskPolicy.deny_paths)) {
+      return false;
+    }
+  }
+  // A reported test change that cannot be attributed to a listed file is unsafe.
+  if (features.test_files_changed !== false && testFiles === 0) return false;
+  return codeFiles > 0 && codeLines < MAX_FAST_CODE_LINES;
+}
+
+function decideStatus(features, summary, incomplete, trustedRiskPolicy, repositoryRule) {
+  const { paths, code, allCode, known, normalText, unsafeMode } = summary;
   const signalsKnown = ['metadata_positive', 'metadata_not_observed', 'unassessable'].includes(features.security_signal) && ['metadata_positive', 'metadata_not_observed', 'unassessable'].includes(features.migration_signal);
   let classification_status;
   if (incomplete) classification_status = 'incomplete';
@@ -123,6 +192,8 @@ function decideStatus(features, { paths, code, allCode, known, normalText, unsaf
         features.features_incomplete === false && features.review_scope_gap === false &&
         allPathsMatchAllowlist(paths, trustedRiskPolicy.fast_code_allow_paths)) {
       classification_status = 'allowlisted_low_risk_code';
+    } else if (matchesRepositoryRule(features, summary, repositoryRule, trustedRiskPolicy)) {
+      classification_status = 'allowlisted_low_risk_code';
     } else {
       classification_status = 'unclassified_code';
     }
@@ -134,13 +205,14 @@ function decideStatus(features, { paths, code, allCode, known, normalText, unsaf
   return classification_status;
 }
 
-export function classifyPRRisk(features, trustedRiskPolicy) {
+export function classifyPRRisk(features, trustedRiskPolicy, { repository } = {}) {
   validPolicy(trustedRiskPolicy);
   if (!features || typeof features !== 'object') throw new Error('Features must be an object');
   const files = features.all_changed_files;
   if (!Array.isArray(files)) return { ...features, classification_status: 'incomplete', risk_floor: 'deep' };
   const summary = collectFileSummary(files);
   const incomplete = isIncomplete(features, files, summary.validRecords);
-  const classification_status = decideStatus(features, summary, incomplete, trustedRiskPolicy);
+  const repositoryRule = trustedRiskPolicy.fast_repository_rules?.find(rule => rule.repository === repository);
+  const classification_status = decideStatus(features, summary, incomplete, trustedRiskPolicy, repositoryRule);
   return { ...features, classification_status, risk_floor: (classification_status === 'allowlisted_docs_only' || classification_status === 'allowlisted_low_risk_code') ? 'fast' : 'deep' };
 }

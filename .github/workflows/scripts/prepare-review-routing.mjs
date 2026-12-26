@@ -11,6 +11,7 @@ import { authorizeDecisionEgress } from './authorize-decision-egress.mjs';
 import { readCheckoutIdentity } from './read-checkout-identity.mjs';
 import { requestReviewDecision, formatDecisionDiagnostic } from './decision-provider.mjs';
 import { selectReviewRoute } from './select-review-model.mjs';
+import { findCatalogAlignmentIssues } from './review-model-catalog-metadata.mjs';
 import { createRunBindingFromEnv as createCanonicalRunBindingFromEnv, assertRunBindingValid, assertRunBindingEquals, assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
 import { createRoutingDecisionRecord, writeRoutingDecision } from './ocr-routing-audit.mjs';
 import { evaluateRoutingStartup, fetchCurrentRoutingAuthorization, hashRoutingSourceManifest } from './routing-authorization.mjs';
@@ -83,6 +84,20 @@ function validateRoute(value) {
   return value;
 }
 
+
+// Fixed vocabulary only. Selection still fails closed on its own; this surfaces a
+// misaligned catalog before a change that depends on the broken strategy arrives.
+function reportCatalogAlignment(catalog) {
+  try {
+    const quotaPools = JSON.parse(fs.readFileSync(new URL('../config/review-model-quota-pools.json', import.meta.url), 'utf8'));
+    const { errors, warnings } = findCatalogAlignmentIssues(catalog, { quotaPools });
+    for (const { code, strategy } of [...errors, ...warnings]) {
+      console.warn(`REVIEW_MODEL_CATALOG_WARNING code=${code} strategy=${strategy}`);
+    }
+  } catch {
+    console.warn('REVIEW_MODEL_CATALOG_WARNING code=ALIGNMENT_UNCHECKED');
+  }
+}
 
 function writeCatalogSnapshot({ runTemp, catalog, catalogSha256, fileSystem }) {
   const canonicalJson = canonicalizeReviewModelCatalog(catalog);
@@ -257,7 +272,7 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   const checkoutIdentity = await readCheckoutIdentity({ cwd: env.TARGET_REPO_PATH || 'target-repo', expectedRepo: env.TARGET_REPO, expectedHeadSha: binding.headSha, ...(runGit ? { runGit } : {}) });
   const preview = JSON.parse(fileSystem.readFileSync(env.OCR_PREVIEW_PATH, 'utf8'));
   const features = classifyPRRisk(await extractPRFeatures({ cwd: env.TARGET_REPO_PATH || 'target-repo', baseRef: env.BASE_REF, headSha: binding.headSha, preview, ...(runGit ? { runGit } : {}) }),
-    riskPolicy);
+    riskPolicy, { repository: repoIdentity.full_name });
   const grant = await authorizeDecisionEgress({ targetRepo: env.TARGET_REPO, headSha: binding.headSha, checkoutIdentity,
     runBinding: binding, installationToken: env.GITHUB_TOKEN, policy, fetchImpl,
     decisionLlmEnabled, routingMode: binding.mode });
@@ -266,6 +281,8 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   let verifiedBundle = null;
   let cliIdentity = null;
   const needsModel = (binding.mode === 'enforce' || globalOptIn) && features.reviewable_file_count > 0;
+  // Shadow resolves no model, but it is where a catalog is observed before activation.
+  if (features.reviewable_file_count > 0) reportCatalogAlignment(catalog);
   if (binding.mode === 'enforce' && features.reviewable_file_count > 0) {
     const loadedCli = await (readCliIdentity ?? inputs.readCliIdentity)();
     cliIdentity = loadedCli;
@@ -347,6 +364,17 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
       cliBinarySha256: needsModel ? cliIdentity.binarySha256 : null });
   }
   writeRoutingDecision({ runTemp: env.RUNNER_TEMP, record });
+  // Uploaded with the routing audit. It adds what decision.json cannot express:
+  // ceiling, raw recommendation, primary and fallback candidates.
+  const recommended = serializedRoute.decision_status === 'succeeded';
+  const explanationPath = join(env.RUNNER_TEMP, 'ocr-routing', 'route-explanation.json');
+  fileSystem.writeFileSync(explanationPath, `${JSON.stringify({
+    ...serializedRoute,
+    classification_status: features.classification_status,
+    decision_probabilities: recommended ? { fast: decision.probabilities.fast, deep: decision.probabilities.deep } : null,
+    decision_confidence: recommended ? decision.confidence ?? null : null,
+  })}\n`, { mode: 0o600, flag: 'wx' });
+  fileSystem.chmodSync(explanationPath, 0o600);
   writeSelectedReviewRoute({ runTemp: env.RUNNER_TEMP, result: { route: routeResult, runBinding: binding, policyVersions }, fs: fileSystem });
   fileSystem.writeFileSync(join(env.RUNNER_TEMP, 'ocr-routing-state.json'), `${JSON.stringify({ review_scope_gap: features.review_scope_gap, features_incomplete: features.features_incomplete, owner_approval_ref: grant.approval_ref })}\n`, { mode: 0o600, flag: 'wx' });
   fileSystem.chmodSync(join(env.RUNNER_TEMP, 'ocr-routing-state.json'), 0o600);
