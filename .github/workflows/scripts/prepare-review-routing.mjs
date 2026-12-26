@@ -281,7 +281,8 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   let verifiedBundle = null;
   let cliIdentity = null;
   const needsModel = (binding.mode === 'enforce' || globalOptIn) && features.reviewable_file_count > 0;
-  if (needsModel) reportCatalogAlignment(catalog);
+  // Shadow resolves no model, but it is where a catalog is observed before activation.
+  if (features.reviewable_file_count > 0) reportCatalogAlignment(catalog);
   if (binding.mode === 'enforce' && features.reviewable_file_count > 0) {
     const loadedCli = await (readCliIdentity ?? inputs.readCliIdentity)();
     cliIdentity = loadedCli;

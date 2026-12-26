@@ -373,6 +373,29 @@ test('route explanation keeps a raw recommendation that the risk floor overrode'
     });
 });
 
+test('shadow reports a misaligned catalog although it resolves no model', async () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-shadow-alignment-'));
+  const catalog = { ...catalogFixture, strategies: { ...catalogFixture.strategies, fast: catalogFixture.strategies.deep } };
+  const warningLog = mock.method(console, 'warn', () => {});
+  try {
+    const environment = { ...env('shadow'), RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: 'owner/repo', GITHUB_TOKEN: 'test-token' };
+    writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
+    const result = await prepareRoutingStep({ env: environment, now: () => '2026-01-01T00:00:00.000Z',
+      trustedInputs: { ...trustedInputs('shadow', { catalogSha256: reviewModelCatalogSha256(catalog) }), catalog },
+      fetchRepoIdentity: async () => ({ id: 1, full_name: 'owner/repo' }),
+      fetchImpl: async () => ({ ok: true, json: async () => ({ id: 1, full_name: 'owner/repo', private: true, visibility: 'private' }) }),
+      runGit: runGitFixture('a'.repeat(40), 'b'.repeat(40)) });
+    assert.deepEqual(warningLog.mock.calls.map(call => call.arguments.join(' ')),
+      ['REVIEW_MODEL_CATALOG_WARNING code=STRATEGY_TIER_MISMATCH strategy=fast']);
+    assert.equal(result.route.effective_mode, 'shadow');
+    assert.equal(result.route.selected_model_id, null);
+    assert.deepEqual(result.route.fallback_models, []);
+  } finally {
+    warningLog.mock.restore();
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+});
+
 for (const mode of ['shadow', 'enforce']) {
   test(`${mode} prepares a run-bound route and decision without a Decision API call when nothing is reviewable`, async () => {
     const runTemp = mkdtempSync(join(tmpdir(), `ocr-routing-${mode}-`));
