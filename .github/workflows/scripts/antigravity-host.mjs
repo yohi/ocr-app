@@ -2,7 +2,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { resolve as resolvePath } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
-import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
+import { parseAgyError, formatAgyErrorDiagnostic, isUnambiguousTransientProviderFailure } from './agy-error-diagnostic.mjs';
 import { formatModelAttemptDiagnostic, formatQuotaPoolDiagnostic } from './ocr-public-failure.mjs';
 import { isSafeTerminalModelId } from './terminal-model-authorization.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
@@ -1071,7 +1071,7 @@ async function runMode({
       }
       if (validatedResult) {
         const transientProviderFailure = certifiedRoute && validatedResult.status === 'failed' &&
-          ['service_unavailable', 'provider_error', 'timeout'].includes(agyError?.category);
+          isUnambiguousTransientProviderFailure(agyError);
         if (transientProviderFailure && attempt < attempts) {
           await new Promise(r => setTimeout(r, resolveRetryDelay({
             category: agyError.category, retryDelayMs, attempt,

@@ -892,8 +892,32 @@ test('runHost does not retry unknown, permanent, or refused model failures', asy
       stderr: 'AGY_ERROR: {"status":"UNKNOWN","retryable":true,"short_error":"try again"}\n',
     },
     {
+      name: 'unknown status with permanent HTTP 501',
+      stderr: 'AGY_ERROR: {"status":"UNKNOWN","error_code":501,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'unavailable status contradicts HTTP 400',
+      stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":400,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'internal status contradicts HTTP 501',
+      stderr: 'AGY_ERROR: {"status":"INTERNAL","error_code":501,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'invalid argument contradicts HTTP 503',
+      stderr: 'AGY_ERROR: {"status":"INVALID_ARGUMENT","error_code":503,"code_kind":"http","retryable":true}\n',
+    },
+    {
       name: 'permanent authorization failure',
       stderr: 'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'permanent permission failure',
+      stderr: 'AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'quota rate limit remains outside this retry path',
+      stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n',
     },
     { name: 'model refusal without structured provider evidence', stderr: '' },
   ];

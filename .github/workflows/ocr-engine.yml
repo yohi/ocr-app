@@ -813,7 +813,7 @@ jobs:
                     } catch { /* Diagnostic output is best-effort. */ }
                   },
                 });
-                hostFailureDiagnostics.set(batch.id, hostDiagnosticCollector.latest());
+                hostFailureDiagnostics.set(batch.id, hostDiagnosticCollector);
                 return routed;
               },
               onRateLimitExhausted: ({ remainingBatches }) => {
@@ -852,13 +852,15 @@ jobs:
                 const failedRecovery = [...recoveries].reverse().find(item => item.receipt.status === 'failed');
                 failedBatches.push({
                   batchIndex: batchIndex + 1,
-                  diagnostic: hostFailureDiagnostics.get(failedRecovery?.receipt.batchId ?? batch.id),
+                  receipt: failedRecovery?.receipt ?? receipt,
                 });
               }
               const { failedBatchCount, representative } = selectRepresentativeBatchFailure(
                 failedBatches.map(item => ({ ...item, status: 'failed' })),
               );
-              const diagnostic = representative?.diagnostic;
+              const diagnosticCollector = representative &&
+                hostFailureDiagnostics.get(representative.receipt.batchId);
+              const diagnostic = diagnosticCollector?.forFailedReceipt(representative.receipt) ?? null;
               if (diagnostic) {
                 try {
                   fs.appendFileSync(process.env.GITHUB_ENV, [

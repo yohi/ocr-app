@@ -190,6 +190,25 @@ export function createHostFailureDiagnosticCollector() {
       const provider = parseAgyErrorDiagnostic(line);
       if (provider) providerByAttempt.set(provider.attempt, line);
     },
+    forFailedReceipt(receipt) {
+      if (!receipt || receipt.status !== 'failed' ||
+        !Array.isArray(receipt.attempts) || receipt.attempts.length === 0) return null;
+      const attempt = receipt.attempts.at(-1);
+      if (!attempt || attempt.status !== 'failed' ||
+        !Number.isSafeInteger(attempt.attemptIndex) || attempt.attemptIndex < 1 ||
+        typeof attempt.modelId !== 'string') return null;
+      const attemptKey = String(attempt.attemptIndex);
+      const latestObservedAttempt = Math.max(0, ...[...modelsByAttempt.keys()].map(Number));
+      if (attempt.attemptIndex !== latestObservedAttempt) return null;
+      const host = hostByAttempt.get(attemptKey);
+      if (!host || host.attempt !== attemptKey ||
+        modelsByAttempt.get(attemptKey) !== attempt.modelId) return null;
+      return Object.freeze({
+        ...host,
+        model: attempt.modelId,
+        providerDiagnostic: providerByAttempt.get(attemptKey) ?? null,
+      });
+    },
     latest() {
       const host = [...hostByAttempt.values()]
         .sort((left, right) => Number(right.attempt) - Number(left.attempt))[0];
