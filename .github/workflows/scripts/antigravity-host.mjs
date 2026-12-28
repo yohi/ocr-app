@@ -512,7 +512,7 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
       }
       try {
         const parsed = extractPayload(stdout);
-        finish({ parsed });
+        finish({ parsed, agyError: parseAgyError(stderr) });
       } catch (err) {
         const errorDetail = stderr.trim() ? ` (stderr: ${stderr.trim()})` : '';
         finish({
@@ -1070,6 +1070,14 @@ async function runMode({
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }
       if (validatedResult) {
+        const transientProviderFailure = certifiedRoute && validatedResult.status === 'failed' &&
+          ['service_unavailable', 'provider_error', 'timeout'].includes(agyError?.category);
+        if (transientProviderFailure && attempt < attempts) {
+          await new Promise(r => setTimeout(r, resolveRetryDelay({
+            category: agyError.category, retryDelayMs, attempt,
+          })));
+          continue;
+        }
         if (recoveryProbe && validatedResult.status !== 'success' && modelIndex < models.length - 1) {
           shouldFallback = true;
           break;

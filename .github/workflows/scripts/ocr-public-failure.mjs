@@ -176,6 +176,44 @@ export function parseAgyErrorDiagnostic(line) {
     codeKind: match[4], retryable: match[5], attempt: match[6] };
 }
 
+export function createHostFailureDiagnosticCollector() {
+  const modelsByAttempt = new Map();
+  const hostByAttempt = new Map();
+  const providerByAttempt = new Map();
+
+  return Object.freeze({
+    observe(line) {
+      const modelAttempt = parseModelAttemptDiagnostic(line);
+      if (modelAttempt) modelsByAttempt.set(modelAttempt.attempt, modelAttempt.model);
+      const host = parseHostDiagnostic(line);
+      if (host) hostByAttempt.set(host.attempt, host);
+      const provider = parseAgyErrorDiagnostic(line);
+      if (provider) providerByAttempt.set(provider.attempt, line);
+    },
+    latest() {
+      const host = [...hostByAttempt.values()]
+        .sort((left, right) => Number(right.attempt) - Number(left.attempt))[0];
+      if (!host) return null;
+      return Object.freeze({
+        ...host,
+        model: modelsByAttempt.get(host.attempt) ?? null,
+        providerDiagnostic: providerByAttempt.get(host.attempt) ?? null,
+      });
+    },
+  });
+}
+
+export function selectRepresentativeBatchFailure(entries = []) {
+  const failures = (Array.isArray(entries) ? entries : [])
+    .filter(entry => entry && Number.isSafeInteger(entry.batchIndex) &&
+      entry.batchIndex >= 1 && entry.batchIndex <= 100 && entry.status === 'failed')
+    .sort((left, right) => left.batchIndex - right.batchIndex);
+  return Object.freeze({
+    failedBatchCount: failures.length,
+    representative: failures[0] ?? null,
+  });
+}
+
 export function parseAuditDiagnostic(line) {
   if (typeof line !== 'string' || line.length > 240) return null;
   const match = /^ROUTING_AUDIT_DIAGNOSTIC code=([A-Z0-9_]+) stage=([A-Z_]+) reason=[A-Z0-9_]+$/.exec(line);
@@ -254,6 +292,21 @@ export function publicFailureDiagnosticFromEnv(env = {}) {
     ];
     if (hostStage && hostReason) {
       lines.push(`**失敗段階:** ${STAGE_LABELS[hostStage] ?? 'CLI実行'}（${REASON_LABELS[hostReason] ?? '詳細分類なし'}）`);
+      const hostModel = typeof env.HOST_DIAG_MODEL === 'string' &&
+        MODEL_ATTEMPT_ID.test(env.HOST_DIAG_MODEL) &&
+        !isCredentialShapedModelId(env.HOST_DIAG_MODEL) &&
+        env.HOST_DIAG_MODEL !== 'unavailable'
+        ? env.HOST_DIAG_MODEL
+        : null;
+      if (hostModel) lines.push(`**失敗モデル:** \`${hostModel}\``);
+      const batchIndex = env.HOST_DIAG_BATCH;
+      if (typeof batchIndex === 'string' && /^[1-9][0-9]{0,2}$/.test(batchIndex) && Number(batchIndex) <= 100) {
+        lines.push(`**失敗Batch:** ${batchIndex}`);
+      }
+      const batchCount = env.HOST_DIAG_BATCH_COUNT;
+      if (typeof batchCount === 'string' && /^[1-9][0-9]{0,2}$/.test(batchCount) && Number(batchCount) <= 100) {
+        lines.push(`**失敗Batch数:** ${batchCount}`);
+      }
       const format = fixed(env.HOST_DIAG_FORMAT, OUTPUT_FORMATS);
       if (format) lines.push(`**出力種別:** \`${format}\``);
       const exit = env.HOST_DIAG_EXIT;
@@ -265,18 +318,25 @@ export function publicFailureDiagnosticFromEnv(env = {}) {
         lines.push(`**記録された試行:** ${attempt}`);
       }
     }
+    const hostAttempt = typeof env.HOST_DIAG_ATTEMPT === 'string' &&
+      /^[1-9][0-9]{0,3}$/.test(env.HOST_DIAG_ATTEMPT)
+      ? env.HOST_DIAG_ATTEMPT
+      : null;
     const provider = parseAgyErrorDiagnostic(env.HOST_AGY_DIAGNOSTIC);
-    if (provider) {
-      lines.push(`**agyの提供元エラー:** ${PROVIDER_LABELS[provider.category]}（${provider.status}）`);
-      if (provider.errorCode !== 'na') {
-        lines.push(`**提供元エラーコード:** ${provider.errorCode}（${provider.codeKind}）`);
+    const correlatedProvider = provider && hostAttempt === provider.attempt ? provider : null;
+    if (correlatedProvider) {
+      lines.push(`**agyの提供元エラー:** ${PROVIDER_LABELS[correlatedProvider.category]}（${correlatedProvider.status}）`);
+      if (correlatedProvider.errorCode !== 'na') {
+        lines.push(`**提供元エラーコード:** ${correlatedProvider.errorCode}（${correlatedProvider.codeKind}）`);
       }
-      lines.push(`**agyのretryable判定:** ${provider.retryable}（試行 ${provider.attempt}）`);
+      lines.push(`**agyのretryable判定:** ${correlatedProvider.retryable}（試行 ${correlatedProvider.attempt}）`);
       if (code === 'REVIEW_INPUT_INCOMPLETE') {
         lines.push('**補足:** 提供元エラーは主因ではなく副次的な試行の失敗です。');
-      } else if (provider.category === 'rate_limited') {
+      } else if (correlatedProvider.category === 'rate_limited') {
         lines.push('**対応:** 利用枠の回復を確認してください。retryable=trueでも直ちに回復するとは限りません。');
       }
+    } else if (hostStage === 'model_result' && hostReason === 'failed_status') {
+      lines.push('**失敗原因:** 原因不明のfailed_status（同一試行の構造化提供元診断なし）');
     }
     return lines.join('\n');
   }

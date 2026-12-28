@@ -8,6 +8,8 @@ import {
   compileReviewBatches,
 } from './ocr-review-context-compiler.mjs';
 import { runBatchedReview } from './run-batched-review.mjs';
+import { runHost } from './antigravity-host.mjs';
+import { createParallelQuotaPoolState } from './review-quota-pools.mjs';
 import { markRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 import { markReviewTimeout } from './ocr-review-timeout-signal.mjs';
 
@@ -116,6 +118,65 @@ test('runs every compiled batch and merges findings once', async () => {
   assert.equal(seen.length, batches.length);
   assert.equal(result.findings.length, 2);
   assert.equal(result.coverage, 1);
+});
+
+test('parallel batches keep a transient Host retry local, audited, and quota-balanced', async () => {
+  const { context, batches, catalog, attested } = certifiedQuotaBatchFixture(3);
+  const basePoolState = createParallelQuotaPoolState({
+    config: { schema_version: '1', pools: [{ pool_id: 'primary', models: ['claude-opus-x'] }] },
+  });
+  let acquired = 0;
+  let released = 0;
+  const quotaPoolState = {
+    ...basePoolState,
+    acquire: async (...args) => {
+      acquired += 1;
+      return basePoolState.acquire(...args);
+    },
+    release: (...args) => {
+      released += 1;
+      return basePoolState.release(...args);
+    },
+  };
+  const invokeCounts = new Map();
+  const spawnCounts = new Map();
+  const receipts = [];
+  const result = await runBatchedReview({
+    context, batches, prNumber: 123, concurrency: 3,
+    onExecutionReceipt: receipt => receipts.push(receipt),
+    invokeBatch: (batch, _index, { recordAttempt }) => {
+      invokeCounts.set(batch.id, (invokeCounts.get(batch.id) ?? 0) + 1);
+      return runHost({
+        prompt: batch.prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+        model: 'claude-opus-x', fallbackModels: [], modelCatalog: catalog,
+        ...attested, maxRetries: 1, retryDelayMs: 0, quotaPoolState,
+        onAttemptEvent: () => {},
+        onAttemptReceipt: recordAttempt,
+        spawn: () => {
+          const count = (spawnCounts.get(batch.id) ?? 0) + 1;
+          spawnCounts.set(batch.id, count);
+          const failed = batch === batches[1] && count === 1;
+          return childFor(JSON.stringify(failed
+            ? { schema_version: '1.0', mode: 'review', status: 'failed', coverage: 0, findings: [], message: 'no coverage' }
+            : { schema_version: '1.0', mode: 'review', status: 'success', coverage: 1, findings: [], message: '' }), {
+            stderr: failed
+              ? 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n'
+              : '',
+          });
+        },
+      });
+    },
+  });
+
+  assert.equal(result.status, 'success');
+  assert.equal(result.coverage, 1);
+  assert.deepEqual([...invokeCounts.values()], [1, 1, 1]);
+  assert.deepEqual(batches.map(batch => spawnCounts.get(batch.id)), [1, 2, 1]);
+  assert.deepEqual(receipts.map(receipt => receipt.status), ['success', 'success', 'success']);
+  const retriedReceipt = receipts.find(receipt => receipt.attempts.length === 2);
+  assert.deepEqual(retriedReceipt.attempts.map(attempt => attempt.status), ['failed', 'success']);
+  assert.equal(acquired, 4);
+  assert.equal(released, 4);
 });
 
 test('more than 100 planned batches fails closed without invoking an adapter', async () => {

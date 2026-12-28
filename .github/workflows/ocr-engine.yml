@@ -518,7 +518,7 @@ jobs:
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
             const { hashRoutingSourceManifest } = await import('./self-repo/.github/workflows/scripts/routing-authorization.mjs');
             const { createRoutingEvidenceReader } = await import('./self-repo/.github/workflows/scripts/load-review-certification.mjs');
-            const { parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseQuotaPoolDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            const { createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseQuotaPoolDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
             const { runBatchedReview, resolveReviewConcurrency } = await import('./self-repo/.github/workflows/scripts/run-batched-review.mjs');
             const { createReviewHeadGuard, reviewStopCode } = await import('./self-repo/.github/workflows/scripts/review-head-guard.mjs');
             const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
@@ -699,6 +699,7 @@ jobs:
             let appendSequence = 0;
             const executionReceipts = [];
             const recoveryReceipts = [];
+            const hostFailureDiagnostics = new Map();
             let rateLimitExhausted = false;
             let rateLimitBatchStopped = false;
             let terminalModelSkipped = false;
@@ -733,6 +734,7 @@ jobs:
               onBatchDiagnostic: item => console.log(
                 `OCR_BATCH_DIAGNOSTIC index=${item.index} parent=${item.parentIndex} worker=${item.workerIndex} kind=${item.kind} prompt_bytes=${item.promptBytes} elapsed_ms=${item.elapsedMs} status=${item.status} timeout=${item.timedOut}`),
               invokeBatch: async (batch, index, { recordAttempt, workerIndex }) => {
+                const hostDiagnosticCollector = createHostFailureDiagnosticCollector();
                 const workspace = workerWorkspaces?.workers[workerIndex];
                 if (concurrency > 1 && !workspace) throw new Error('REVIEW_WORKSPACE_INVALID');
                 const attemptOptions = phaseAAttemptOptions({
@@ -743,7 +745,7 @@ jobs:
                   sourceManifestSha256: sourceManifestSha256.replace(/^sha256:/, ''),
                   onAttemptReceipt: recordAttempt,
                 });
-                return runRoutingReview({
+                const routed = await runRoutingReview({
                   env: process.env,
                   context,
                   prompt: batch.prompt,
@@ -789,6 +791,7 @@ jobs:
                   writeOutput: value => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${value}\n`),
                   onProgress: chunk => process.stderr.write(chunk),
                   onDiagnostic: line => {
+                    hostDiagnosticCollector.observe(line);
                     const diagnostic = parseHostDiagnostic(line);
                     const agy = parseAgyErrorDiagnostic(line);
                     const modelAttempt = parseModelAttemptDiagnostic(line);
@@ -801,20 +804,17 @@ jobs:
                         terminalModelSkipped = true;
                         fs.appendFileSync(process.env.GITHUB_ENV, 'TERMINAL_MODEL_STATUS=' + terminalModel.reason + '\n');
                       } else if (agy) {
-                        fs.appendFileSync(process.env.GITHUB_ENV, `HOST_AGY_DIAGNOSTIC=${line}\n`);
+                        // Keep provider evidence scoped to this Host invocation;
+                        // the final failed Batch selects its own matching attempt.
                       } else if (diagnostic) {
-                        fs.appendFileSync(process.env.GITHUB_ENV, [
-                          `HOST_DIAG_STAGE=${diagnostic.stage}`,
-                          `HOST_DIAG_REASON=${diagnostic.reason}`,
-                          `HOST_DIAG_FORMAT=${diagnostic.outputFormat}`,
-                          `HOST_DIAG_EXIT=${diagnostic.exitCode}`,
-                          `HOST_DIAG_ATTEMPT=${diagnostic.attempt}`,
-                          '',
-                        ].join('\n'));
+                        // Do not write per-attempt fields to shared GITHUB_ENV
+                        // while parallel workers may still be running.
                       }
                     } catch { /* Diagnostic output is best-effort. */ }
                   },
                 });
+                hostFailureDiagnostics.set(batch.id, hostDiagnosticCollector.latest());
+                return routed;
               },
               onRateLimitExhausted: ({ remainingBatches }) => {
                 rateLimitExhausted = true;
@@ -834,6 +834,47 @@ jobs:
               fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(result));
               fs.appendFileSync(process.env.GITHUB_OUTPUT, 'ROUTE_GUARD_FAILED=true\n');
               fs.appendFileSync(process.env.GITHUB_ENV, 'HOST_FAILURE_CODE=AUDIT_INCOMPLETE\n');
+            }
+            if (result.status === 'failed' && result.message === 'BATCH_REVIEW_INCOMPLETE') {
+              const failedBatches = [];
+              for (let batchIndex = 0; batchIndex < compiledPlan.batches.length; batchIndex += 1) {
+                const batch = compiledPlan.batches[batchIndex];
+                const receipt = executionReceipts.find(item => item.batchId === batch.id);
+                if (!receipt || receipt.status !== 'failed') continue;
+                const recoveries = recoveryReceipts.filter(item => item.parentBatchId === batch.id);
+                const recoveredRecordIds = recoveries.flatMap(item =>
+                  item.receipt.status === 'success' ? item.receipt.recordIds : []);
+                const recoveredComplete = recoveries.length > 0 &&
+                  recoveries.every(item => item.receipt.status === 'success') &&
+                  recoveredRecordIds.length === batch.recordIds.length &&
+                  batch.recordIds.every(id => recoveredRecordIds.includes(id));
+                if (recoveredComplete) continue;
+                const failedRecovery = [...recoveries].reverse().find(item => item.receipt.status === 'failed');
+                failedBatches.push({
+                  batchIndex: batchIndex + 1,
+                  diagnostic: hostFailureDiagnostics.get(failedRecovery?.receipt.batchId ?? batch.id),
+                });
+              }
+              const { failedBatchCount, representative } = selectRepresentativeBatchFailure(
+                failedBatches.map(item => ({ ...item, status: 'failed' })),
+              );
+              const diagnostic = representative?.diagnostic;
+              if (diagnostic) {
+                try {
+                  fs.appendFileSync(process.env.GITHUB_ENV, [
+                    `HOST_DIAG_STAGE=${diagnostic.stage}`,
+                    `HOST_DIAG_REASON=${diagnostic.reason}`,
+                    `HOST_DIAG_FORMAT=${diagnostic.outputFormat}`,
+                    `HOST_DIAG_EXIT=${diagnostic.exitCode}`,
+                    `HOST_DIAG_ATTEMPT=${diagnostic.attempt}`,
+                    `HOST_DIAG_MODEL=${diagnostic.model ?? ''}`,
+                    `HOST_DIAG_BATCH=${representative.batchIndex}`,
+                    `HOST_DIAG_BATCH_COUNT=${failedBatchCount}`,
+                    `HOST_AGY_DIAGNOSTIC=${diagnostic.providerDiagnostic ?? ''}`,
+                    '',
+                  ].join('\n'));
+                } catch { /* Public failure detail is best-effort and fixed-field only. */ }
+              }
             }
             const headStop = reviewStopCode(headGuard.signal);
             if (headStop) {

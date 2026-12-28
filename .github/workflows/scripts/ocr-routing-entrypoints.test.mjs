@@ -11,7 +11,7 @@ import { serializeReviewExecutionBinding, readReviewExecutionConcurrency } from 
 import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
-import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } from './ocr-public-failure.mjs';
+import { createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure, parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } from './ocr-public-failure.mjs';
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
@@ -186,7 +186,8 @@ function fixture(count = 1) {
         catalogSha256: input.OCR_REVIEW_MODEL_CATALOG_SHA256,
       }),
     },
-    'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
+    'ocr-public-failure.mjs': { createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure,
+      parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
       parseQuotaPoolDiagnostic: () => null,
       parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
     'review-quota-pools.mjs': {
