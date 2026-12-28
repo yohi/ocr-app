@@ -1072,7 +1072,7 @@ async function runMode({
       if (validatedResult) {
         const transientProviderFailure = certifiedRoute && validatedResult.status === 'failed' &&
           isUnambiguousTransientProviderFailure(agyError);
-        if (transientProviderFailure && attempt < attempts) {
+        if (transientProviderFailure && (!recoveryProbe || parallelQuota) && attempt < attempts) {
           await new Promise(r => setTimeout(r, resolveRetryDelay({
             category: agyError.category, retryDelayMs, attempt,
           })));

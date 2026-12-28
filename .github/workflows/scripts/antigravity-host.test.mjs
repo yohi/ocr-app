@@ -2710,6 +2710,50 @@ test('a failed recovery probe spawns once before trying a different quota pool',
   assert.equal(poolState.evaluate('cert-fallback-a').blocked, true);
 });
 
+test('a validated transient failure does not restart a non-parallel recovery probe', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] },
+      { pool_id: 'beta', models: ['cert-fallback-b'] },
+    ] },
+    ttlMs: 1_000,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 1_001;
+
+  const seen = [];
+  const startedModels = [];
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a', 'cert-fallback-b'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 2, retryDelayMs: 0,
+    onAttemptEvent: event => {
+      if (event.event === 'attempt_started') startedModels.push(event.model);
+    },
+    onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return model === 'cert-primary'
+        ? childFor(JSON.stringify({
+          ...validReview, status: 'failed', coverage: 0, findings: [], message: 'no coverage',
+        }), {
+          stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n',
+        })
+        : childFor(JSON.stringify(validReview));
+    },
+  });
+
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-b']);
+  assert.deepEqual(startedModels, ['cert-primary', 'cert-fallback-b']);
+  assert.equal(poolState.evaluate('cert-primary').blocked, true);
+});
+
 test('invalid quota pool state objects are ignored instead of breaking the review', async () => {
   const seen = [];
   for (const quotaPoolState of [undefined, null, 'pool-state', {}, { evaluate: 'not-a-function' }]) {
