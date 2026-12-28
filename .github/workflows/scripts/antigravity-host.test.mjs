@@ -885,6 +885,42 @@ test('runHost retries a validated failed review only when its same-attempt AGY e
   assert.doesNotMatch(diagnostics.join('\n'), /ghp_SECRET|untrusted model text|short_error/);
 });
 
+test('retry-start audit failure stops before Host start and leaves only the prior failure receipt', async () => {
+  const receipts = [];
+  const diagnostics = [];
+  const events = [];
+  let spawnCount = 0;
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog,
+    ...attestedExecutable(), maxRetries: 1, retryDelayMs: 0,
+    onAttemptEvent: event => {
+      events.push(event);
+      if (event.event === 'attempt_started' && event.attempt_index === 2) {
+        throw new Error('AUDIT_TEST_FAILURE');
+      }
+    },
+    onAttemptReceipt: receipt => receipts.push(receipt),
+    onDiagnostic: line => diagnostics.push(line),
+    spawn: () => {
+      spawnCount += 1;
+      return childFor(JSON.stringify({
+        ...validReview, status: 'failed', coverage: 0, findings: [], message: 'untrusted model text',
+      }), {
+        stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n',
+      });
+    },
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'AUDIT_INCOMPLETE');
+  assert.equal(spawnCount, 1);
+  assert.deepEqual(receipts.map(({ attemptIndex, status }) => [attemptIndex, status]), [[1, 'failed']]);
+  assert.ok(events.some(event => event.event === 'attempt_started' && event.attempt_index === 2));
+  assert.doesNotMatch(diagnostics.join('\n'), /OCR_MODEL_ATTEMPT model=.* attempt=2 phase=start/);
+  assert.match(diagnostics.join('\n'), /AGY_ERROR_DIAGNOSTIC category=service_unavailable .*attempt=1/);
+});
+
 test('runHost does not retry unknown, permanent, or refused model failures', async () => {
   const scenarios = [
     {

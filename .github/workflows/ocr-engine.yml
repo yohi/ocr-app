@@ -813,7 +813,23 @@ jobs:
                     } catch { /* Diagnostic output is best-effort. */ }
                   },
                 });
-                hostFailureDiagnostics.set(batch.id, hostDiagnosticCollector);
+                const terminalBoundaryFailure = routed?.status === 'failed' && [
+                  'AUDIT_INCOMPLETE',
+                  'ATTEMPT_RECEIPT_UNAVAILABLE',
+                  'PHASE_A_RECEIPT_UNAVAILABLE',
+                  'PHASE_A_ATTEMPT_DENIED',
+                  'PHASE_A_PROMPT_MISMATCH',
+                  'ROUTING_ACTIVATION_DENIED',
+                  'ROUTING_AUTHORITY_UNAVAILABLE',
+                  'ROUTING_EXECUTION_CONTEXT_INVALID',
+                  'NO_SELECTED_REVIEW_ROUTE',
+                  'RUN_BINDING_INVALID',
+                  'RUN_BINDING_MISMATCH',
+                ].includes(routed.message);
+                hostFailureDiagnostics.set(batch.id, {
+                  collector: hostDiagnosticCollector,
+                  terminalBoundaryFailure,
+                });
                 return routed;
               },
               onRateLimitExhausted: ({ remainingBatches }) => {
@@ -858,9 +874,11 @@ jobs:
               const { failedBatchCount, representative } = selectRepresentativeBatchFailure(
                 failedBatches.map(item => ({ ...item, status: 'failed' })),
               );
-              const diagnosticCollector = representative &&
+              const hostFailureEvidence = representative &&
                 hostFailureDiagnostics.get(representative.receipt.batchId);
-              const diagnostic = diagnosticCollector?.forFailedReceipt(representative.receipt) ?? null;
+              const diagnostic = hostFailureEvidence?.terminalBoundaryFailure
+                ? null
+                : hostFailureEvidence?.collector.forFailedReceipt(representative.receipt) ?? null;
               if (diagnostic) {
                 try {
                   fs.appendFileSync(process.env.GITHUB_ENV, [

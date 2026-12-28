@@ -340,9 +340,9 @@ test('workflow publishes provider evidence only when it matches the final failed
           options.onDiagnostic('AGY_ERROR_DIAGNOSTIC category=service_unavailable status=UNAVAILABLE error_code=503 code_kind=http retryable=unknown attempt=1');
           attemptReceipts.push({ attemptIndex: 1, modelId: 'primary', status: 'failed' });
         }
-        if (!otherBatch && finalStatus !== 'failed') {
+        if (!otherBatch && finalStatus === 'success') {
           options.onDiagnostic('OCR_MODEL_ATTEMPT model=primary attempt=2 phase=start');
-          if (finalStatus === 'success') attemptReceipts.push({ attemptIndex: 2, modelId: 'primary', status: 'success' });
+          attemptReceipts.push({ attemptIndex: 2, modelId: 'primary', status: 'success' });
         }
         for (const attemptReceipt of attemptReceipts) {
           options.onAttemptReceipt?.(attemptReceipt);
