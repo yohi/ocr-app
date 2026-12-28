@@ -843,6 +843,162 @@ test('runHost retries a structured RESOURCE_EXHAUSTED 429 with backoff', async (
   assert.deepEqual(result, validReview);
 });
 
+test('runHost retries a validated failed review only when its same-attempt AGY error is transient', async () => {
+  const prompt = 'Review.';
+  const seenModels = [];
+  const events = [];
+  const receipts = [];
+  const phaseReceipts = [];
+  const diagnostics = [];
+  let authorizationCount = 0;
+  const failedReview = { ...validReview, status: 'failed', coverage: 0, findings: [], message: 'untrusted model text' };
+  const result = await runHost({
+    prompt, cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog,
+    ...attestedExecutable(), maxRetries: 1, retryDelayMs: 0,
+    phaseAAttempt: phaseAAttemptFor(prompt),
+    authorizePhaseAAttempt: async () => { authorizationCount += 1; return true; },
+    onPhaseAAttemptReceipt: receipt => phaseReceipts.push(receipt),
+    onAttemptEvent: event => events.push(event),
+    onAttemptReceipt: receipt => receipts.push(receipt),
+    onDiagnostic: line => diagnostics.push(line),
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seenModels.push(model);
+      return childFor(JSON.stringify(seenModels.length === 1 ? failedReview : validReview), {
+        stderr: seenModels.length === 1
+          ? 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http","retryable":false,"short_error":"Bearer ghp_SECRET"}\n'
+          : '',
+      });
+    },
+  });
+
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seenModels, ['cert-primary', 'cert-primary']);
+  assert.deepEqual(events.filter(event => event.event === 'attempt_started').map(event => event.attempt_index), [1, 2]);
+  assert.deepEqual(receipts.map(receipt => receipt.status), ['failed', 'success']);
+  assert.equal(authorizationCount, 2);
+  assert.deepEqual(phaseReceipts.map(receipt => [receipt.attemptIndex, receipt.modelId, receipt.status]), [
+    [1, 'cert-primary', 'failed'], [2, 'cert-primary', 'success'],
+  ]);
+  assert.match(diagnostics.join('\n'), /category=service_unavailable status=UNAVAILABLE error_code=503/);
+  assert.doesNotMatch(diagnostics.join('\n'), /ghp_SECRET|untrusted model text|short_error/);
+});
+
+test('retry-start audit failure stops before Host start and leaves only the prior failure receipt', async () => {
+  const receipts = [];
+  const diagnostics = [];
+  const events = [];
+  let spawnCount = 0;
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog,
+    ...attestedExecutable(), maxRetries: 1, retryDelayMs: 0,
+    onAttemptEvent: event => {
+      events.push(event);
+      if (event.event === 'attempt_started' && event.attempt_index === 2) {
+        throw new Error('AUDIT_TEST_FAILURE');
+      }
+    },
+    onAttemptReceipt: receipt => receipts.push(receipt),
+    onDiagnostic: line => diagnostics.push(line),
+    spawn: () => {
+      spawnCount += 1;
+      return childFor(JSON.stringify({
+        ...validReview, status: 'failed', coverage: 0, findings: [], message: 'untrusted model text',
+      }), {
+        stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n',
+      });
+    },
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, 'AUDIT_INCOMPLETE');
+  assert.equal(spawnCount, 1);
+  assert.deepEqual(receipts.map(({ attemptIndex, status }) => [attemptIndex, status]), [[1, 'failed']]);
+  assert.ok(events.some(event => event.event === 'attempt_started' && event.attempt_index === 2));
+  assert.doesNotMatch(diagnostics.join('\n'), /OCR_MODEL_ATTEMPT model=.* attempt=2 phase=start/);
+  assert.match(diagnostics.join('\n'), /AGY_ERROR_DIAGNOSTIC category=service_unavailable .*attempt=1/);
+});
+
+test('runHost does not retry unknown, permanent, or refused model failures', async () => {
+  const scenarios = [
+    {
+      name: 'unknown structured status',
+      stderr: 'AGY_ERROR: {"status":"UNKNOWN","retryable":true,"short_error":"try again"}\n',
+    },
+    {
+      name: 'unknown status with permanent HTTP 501',
+      stderr: 'AGY_ERROR: {"status":"UNKNOWN","error_code":501,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'unavailable status contradicts HTTP 400',
+      stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":400,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'internal status contradicts HTTP 501',
+      stderr: 'AGY_ERROR: {"status":"INTERNAL","error_code":501,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'invalid argument contradicts HTTP 503',
+      stderr: 'AGY_ERROR: {"status":"INVALID_ARGUMENT","error_code":503,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'permanent authorization failure',
+      stderr: 'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'permanent permission failure',
+      stderr: 'AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"code_kind":"http","retryable":true}\n',
+    },
+    {
+      name: 'quota rate limit remains outside this retry path',
+      stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n',
+    },
+    { name: 'model refusal without structured provider evidence', stderr: '' },
+  ];
+  for (const scenario of scenarios) {
+    let spawnCount = 0;
+    const result = await runHost({
+      prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+      model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog,
+      ...attestedExecutable(), maxRetries: 1, retryDelayMs: 0,
+      onAttemptEvent: () => {}, onAttemptReceipt: () => {}, onDiagnostic: () => {},
+      spawn: () => {
+        spawnCount += 1;
+        return childFor(JSON.stringify({ ...validReview, status: 'failed', coverage: 0 }), {
+          stderr: scenario.stderr,
+        });
+      },
+    });
+    assert.equal(result.status, 'failed', scenario.name);
+    assert.equal(spawnCount, 1, scenario.name);
+  }
+});
+
+test('runHost stops after the existing retry limit for consecutive structured transient failures', async () => {
+  const events = [];
+  const receipts = [];
+  const seenModels = [];
+  const transient = 'AGY_ERROR: {"status":"INTERNAL","error_code":500,"code_kind":"http","retryable":false}\n';
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: [], modelCatalog: certifiedCatalog,
+    ...attestedExecutable(), maxRetries: 1, retryDelayMs: 0,
+    onAttemptEvent: event => events.push(event),
+    onAttemptReceipt: receipt => receipts.push(receipt),
+    onDiagnostic: () => {},
+    spawn: (_command, args) => {
+      seenModels.push(args[args.indexOf('--model') + 1]);
+      return childFor(JSON.stringify({ ...validReview, status: 'failed', coverage: 0 }), { stderr: transient });
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.deepEqual(seenModels, ['cert-primary', 'cert-primary']);
+  assert.deepEqual(events.filter(event => event.event === 'attempt_started').map(event => event.attempt_index), [1, 2]);
+  assert.deepEqual(receipts.map(receipt => [receipt.attemptIndex, receipt.status]), [[1, 'failed'], [2, 'failed']]);
+});
+
 test('runHost retries when headless command permission denial leaves an empty response', async () => {
   let attempts = 0;
   const spawn = () => {
@@ -2129,6 +2285,57 @@ test('opus and sonnet rate limits both skip the other claude model and use only 
   }
 });
 
+test('Issue 181 failure path: Opus 429 marks Claude, Sonnet skips, and Hydrogen failed_status is not retried', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  const opus = 'claude-opus-5-5-high';
+  const sonnet = 'claude-sonnet-5-5-high';
+  const hydrogen = 'gemini-4-hydrogen-high';
+  const modelCatalog = {
+    models: [
+      { model_id: opus, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [sonnet, hydrogen] },
+      { model_id: sonnet, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [hydrogen] },
+      { model_id: hydrogen, certification_status: 'certified', capability_tier: 'deep', allowed_fallbacks: [] },
+    ],
+  };
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'claude', models: [opus, sonnet] },
+      { pool_id: 'gemini', models: [hydrogen] },
+    ] },
+  });
+  const events = [];
+  const diagnostics = [];
+  const seenModels = [];
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: opus, fallbackModels: [sonnet, hydrogen], modelCatalog,
+    ...attestedExecutable(), maxRetries: 1, retryDelayMs: 0,
+    quotaPoolState: poolState,
+    onAttemptEvent: event => events.push(event),
+    onDiagnostic: line => diagnostics.push(line),
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seenModels.push(model);
+      if (model === opus) {
+        return childFor('', {
+          stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n',
+          exitCode: 3,
+        });
+      }
+      return childFor(JSON.stringify({ ...validReview, status: 'failed', coverage: 0, findings: [] }));
+    },
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.deepEqual(seenModels, [opus, hydrogen]);
+  assert.equal(events.find(event => event.model === sonnet)?.event, 'candidate_skipped');
+  assert.equal(events.find(event => event.model === hydrogen && event.event === 'attempt_completed')?.result,
+    'model_reported_failure');
+  assert.ok(diagnostics.some(line => /category=rate_limited .*attempt=1/.test(line)));
+  assert.ok(diagnostics.some(line => /stage=model_result reason=failed_status .*attempt=2/.test(line)));
+  assert.equal(poolState.evaluate(hydrogen).blocked, false);
+});
+
 test('same-pool fallback to the primary model is skipped and a distinct pool responds', async () => {
   const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
   const seen = [];
@@ -2501,6 +2708,50 @@ test('a failed recovery probe spawns once before trying a different quota pool',
   assert.equal(result.status, 'success');
   assert.deepEqual(seen, ['cert-primary', 'cert-fallback-b']);
   assert.equal(poolState.evaluate('cert-fallback-a').blocked, true);
+});
+
+test('a validated transient failure does not restart a non-parallel recovery probe', async () => {
+  const { createQuotaPoolState } = await import('./review-quota-pools.mjs');
+  let clock = 1_000;
+  const poolState = createQuotaPoolState({
+    config: { schema_version: '1', pools: [
+      { pool_id: 'alpha', models: ['cert-primary', 'cert-fallback-a'] },
+      { pool_id: 'beta', models: ['cert-fallback-b'] },
+    ] },
+    ttlMs: 1_000,
+    nowMs: () => clock,
+  });
+  poolState.observeRateLimited('cert-primary');
+  clock += 1_001;
+
+  const seen = [];
+  const startedModels = [];
+  const result = await runHost({
+    prompt: 'Review.', cwd: '/tmp/trusted', routingMode: 'enforce',
+    model: 'cert-primary', fallbackModels: ['cert-fallback-a', 'cert-fallback-b'],
+    modelCatalog: certifiedCatalog, ...attestedExecutable(), maxRetries: 2, retryDelayMs: 0,
+    onAttemptEvent: event => {
+      if (event.event === 'attempt_started') startedModels.push(event.model);
+    },
+    onDiagnostic: () => {},
+    quotaPoolState: poolState,
+    spawn: (_command, args) => {
+      const model = args[args.indexOf('--model') + 1];
+      seen.push(model);
+      return model === 'cert-primary'
+        ? childFor(JSON.stringify({
+          ...validReview, status: 'failed', coverage: 0, findings: [], message: 'no coverage',
+        }), {
+          stderr: 'AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"code_kind":"http"}\n',
+        })
+        : childFor(JSON.stringify(validReview));
+    },
+  });
+
+  assert.equal(result.status, 'success');
+  assert.deepEqual(seen, ['cert-primary', 'cert-fallback-b']);
+  assert.deepEqual(startedModels, ['cert-primary', 'cert-fallback-b']);
+  assert.equal(poolState.evaluate('cert-primary').blocked, true);
 });
 
 test('invalid quota pool state objects are ignored instead of breaking the review', async () => {

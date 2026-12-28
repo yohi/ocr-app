@@ -11,7 +11,7 @@ import { serializeReviewExecutionBinding, readReviewExecutionConcurrency } from 
 import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
-import { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode } from './ocr-public-failure.mjs';
+import { createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure, parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, publicFailureDiagnosticFromEnv, safeHostFailureCode } from './ocr-public-failure.mjs';
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
@@ -186,7 +186,8 @@ function fixture(count = 1) {
         catalogSha256: input.OCR_REVIEW_MODEL_CATALOG_SHA256,
       }),
     },
-    'ocr-public-failure.mjs': { parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
+    'ocr-public-failure.mjs': { createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure,
+      parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
       parseQuotaPoolDiagnostic: () => null,
       parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
     'review-quota-pools.mjs': {
@@ -308,6 +309,91 @@ test('HEAD abort at the final write boundary cannot leave a successful result', 
   assert.equal(result.message, 'HEAD_CHANGED', JSON.stringify(execution.logs));
   assert.equal(execution.exitCode, 1);
   assert.ok(value.outputs.some(output => output.includes('REVIEW_HEAD_STOP_REASON=HEAD_CHANGED')));
+});
+
+test('workflow publishes provider evidence only when it matches the final failed receipt attempt', async () => {
+  const runScenario = async (finalStatus, includeOtherFailedBatch = false) => {
+    const value = fixture();
+    const secondBatch = {
+      ...value.batch,
+      id: 'batch-002-2222222222222222',
+      recordIds: ['record-b'],
+      prompt: `${value.batch.prompt} other batch`,
+    };
+    if (includeOtherFailedBatch) {
+      value.modules['ocr-review-context-compiler.mjs'].compileReviewBatches = () => ({
+        batches: [value.batch, secondBatch], coverage: { complete: true }, diagnostics: [],
+      });
+    }
+    value.modules['run-routing-review.mjs'] = {
+      runRoutingReview: async options => {
+        const otherBatch = options.prompt.includes('other batch');
+        const attemptReceipts = [];
+        if (otherBatch) {
+          options.onDiagnostic('OCR_MODEL_ATTEMPT model=primary attempt=1 phase=start');
+          options.onDiagnostic('ANTIGRAVITY_HOST_DIAGNOSTIC stage=model_result reason=failed_status output_format=parsed_json exit_code=na attempt=1');
+          options.onDiagnostic('AGY_ERROR_DIAGNOSTIC category=service_unavailable status=UNAVAILABLE error_code=502 code_kind=http retryable=unknown attempt=1');
+          attemptReceipts.push({ attemptIndex: 1, modelId: 'primary', status: 'failed' });
+        } else {
+          options.onDiagnostic('OCR_MODEL_ATTEMPT model=primary attempt=1 phase=start');
+          options.onDiagnostic('ANTIGRAVITY_HOST_DIAGNOSTIC stage=model_result reason=failed_status output_format=parsed_json exit_code=na attempt=1');
+          options.onDiagnostic('AGY_ERROR_DIAGNOSTIC category=service_unavailable status=UNAVAILABLE error_code=503 code_kind=http retryable=unknown attempt=1');
+          attemptReceipts.push({ attemptIndex: 1, modelId: 'primary', status: 'failed' });
+        }
+        if (!otherBatch && finalStatus === 'success') {
+          options.onDiagnostic('OCR_MODEL_ATTEMPT model=primary attempt=2 phase=start');
+          attemptReceipts.push({ attemptIndex: 2, modelId: 'primary', status: 'success' });
+        }
+        for (const attemptReceipt of attemptReceipts) {
+          options.onAttemptReceipt?.(attemptReceipt);
+          options.onPhaseAAttemptReceipt?.(attemptReceipt);
+        }
+        return otherBatch || finalStatus === 'failed' || finalStatus === 'audit_incomplete'
+          ? { status: 'failed', coverage: 0, findings: [], message: finalStatus === 'audit_incomplete' ? 'AUDIT_INCOMPLETE' : 'no coverage' }
+          : { status: 'success', coverage: 0.5, findings: [], message: '' };
+      },
+    };
+    value.modules['run-batched-review.mjs'].runBatchedReview = async ({
+      batches, invokeBatch, onExecutionReceipt, writeResult,
+    }) => {
+      let result;
+      for (const [index, batch] of batches.entries()) {
+        const attempts = [];
+        result = await invokeBatch(batch, index, {
+          recordAttempt: attempt => attempts.push(attempt),
+          workerIndex: 0,
+        });
+        onExecutionReceipt({
+          batchId: batch.id,
+          recordIds: [...batch.recordIds],
+          attempts,
+          status: 'failed',
+        });
+      }
+      const incomplete = { ...result, status: 'failed', coverage: 0, findings: [], message: 'BATCH_REVIEW_INCOMPLETE' };
+      await writeResult(incomplete);
+      return incomplete;
+    };
+
+    await execute('Run Antigravity review host', value.imports, value.env);
+    const envLines = value.outputs.join('').split('\n');
+    const publicEnv = Object.fromEntries(envLines.filter(line => line.includes('='))
+      .map(line => {
+        const separator = line.indexOf('=');
+        return [line.slice(0, separator), line.slice(separator + 1)];
+      }));
+    return publicFailureDiagnosticFromEnv(publicEnv);
+  };
+
+  const coverageFailure = await runScenario('success');
+  assert.doesNotMatch(coverageFailure ?? '', /UNAVAILABLE|503|提供元エラー|primary/);
+  const auditFailure = await runScenario('audit_incomplete');
+  assert.doesNotMatch(auditFailure ?? '', /UNAVAILABLE|503|提供元エラー|primary/);
+  const otherBatchFailure = await runScenario('success', true);
+  assert.doesNotMatch(otherBatchFailure ?? '', /UNAVAILABLE|503|502|提供元エラー|primary|Bearer|PRIVATE/);
+  const finalAttemptFailure = await runScenario('failed');
+  assert.match(finalAttemptFailure ?? '', /UNAVAILABLE/);
+  assert.match(finalAttemptFailure ?? '', /503/);
 });
 
 test('production off Host entrypoint forwards the immutable Legacy prompt without Phase A authorization', async () => {

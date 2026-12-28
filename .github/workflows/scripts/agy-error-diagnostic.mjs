@@ -40,3 +40,18 @@ export function formatAgyErrorDiagnostic(error, attemptIndex) {
   if (!error || !CATEGORIES.has(error.category) || !/^[1-9][0-9]{0,3}$/.test(String(attemptIndex))) return null;
   return `AGY_ERROR_DIAGNOSTIC category=${error.category} status=${error.status} error_code=${error.errorCode} code_kind=${error.codeKind} retryable=${error.retryable} attempt=${attemptIndex}`;
 }
+
+export function isUnambiguousTransientProviderFailure(error) {
+  if (!error || typeof error !== 'object') return false;
+  const noCode = error.codeKind === 'unknown' && error.errorCode === 'na';
+  if (error.category === 'service_unavailable' && error.status === 'UNAVAILABLE') {
+    return noCode || (error.codeKind === 'http' && ['502', '503', '504'].includes(error.errorCode));
+  }
+  if (error.category === 'timeout' && error.status === 'DEADLINE_EXCEEDED') {
+    return noCode || (error.codeKind === 'http' && error.errorCode === '408');
+  }
+  if (error.category === 'provider_error' && error.status === 'INTERNAL') {
+    return error.codeKind === 'http' && error.errorCode === '500';
+  }
+  return false;
+}

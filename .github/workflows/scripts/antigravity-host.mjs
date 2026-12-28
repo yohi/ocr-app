@@ -2,7 +2,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { resolve as resolvePath } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { readInstalledCliIdentity } from './load-review-certification.mjs';
-import { parseAgyError, formatAgyErrorDiagnostic } from './agy-error-diagnostic.mjs';
+import { parseAgyError, formatAgyErrorDiagnostic, isUnambiguousTransientProviderFailure } from './agy-error-diagnostic.mjs';
 import { formatModelAttemptDiagnostic, formatQuotaPoolDiagnostic } from './ocr-public-failure.mjs';
 import { isSafeTerminalModelId } from './terminal-model-authorization.mjs';
 import { redactCredentialShapedModelIds } from './credential-shaped-model-id.mjs';
@@ -512,7 +512,7 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
       }
       try {
         const parsed = extractPayload(stdout);
-        finish({ parsed });
+        finish({ parsed, agyError: parseAgyError(stderr) });
       } catch (err) {
         const errorDetail = stderr.trim() ? ` (stderr: ${stderr.trim()})` : '';
         finish({
@@ -1070,6 +1070,14 @@ async function runMode({
         emitSafeFailureDiagnostic(childResult, validatedResult, currentIndex);
       }
       if (validatedResult) {
+        const transientProviderFailure = certifiedRoute && validatedResult.status === 'failed' &&
+          isUnambiguousTransientProviderFailure(agyError);
+        if (transientProviderFailure && (!recoveryProbe || parallelQuota) && attempt < attempts) {
+          await new Promise(r => setTimeout(r, resolveRetryDelay({
+            category: agyError.category, retryDelayMs, attempt,
+          })));
+          continue;
+        }
         if (recoveryProbe && validatedResult.status !== 'success' && modelIndex < models.length - 1) {
           shouldFallback = true;
           break;

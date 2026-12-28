@@ -117,6 +117,9 @@ test('fixed code and stage allowlists cannot publish arbitrary text', () => {
     HOST_DIAG_STAGE: 'spawn',
     HOST_DIAG_REASON: 'spawn_failed',
     HOST_DIAG_FORMAT: 'unknown',
+    HOST_DIAG_MODEL: secret,
+    HOST_DIAG_BATCH: secret,
+    HOST_DIAG_BATCH_COUNT: secret,
     HOST_DIAG_EXIT: secret,
     HOST_DIAG_ATTEMPT: '<script>doBadThing()</script>',
   });
@@ -134,14 +137,70 @@ test('allows fixed AGY_ERROR diagnostics to name rate limit without leaking raw 
   const detail = publicFailureDiagnosticFromEnv({
     HOST_FAILURE_CODE: 'MODEL_REPORTED_FAILURE',
     HOST_DIAG_STAGE: 'process_exit', HOST_DIAG_REASON: 'nonzero_exit',
+    HOST_DIAG_ATTEMPT: '3',
+    HOST_DIAG_MODEL: 'cert-primary',
+    HOST_DIAG_BATCH: '2',
+    HOST_DIAG_BATCH_COUNT: '1',
     HOST_AGY_DIAGNOSTIC: line,
   });
+  assert.match(detail, /cert-primary/);
+  assert.match(detail, /失敗Batch:\*\* 2/);
+  assert.match(detail, /失敗Batch数:\*\* 1/);
   assert.match(detail, /レート制限または利用枠の上限/);
   assert.match(detail, /429/);
   assert.match(detail, /retryable=trueでも直ちに回復するとは限りません/);
   assert.doesNotMatch(detail, /ghp_PRIVATE|raw stderr/);
   assert.equal(parseAgyErrorDiagnostic(line + ' Bearer ghp_PRIVATE'), null);
   assert.equal(parseAgyErrorDiagnostic(line.replace('error_code=429', 'error_code=999')), null);
+});
+
+test('public host diagnosis ignores an earlier candidate provider error from another attempt', () => {
+  const detail = publicFailureDiagnosticFromEnv({
+    HOST_FAILURE_CODE: 'REVIEW_EXECUTION_FAILED',
+    HOST_DIAG_STAGE: 'model_result',
+    HOST_DIAG_REASON: 'failed_status',
+    HOST_DIAG_FORMAT: 'parsed_json',
+    HOST_DIAG_ATTEMPT: '2',
+    HOST_DIAG_MODEL: 'gemini-4-hydrogen-high',
+    HOST_AGY_DIAGNOSTIC:
+      'AGY_ERROR_DIAGNOSTIC category=rate_limited status=RESOURCE_EXHAUSTED error_code=429 code_kind=http retryable=true attempt=1',
+  });
+  assert.match(detail, /gemini-4-hydrogen-high/);
+  assert.match(detail, /試行.*2/);
+  assert.match(detail, /原因不明のfailed_status/);
+  assert.doesNotMatch(detail, /レート制限|RESOURCE_EXHAUSTED|429/);
+});
+
+test('host failure diagnostic collector binds model and provider error to the same Host attempt', () => {
+  const collector = publicFailure.createHostFailureDiagnosticCollector();
+  collector.observe('OCR_MODEL_ATTEMPT model=claude-opus-5-5-high attempt=1 phase=start');
+  collector.observe('ANTIGRAVITY_HOST_DIAGNOSTIC stage=process_exit reason=nonzero_exit output_format=unknown exit_code=3 attempt=1');
+  collector.observe('AGY_ERROR_DIAGNOSTIC category=rate_limited status=RESOURCE_EXHAUSTED error_code=429 code_kind=http retryable=true attempt=1');
+  collector.observe('OCR_MODEL_ATTEMPT model=gemini-4-hydrogen-high attempt=2 phase=start');
+  collector.observe('ANTIGRAVITY_HOST_DIAGNOSTIC stage=model_result reason=failed_status output_format=parsed_json exit_code=na attempt=2');
+  assert.deepEqual(collector.latest(), {
+    stage: 'model_result',
+    reason: 'failed_status',
+    outputFormat: 'parsed_json',
+    exitCode: 'na',
+    attempt: '2',
+    model: 'gemini-4-hydrogen-high',
+    providerDiagnostic: null,
+  });
+});
+
+test('representative failed Batch diagnostic is deterministic and excludes successful Batch errors', () => {
+  const selected = publicFailure.selectRepresentativeBatchFailure([
+    { batchIndex: 3, status: 'failed', diagnostic: { model: 'gemini-4-hydrogen-high' } },
+    { batchIndex: 1, status: 'success', diagnostic: { model: 'claude-opus-5-5-high' } },
+    { batchIndex: 2, status: 'failed', diagnostic: { model: 'gemini-4-hydrogen-high' } },
+  ]);
+  assert.equal(selected.failedBatchCount, 2);
+  assert.deepEqual(selected.representative, {
+    batchIndex: 2,
+    status: 'failed',
+    diagnostic: { model: 'gemini-4-hydrogen-high' },
+  });
 });
 
 test('truncated model input is classified as REVIEW_INPUT_INCOMPLETE without publishing raw text', () => {
@@ -156,6 +215,7 @@ test('input truncation diagnosis does not recommend quota recovery for a side-ef
   const detail = publicFailureDiagnosticFromEnv({
     HOST_FAILURE_CODE: 'REVIEW_INPUT_INCOMPLETE',
     HOST_DIAG_STAGE: 'model_result', HOST_DIAG_REASON: 'failed_status',
+    HOST_DIAG_ATTEMPT: '3',
     HOST_AGY_DIAGNOSTIC: line,
   });
   assert.match(detail, /REVIEW_INPUT_INCOMPLETE/);
