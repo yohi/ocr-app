@@ -156,6 +156,32 @@ export function safeHostFailureCode(value) {
   return fixed(value, HOST_CODES) ?? 'REVIEW_EXECUTION_FAILED';
 }
 
+export function classifyHostInitializationError(error) {
+  try {
+    switch (error?.code) {
+      case 'ERR_MODULE_NOT_FOUND':
+      case 'ERR_PACKAGE_PATH_NOT_EXPORTED':
+        return 'MODULE_NOT_FOUND';
+      case 'ENOENT':
+        return 'FILE_NOT_FOUND';
+      case 'EACCES':
+      case 'EPERM':
+        return 'PERMISSION_DENIED';
+      case 'ERR_INVALID_ARG_TYPE':
+      case 'ERR_INVALID_ARG_VALUE':
+        return 'INVALID_INPUT';
+      default:
+        break;
+    }
+    if (error?.name === 'ReferenceError') return 'REFERENCE_ERROR';
+    if (error?.name === 'TypeError') return 'TYPE_ERROR';
+    if (error?.name === 'SyntaxError') return 'SYNTAX_ERROR';
+    return 'OTHER';
+  } catch {
+    return 'OTHER';
+  }
+}
+
 export function parseHostDiagnostic(line) {
   if (typeof line !== 'string' || line.length > 240) return null;
   const match = /^ANTIGRAVITY_HOST_DIAGNOSTIC stage=([a-z_]+) reason=([a-z_]+) output_format=([a-z_]+) exit_code=(na|[0-9]{1,3}) attempt=([1-9][0-9]{0,3})$/.exec(line);

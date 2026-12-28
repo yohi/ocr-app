@@ -11,7 +11,7 @@ import { serializeReviewExecutionBinding, readReviewExecutionConcurrency } from 
 import { evaluatePublishEligibility } from './evaluate-routing-publish.mjs';
 import * as checkRun from './update-check-run.mjs';
 import { authorizeRoutingStart } from './authorize-routing-start.mjs';
-import { createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure, parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, publicFailureDiagnosticFromEnv, safeHostFailureCode } from './ocr-public-failure.mjs';
+import { classifyHostInitializationError, createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure, parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic, parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, publicFailureDiagnosticFromEnv, safeHostFailureCode } from './ocr-public-failure.mjs';
 import { parseReviewDiff, validateDiffCoverage } from './ocr-diff-files.mjs';
 import { validatePromptBudget, DEFAULT_MAX_PROMPT_BYTES } from './ocr-prompt-budget.mjs';
 import { buildBatchEvidence } from './ocr-structural-context.mjs';
@@ -186,7 +186,7 @@ function fixture(count = 1) {
         catalogSha256: input.OCR_REVIEW_MODEL_CATALOG_SHA256,
       }),
     },
-    'ocr-public-failure.mjs': { createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure,
+    'ocr-public-failure.mjs': { classifyHostInitializationError, createHostFailureDiagnosticCollector, selectRepresentativeBatchFailure,
       parseAuditDiagnostic, parseHostDiagnostic, parseModelAttemptDiagnostic, parseAgyErrorDiagnostic,
       parseQuotaPoolDiagnostic: () => null,
       parseTerminalModelDiagnostic, formatOcrReviewFailureSummary, safeHostFailureCode },
@@ -808,6 +808,64 @@ test('publisher HEAD retrieval failure reports HEAD_VALIDATION_FAILED without po
   assert.doesNotMatch(body.output.summary + result.logs.join('\n'), /PR_BODY_SECRET_SENTINEL|HEAD_CHANGED/);
 });
 
+test('Host failure diagnostics report the active stage and only fixed reasons', async () => {
+  const { classifyHostInitializationError } = await import('./ocr-public-failure.mjs');
+  assert.equal(typeof classifyHostInitializationError, 'function');
+  for (const [error, expected] of [
+    [new ReferenceError('private reference'), 'REFERENCE_ERROR'],
+    [new TypeError('private type'), 'TYPE_ERROR'],
+    [new SyntaxError('private syntax'), 'SYNTAX_ERROR'],
+    [Object.assign(new Error('private module'), { code: 'ERR_MODULE_NOT_FOUND' }), 'MODULE_NOT_FOUND'],
+    [Object.assign(new Error('private file'), { code: 'ENOENT' }), 'FILE_NOT_FOUND'],
+    [Object.assign(new Error('private permission'), { code: 'EACCES' }), 'PERMISSION_DENIED'],
+    [Object.assign(new TypeError('private input'), { code: 'ERR_INVALID_ARG_TYPE' }), 'INVALID_INPUT'],
+    [Object.assign(new TypeError('private input value'), { code: 'ERR_INVALID_ARG_VALUE' }), 'INVALID_INPUT'],
+    [new Error('OCR_DIAGNOSTIC_SECRET_SENTINEL'), 'OTHER'],
+    [new Proxy({}, { get() { throw new Error('OCR_DIAGNOSTIC_SECRET_SENTINEL'); } }), 'OTHER'],
+  ]) {
+    assert.equal(classifyHostInitializationError(error), expected);
+  }
+
+  const scenarios = [
+    {
+      stage: 'MODULE_IMPORT',
+      reason: 'TYPE_ERROR',
+      run: async (value, imports, marker) => execute('Run Antigravity review host', source => {
+        if (source.endsWith('/run-routing-review.mjs')) throw new TypeError(marker);
+        return imports(source);
+      }, value.env),
+    },
+    {
+      stage: 'EXECUTION_BINDING_PREPARE',
+      reason: 'OTHER',
+      run: async (value, imports, marker) => {
+        value.modules['ocr-run-binding.mjs'].createRunBindingFromEnv = () => { throw new Error(marker); };
+        return execute('Run Antigravity review host', imports, value.env);
+      },
+    },
+    {
+      stage: 'BATCH_EXECUTION',
+      reason: 'OTHER',
+      run: async (value, imports, marker) => {
+        value.modules['run-batched-review.mjs'].runBatchedReview = async () => { throw new Error(marker); };
+        return execute('Run Antigravity review host', imports, value.env);
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const value = fixture();
+    const marker = 'OCR_DIAGNOSTIC_SECRET_SENTINEL';
+    const result = await scenario.run(value, value.imports, marker);
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(result.logs.filter(line =>
+      line.startsWith('OCR_HOST_FAILURE_DIAGNOSTIC ') || line === 'REVIEW_EXECUTION_FAILED'), [
+      `OCR_HOST_FAILURE_DIAGNOSTIC stage=${scenario.stage} reason=${scenario.reason}`,
+      'REVIEW_EXECUTION_FAILED',
+    ]);
+    assert.doesNotMatch(result.logs.join('\n'), /OCR_DIAGNOSTIC_SECRET_SENTINEL/);
+  }
+});
+
 for (const [name, reason] of [
   ['Prepare dynamic routing', 'ROUTING_ACTIVATION_DENIED'],
   ['Run Antigravity review host', 'REVIEW_EXECUTION_FAILED'],
@@ -850,9 +908,12 @@ for (const [name, reason] of [
       assert.ok(phaseALogs.every(line =>
         /^OCR_PHASE_A requested=(?:off|enabled) actual=(?:legacy|codegraph) analysis=(?:skipped|complete|partial|unavailable) structural=(?:skipped|complete|partial|unavailable) reason=[a-z0-9_]{1,64} accepted=\d+ dropped=\d+ provided=\d+ authorized=\d+ not_adoptable=\d+ security_denied=\d+ non_projectable=\d+ deduplicated=\d+ budget_dropped=\d+ included_in_prompt=\d+ change_coverage=(?:complete|incomplete) prompt_bytes=\d+ model=[A-Za-z0-9._:/+-]{1,128} analysis_elapsed_ms=\d+ compile_elapsed_ms=\d+ status=compiled$/.test(line)));
       assert.deepEqual(
-        result.logs.filter(line => !line.startsWith('OCR_PHASE_A ')),
+        result.logs.filter(line => !line.startsWith('OCR_PHASE_A ') &&
+          !line.startsWith('OCR_HOST_FAILURE_DIAGNOSTIC ')),
         [...(diagnostic ? [diagnostic] : []), reason],
       );
+      assert.ok(result.logs.filter(line => line.startsWith('OCR_HOST_FAILURE_DIAGNOSTIC '))
+        .every(line => /^OCR_HOST_FAILURE_DIAGNOSTIC stage=[A-Z_]+ reason=[A-Z_]+$/.test(line)));
       assert.doesNotMatch(result.logs.join('\n'), new RegExp(marker));
       assert.ok(!value.calls.includes('post'));
     });
@@ -867,7 +928,8 @@ for (const [name, reason] of [
     if (name === 'Run Antigravity review host') {
       const result = await execution;
       assert.equal(result.exitCode, 1);
-      assert.deepEqual(result.logs, ['REVIEW_EXECUTION_FAILED']);
+      assert.deepEqual(result.logs.filter(line => !line.startsWith('OCR_HOST_FAILURE_DIAGNOSTIC ')),
+        ['REVIEW_EXECUTION_FAILED']);
     } else {
       await assert.rejects(execution, /shadow diagnostic/);
     }
@@ -885,7 +947,8 @@ for (const [name, reason] of [
       : name === 'Finalize routing audit'
         ? 'ROUTING_AUDIT_DIAGNOSTIC code=UNKNOWN stage=LOAD_INPUTS reason=OTHER'
         : null;
-    assert.deepEqual(result.logs, [...(diagnostic ? [diagnostic] : []), reason]);
+    assert.deepEqual(result.logs.filter(line => !line.startsWith('OCR_HOST_FAILURE_DIAGNOSTIC ')),
+      [...(diagnostic ? [diagnostic] : []), reason]);
     assert.doesNotMatch(result.logs.join('\n'), /PR_BODY_SECRET_SENTINEL/);
   });
 }

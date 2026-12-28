@@ -509,7 +509,11 @@ jobs:
             schema_version: '1.0', mode: 'review', status: 'failed', coverage: 0, findings: [],
             message: 'REVIEW_EXECUTION_FAILED',
           };
+          let hostFailureStage = 'MODULE_IMPORT';
+          let classifyHostInitializationError = () => 'OTHER';
           try {
+            const publicFailure = await import('./self-repo/.github/workflows/scripts/ocr-public-failure.mjs');
+            classifyHostInitializationError = publicFailure.classifyHostInitializationError;
             const agyHostModule = await import('./self-repo/.github/workflows/scripts/antigravity-host.mjs');
             const runHost = agyHostModule.runHost;
             const resolveBatchLimits = agyHostModule.resolveBatchLimits;
@@ -523,6 +527,7 @@ jobs:
             const { createReviewHeadGuard, reviewStopCode } = await import('./self-repo/.github/workflows/scripts/review-head-guard.mjs');
             const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
             const { createQuotaPoolState, createParallelQuotaPoolState, resolvePoolTtlMs } = await import('./self-repo/.github/workflows/scripts/review-quota-pools.mjs');
+            hostFailureStage = 'INPUT_LOAD';
             const requestedConcurrency = resolveReviewConcurrency(process.env);
             const parallelRoute = process.env.DECISION_ROUTING_MODE === 'enforce' ||
               (process.env.DECISION_ROUTING_MODE === 'off' && process.env.DECISION_LLM_ENABLED === 'true');
@@ -619,6 +624,7 @@ jobs:
             const loadReviewModelCatalogFromEnv = routingEnabled
               ? (await import('./self-repo/.github/workflows/scripts/review-model-catalog-source.mjs')).loadReviewModelCatalogFromEnv
               : null;
+            hostFailureStage = 'EXECUTION_BINDING_PREPARE';
             const runBinding = routingEnabled ? createRunBindingFromEnv(process.env) : null;
             if (runBinding) {
               const executionBinding = serializeReviewExecutionBinding(runBinding, concurrency);
@@ -711,6 +717,7 @@ jobs:
             let result;
             let workerWorkspaces;
             try {
+              hostFailureStage = 'BATCH_EXECUTION';
               await headGuard.check();
               if (!headGuard.signal.aborted && concurrency > 1 && compiledPlan.batches.length > 0) {
                 const { createReviewWorkerWorkspaces } = await import('./self-repo/.github/workflows/scripts/review-worker-workspaces.mjs');
@@ -937,7 +944,8 @@ jobs:
               try { fs.appendFileSync(process.env.GITHUB_ENV, `HOST_FAILURE_CODE=${safeHostFailureCode(result.message)}\n`); } catch {}
             }
             if (result.status === 'failed') process.exitCode = 1;
-          } catch {
+          } catch (error) {
+            console.error(`OCR_HOST_FAILURE_DIAGNOSTIC stage=${hostFailureStage} reason=${classifyHostInitializationError(error)}`);
             console.error('REVIEW_EXECUTION_FAILED');
             try { fs.writeFileSync('/tmp/ocr-result.json', JSON.stringify(failedResult)); } catch {}
             try { fs.appendFileSync(process.env.GITHUB_OUTPUT, 'HOST_FAILURE_CODE=REVIEW_EXECUTION_FAILED\n'); } catch {}
