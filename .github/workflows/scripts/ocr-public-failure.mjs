@@ -158,9 +158,6 @@ export function safeHostFailureCode(value) {
 
 export function classifyHostInitializationError(error) {
   try {
-    if (error?.name === 'ReferenceError') return 'REFERENCE_ERROR';
-    if (error?.name === 'TypeError') return 'TYPE_ERROR';
-    if (error?.name === 'SyntaxError') return 'SYNTAX_ERROR';
     switch (error?.code) {
       case 'ERR_MODULE_NOT_FOUND':
       case 'ERR_PACKAGE_PATH_NOT_EXPORTED':
@@ -174,8 +171,12 @@ export function classifyHostInitializationError(error) {
       case 'ERR_INVALID_ARG_VALUE':
         return 'INVALID_INPUT';
       default:
-        return 'OTHER';
+        break;
     }
+    if (error?.name === 'ReferenceError') return 'REFERENCE_ERROR';
+    if (error?.name === 'TypeError') return 'TYPE_ERROR';
+    if (error?.name === 'SyntaxError') return 'SYNTAX_ERROR';
+    return 'OTHER';
   } catch {
     return 'OTHER';
   }
