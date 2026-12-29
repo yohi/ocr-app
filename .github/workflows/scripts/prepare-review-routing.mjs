@@ -28,7 +28,7 @@ const ROUTE_KEYS = Object.freeze([
 ]);
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const STRATEGIES = ['fast', 'deep', null];
-const DECISION_STATUSES = ['succeeded', 'unavailable', 'not_requested', 'invalid_response'];
+const DECISION_STATUSES = ['succeeded', 'unavailable', 'not_requested', 'invalid_response', 'disabled', 'deterministic_skip'];
 const ROUTE_SOURCES = ['model_decision', 'deterministic_fallback', 'not_requested'];
 const ROUTE_STATUSES = ['prepared', 'no_reviewable_files', 'degraded', 'blocked'];
 const writtenRoutes = new Set();
@@ -53,7 +53,10 @@ function validateRoute(value) {
   const keys = Reflect.ownKeys(value);
   if (keys.length !== ROUTE_KEYS.length || keys.some(key => typeof key !== 'string' || !ROUTE_KEYS.includes(key) || value[key] === undefined)) routeError();
   if (value.schema_version !== 2 || !['off', 'shadow', 'enforce'].includes(value.effective_mode)
-      || typeof value.decision_llm_enabled !== 'boolean' || (value.effective_mode === 'off' && !value.decision_llm_enabled) || !ROUTE_STATUSES.includes(value.status) ||
+       || typeof value.decision_llm_enabled !== 'boolean' ||
+       (value.effective_mode === 'off' && !value.decision_llm_enabled
+         && !['disabled', 'deterministic_skip'].includes(value.decision_status)
+         && !(value.reviewable_file_count === 0 && value.decision_status === 'not_requested')) || !ROUTE_STATUSES.includes(value.status) ||
       typeof value.workflow_run_id !== 'string' || !/^[1-9][0-9]{0,31}$/.test(value.workflow_run_id) || !Number.isSafeInteger(value.run_attempt) || value.run_attempt < 1 ||
       typeof value.head_sha !== 'string' || !/^[a-f0-9]{40}$/.test(value.head_sha) ||
       !Number.isSafeInteger(value.reviewable_file_count) || value.reviewable_file_count < 0 ||
@@ -65,12 +68,16 @@ function validateRoute(value) {
       (value.reviewable_file_count === 0 && (value.decision_proposal !== null || value.risk_floor !== null || value.strategy_ceiling !== null)) ||
       (value.decision_status === 'succeeded') !== (value.decision_proposal !== null) ||
       (value.strategy_ceiling === 'fast' && (value.proposed_strategy === 'deep' || value.selected_strategy === 'deep')) ||
-      (value.risk_floor === 'deep' &&
-         (value.proposed_strategy !== 'deep' || value.selected_strategy === 'fast'))) routeError();
+       (value.risk_floor === 'deep' &&
+          (value.proposed_strategy !== 'deep' || value.selected_strategy === 'fast'))) routeError();
+  if ((value.decision_status === 'disabled' && value.decision_llm_enabled)
+      || (value.decision_status === 'deterministic_skip' && !value.decision_llm_enabled)
+      || (['disabled', 'deterministic_skip'].includes(value.decision_status)
+        && value.reviewable_file_count === 0)) routeError();
   modelId(value.selected_model_id, true);
   if (!Array.isArray(value.fallback_models) || value.fallback_models.length > 16 || new Set(value.fallback_models).size !== value.fallback_models.length) routeError();
   for (const fallback of value.fallback_models) modelId(fallback);
-  if (value.effective_mode === 'off') {
+  if (value.effective_mode === 'off' && value.decision_llm_enabled) {
     modelId(value.terminal_model_id);
     if (isCredentialShapedModelId(value.terminal_model_id)) routeError();
   } else if (value.terminal_model_id !== null) routeError();
@@ -175,12 +182,15 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   trustedInputs = {}, now = () => new Date().toISOString(), readEvidence, readCliIdentity, fetchRepoIdentity, execGit = execFileSync,
   fetchCurrentAuthorization = fetchCurrentRoutingAuthorization, listTrackedPaths }) {
   const decisionLlmEnabled = env?.DECISION_LLM_ENABLED === 'true';
+  const reviewModelRoutingEnabled = env?.REVIEW_MODEL_ROUTING_ENABLED === 'true';
   const globalOptIn = env?.DECISION_ROUTING_MODE === 'off' && decisionLlmEnabled;
-  if (env?.DECISION_ROUTING_MODE === 'off' && !decisionLlmEnabled) return { route: null, decisionRecord: null, egressStatus: 'not_checked' };
+  const offModeRoutingEnabled = env?.DECISION_ROUTING_MODE === 'off' && (decisionLlmEnabled || reviewModelRoutingEnabled);
+  if (env?.DECISION_ROUTING_MODE === 'off' && !offModeRoutingEnabled) return { route: null, decisionRecord: null, egressStatus: 'not_checked' };
   const binding = runBinding ?? createRunBindingFromEnv(env);
   assertRunBindingValid(binding);
-  if ((!globalOptIn && !['shadow', 'enforce'].includes(binding.mode)) || env?.DECISION_ROUTING_MODE !== binding.mode
-    || (binding.decisionLlmEnabled ?? false) !== decisionLlmEnabled) throw new Error('RUN_BINDING_MISMATCH');
+  if ((!offModeRoutingEnabled && !['shadow', 'enforce'].includes(binding.mode)) || env?.DECISION_ROUTING_MODE !== binding.mode
+    || (binding.decisionLlmEnabled ?? false) !== decisionLlmEnabled
+    || (binding.reviewModelRoutingEnabled ?? false) !== reviewModelRoutingEnabled) throw new Error('RUN_BINDING_MISMATCH');
   if (typeof env.TARGET_REPO !== 'string' || !env.TARGET_REPO || typeof env.GITHUB_TOKEN !== 'string' || !env.GITHUB_TOKEN) activationDenied();
   const centralToken = env.CENTRAL_GITHUB_TOKEN || env.GITHUB_TOKEN;
   const repoFullName = env.TARGET_REPO;
@@ -262,7 +272,7 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   const policy = inputs.egressPolicy;
   const catalog = inputs.catalog;
   const checkedAt = now();
-  const startup = globalOptIn ? { authorized: true, reason: 'GLOBAL_FLAG', approvalRefs: [] }
+  const startup = offModeRoutingEnabled ? { authorized: true, reason: 'GLOBAL_FLAG', approvalRefs: [] }
     : evaluateRoutingStartup({ mode: binding.mode,
       repoIdentity: { repo_id: repoIdentity.id, full_name: repoIdentity.full_name }, registry: inputs.registry,
       operationalDossiers: inputs.operationalDossiers, policySha256: inputs.policySha256,
@@ -273,14 +283,19 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   const preview = JSON.parse(fileSystem.readFileSync(env.OCR_PREVIEW_PATH, 'utf8'));
   const features = classifyPRRisk(await extractPRFeatures({ cwd: env.TARGET_REPO_PATH || 'target-repo', baseRef: env.BASE_REF, headSha: binding.headSha, preview, ...(runGit ? { runGit } : {}) }),
     riskPolicy, { repository: repoIdentity.full_name });
-  const grant = await authorizeDecisionEgress({ targetRepo: env.TARGET_REPO, headSha: binding.headSha, checkoutIdentity,
-    runBinding: binding, installationToken: env.GITHUB_TOKEN, policy, fetchImpl,
-    decisionLlmEnabled, routingMode: binding.mode });
-  let egressStatus = grant.allowed ? 'allowed' : 'denied';
-  let decision = { status: 'not_requested', latencyMs: null, cost: null };
+  const deterministicDecisionSkip = features.reviewable_file_count > 0 && decisionLlmEnabled
+    && !features.features_incomplete
+    && features.risk_floor === (features.strategy_ceiling ?? features.risk_floor);
+  const grant = decisionLlmEnabled && !deterministicDecisionSkip
+    ? await authorizeDecisionEgress({ targetRepo: env.TARGET_REPO, headSha: binding.headSha, checkoutIdentity,
+      runBinding: binding, installationToken: env.GITHUB_TOKEN, policy, fetchImpl,
+      decisionLlmEnabled, routingMode: binding.mode })
+    : { allowed: false, approval_ref: null };
+  let egressStatus = grant.allowed ? 'allowed' : decisionLlmEnabled && !deterministicDecisionSkip ? 'denied' : 'not_checked';
+  let decision = { status: decisionLlmEnabled ? 'not_requested' : 'disabled', latencyMs: null, cost: null };
   let verifiedBundle = null;
   let cliIdentity = null;
-  const needsModel = (binding.mode === 'enforce' || globalOptIn) && features.reviewable_file_count > 0;
+  const needsModel = (binding.mode === 'enforce' || offModeRoutingEnabled) && features.reviewable_file_count > 0;
   // Shadow resolves no model, but it is where a catalog is observed before activation.
   if (features.reviewable_file_count > 0) reportCatalogAlignment(catalog);
   if (binding.mode === 'enforce' && features.reviewable_file_count > 0) {
@@ -297,17 +312,18 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   }
   let freshStartup = startup;
   let latestAuthorization = { registry: inputs.registry, operationalDossiers: inputs.operationalDossiers };
-  if (features.reviewable_file_count > 0 && !features.features_incomplete && grant.allowed) {
+  if (features.reviewable_file_count > 0 && !features.features_incomplete
+      && (grant.allowed || offModeRoutingEnabled || ['shadow', 'enforce'].includes(binding.mode))) {
     latestAuthorization = await (inputs.fetchCurrentAuthorization ?? fetchCurrentAuthorization)({ ...authorityParams, now: now() });
     if (!latestAuthorization?.registry) activationDenied('AUTHORITY_REFRESH_LOAD');
-    freshStartup = globalOptIn ? { authorized: true, reason: 'GLOBAL_FLAG', approvalRefs: [] }
+    freshStartup = offModeRoutingEnabled ? { authorized: true, reason: 'GLOBAL_FLAG', approvalRefs: [] }
       : evaluateRoutingStartup({ mode: binding.mode,
         repoIdentity: { repo_id: repoIdentity.id, full_name: repoIdentity.full_name }, registry: latestAuthorization.registry,
         operationalDossiers: latestAuthorization.operationalDossiers, policySha256: inputs.policySha256,
         catalogSha256: inputs.catalogSha256, sourceManifestSha256: inputs.sourceManifestSha256, now: now() });
     if (!freshStartup.authorized) activationDenied();
   }
-  if (globalOptIn && needsModel) {
+  if (offModeRoutingEnabled && needsModel) {
     cliIdentity = await (readCliIdentity ?? inputs.readCliIdentity)();
     // A stale certification must not disable advisory classification in off mode.
     // Still fail closed if the pinned CLI binary or catalog model allowlist differs.
@@ -319,11 +335,20 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
       revokedRefs: latestAuthorization.registry.revoked_refs,
       readEvidence: readEvidence ?? inputs.readEvidence } };
   }
-  if (decisionLlmEnabled && features.reviewable_file_count > 0 && !features.features_incomplete && grant.allowed) {
-    decision = await requestReviewDecision({ decisionState: buildDecisionState(features), grant, expectedBinding: binding, apiKey: env.OPENROUTER_API_KEY, apiUrl: env.DECISION_LLM_API_URL, modelId: env.DECISION_LLM_MODEL_ID, fetchImpl, timeoutMs: 5000 });
-    console.info(formatDecisionDiagnostic(decision));
+  if (features.reviewable_file_count > 0 && decisionLlmEnabled && !features.features_incomplete) {
+    // The decision only proposes strategy. The local resolver sets the ceiling
+    // to the risk floor, so its recommendation cannot change model, fallback,
+    // scope, or any other execution decision.
+    const deterministicStrategyCeiling = features.strategy_ceiling ?? features.risk_floor;
+    if (features.risk_floor === deterministicStrategyCeiling) {
+      decision = { status: 'deterministic_skip', latencyMs: null, cost: null };
+    } else if (grant.allowed) {
+      decision = await requestReviewDecision({ decisionState: buildDecisionState(features), grant, expectedBinding: binding, apiKey: env.OPENROUTER_API_KEY, apiUrl: env.DECISION_LLM_API_URL, modelId: env.DECISION_LLM_MODEL_ID, fetchImpl, timeoutMs: 5000 });
+      console.info(formatDecisionDiagnostic(decision));
+    }
   }
-  const resolved = selectReviewRoute({ mode: binding.mode, decisionLlmEnabled, features, decision,
+  if (!decisionLlmEnabled && features.reviewable_file_count > 0) decision = { status: 'disabled', latencyMs: null, cost: null };
+  const resolved = selectReviewRoute({ mode: binding.mode, decisionLlmEnabled, reviewModelRoutingEnabled, features, decision,
     certifiedCatalog: needsModel ? verifiedBundle : catalog,
     runBinding: binding });
   const normalizedDecisionStatus = resolved.decisionStatus === 'egress_denied' ? 'unavailable' : resolved.decisionStatus;
@@ -335,7 +360,8 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
     : globalOptIn ? env.OCR_LLM_MODEL : null;
   const routeResult = {
     ...resolved,
-    status: features.reviewable_file_count === 0 ? 'no_reviewable_files' : normalizedDecisionStatus === 'succeeded' ? 'prepared' : 'degraded',
+    status: features.reviewable_file_count === 0 ? 'no_reviewable_files'
+      : ['succeeded', 'disabled', 'deterministic_skip'].includes(normalizedDecisionStatus) ? 'prepared' : 'degraded',
     decisionStatus: normalizedDecisionStatus,
     reviewableCount: features.reviewable_file_count,
     selectedModelId: resolved.selectedReviewModel,
@@ -345,7 +371,7 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   {
     writeRoutingExecutionContext({ runTemp: env.RUNNER_TEMP, fileSystem, context: {
       schema_version: '1', binding: { workflowRunId: binding.workflowRunId, runAttempt: binding.runAttempt,
-        headSha: binding.headSha, mode: binding.mode, decisionLlmEnabled },
+         headSha: binding.headSha, mode: binding.mode, decisionLlmEnabled, reviewModelRoutingEnabled },
       repo_identity: { repoId: repoIdentity.id, fullName: repoIdentity.full_name, headSha: binding.headSha },
       authorization: { policy_sha256: inputs.policySha256.slice(7), catalog_sha256: inputs.catalogSha256.slice(7),
         source_manifest_sha256: inputs.sourceManifestSha256.slice(7), approval_refs: freshStartup.approvalRefs },
@@ -354,11 +380,11 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
       cli_binary_sha256: needsModel ? cliIdentity.binarySha256 : null,
     } });
     const expectedBinding = { workflowRunId: binding.workflowRunId, runAttempt: binding.runAttempt, headSha: binding.headSha,
-      mode: binding.mode, decisionLlmEnabled };
+       mode: binding.mode, decisionLlmEnabled, reviewModelRoutingEnabled };
     const sealedContext = readRoutingExecutionContext({ runTemp: env.RUNNER_TEMP, expectedBinding, fileSystem });
     revalidateRoutingExecutionContext({ context: sealedContext, expectedBinding,
       trustedInputs: { ...inputs, registry: latestAuthorization.registry, operationalDossiers: latestAuthorization.operationalDossiers,
-        catalog, needsModel, ...(globalOptIn ? { certificationRepoIdentity: { repo_id: centralIdentity.id, full_name: centralIdentity.full_name } } : {}),
+         catalog, needsModel, ...(offModeRoutingEnabled ? { certificationRepoIdentity: { repo_id: centralIdentity.id, full_name: centralIdentity.full_name } } : {}),
         readEvidence: readEvidence ?? inputs.readEvidence },
       repoIdentity: { repo_id: repoIdentity.id, full_name: repoIdentity.full_name }, now: now(),
       cliBinarySha256: needsModel ? cliIdentity.binarySha256 : null });

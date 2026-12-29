@@ -8,7 +8,7 @@ const MAX_BYTES = 64 * 1024;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const NON_ACTIVE_CERTIFICATION_STATUSES = new Set(['pending', 'suspended', 'revoked']);
 const MODES = new Set(['off', 'shadow', 'enforce']);
-const DECISION_STATUSES = new Set(['succeeded', 'unavailable', 'not_requested', 'invalid_response']);
+const DECISION_STATUSES = new Set(['succeeded', 'unavailable', 'not_requested', 'invalid_response', 'disabled', 'deterministic_skip']);
 const EGRESS_STATUSES = new Set(['allowed', 'denied', 'not_checked']);
 const ROUTE_SOURCES = new Set(['model_decision', 'deterministic_fallback', 'not_requested']);
 const STRATEGIES = new Set(['fast', 'deep']);
@@ -61,7 +61,7 @@ function readValidatedRecord(runTemp, filename, binding, validate) {
 }
 
 export function formatModelSummary({
-  mode, enabled, configuredDecisionModel, configuredReviewModel,
+  mode, enabled, reviewModelRoutingEnabled = 'false', configuredDecisionModel, configuredReviewModel,
   decision = null, selectedRoute = null, audit = null, reviewModelCatalog = null,
 } = {}) {
   const trustedReviewModelIds = loadTrustedReviewModelIds(reviewModelCatalog);
@@ -72,6 +72,8 @@ export function formatModelSummary({
   } else if (enabled === 'false') {
     decisionSetting = '無効';
   }
+  const routingSetting = reviewModelRoutingEnabled === 'true' ? '有効'
+    : reviewModelRoutingEnabled === 'false' ? '無効' : UNKNOWN;
   const chosen = model(selectedRoute?.selected_model_id ?? audit?.selected_review_model ?? null, trustedReviewModelIds);
   const terminal = selectedRoute?.terminal_model_id;
   const auditedTerminal = mode === 'off' && decisionEnabled && audit?.effective_mode === 'off' &&
@@ -116,6 +118,7 @@ export function formatModelSummary({
     ['判断結果', status],
     ['判断API送信状態', egress],
     ['ルーティングモード', enumValue(mode, MODES)],
+    ['動的モデルRouting', routingSetting],
     ['レビュー既定モデル（設定）', model(configuredReviewModel, trustedReviewModelIds)],
     ['判断LLMの提案', decisionProposal],
     ['ポリシー適用後の提案戦略', proposedStrategy],
@@ -147,7 +150,8 @@ export function formatModelSummary({
 export async function renderModelSummary({ env = process.env } = {}) {
   let reviewModelCatalog = null;
   const routingEnabled = (env.DECISION_ROUTING_MODE || 'off') !== 'off'
-    || env.DECISION_LLM_ENABLED === 'true';
+    || env.DECISION_LLM_ENABLED === 'true'
+    || env.REVIEW_MODEL_ROUTING_ENABLED === 'true';
   try {
     if (routingEnabled) {
       const { loadReviewModelCatalogFromEnv } = await import('./review-model-catalog-source.mjs');
@@ -173,6 +177,7 @@ export async function renderModelSummary({ env = process.env } = {}) {
   return formatModelSummary({
     mode: env.DECISION_ROUTING_MODE,
     enabled: env.DECISION_LLM_ENABLED,
+    reviewModelRoutingEnabled: env.REVIEW_MODEL_ROUTING_ENABLED || 'false',
     configuredDecisionModel: env.DECISION_LLM_MODEL_ID,
     configuredReviewModel: env.OCR_LLM_MODEL || 'gemini-3.8-flash-medium',
     reviewModelCatalog,

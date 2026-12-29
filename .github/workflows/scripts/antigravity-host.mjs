@@ -263,9 +263,11 @@ function cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, modelId) {
 
 async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, model, onProgress,
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
+  reviewModelRoutingEnabled = false,
   authorizeBeforeSpawn, authorizePhaseAAttempt = denyPhaseAAttempt, phaseAAttempt,
   onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate, reviewAbortSignal, childEnvironment }) {
-  const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
+  const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off'
+    && (decisionLlmEnabled === true || reviewModelRoutingEnabled === true));
   if (phaseAAttempt !== undefined) {
     if (mode !== REVIEW_MODE || !matchesPhaseAAttempt(phaseAAttempt, prompt)
       || typeof authorizePhaseAAttempt !== 'function') {
@@ -606,11 +608,13 @@ async function runMode({
   phaseAAttempt,
   onPhaseAAttemptReceipt,
   decisionLlmEnabled = false,
+  reviewModelRoutingEnabled = false,
   quotaPoolState,
   reviewAbortSignal,
   childEnvironment,
 }) {
-  const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off' && decisionLlmEnabled === true);
+  const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off'
+    && (decisionLlmEnabled === true || reviewModelRoutingEnabled === true));
   const auditId = typeof runAttemptId === 'string' && /^[a-f0-9]{32}$/i.test(runAttemptId)
     ? runAttemptId
     : randomBytes(16).toString('hex');
@@ -940,6 +944,7 @@ async function runMode({
           env,
           routingMode,
           decisionLlmEnabled,
+          reviewModelRoutingEnabled,
           authorizeBeforeSpawn,
           authorizePhaseAAttempt,
           phaseAAttempt,

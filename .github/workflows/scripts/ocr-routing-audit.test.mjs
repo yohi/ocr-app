@@ -258,6 +258,16 @@ test('attempt recorder binds generated IDs and enforces attempts.ndjson mode', (
   } finally { rmSync(runTemp, { recursive: true, force: true }); }
 });
 
+test('attempt recorder treats separately activated off-mode routing as an applied route', () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-audit-routing-flag-'));
+  try {
+    const recorder = createAttemptRecorder({ runTemp, mode: 'off', decisionLlmEnabled: false,
+      reviewModelRoutingEnabled: true, catalog: certifiedRealCatalog, runAttempt: 1 });
+    assert.equal(recorder.health(), 'available');
+    recorder.seal();
+  } finally { rmSync(runTemp, { recursive: true, force: true }); }
+});
+
 test('off-mode decision LLM opt-in records enforced certified-model attempts', () => {
   const runTemp = mkdtempSync(join(tmpdir(), 'ocr-audit-off-opt-in-'));
   try {
@@ -632,6 +642,29 @@ test('selection LLM attempt requires allowed egress and an actual provider reque
   for (const [overrides, expected] of cases) {
     assert.equal(createRoutingLogSummary(summaryAudit(overrides)).selection_llm_attempted, expected);
   }
+});
+
+test('audit distinguishes disabled and deterministic skip from an empty review scope without claiming a provider request', async () => {
+  const { createRoutingLogSummary } = await import('./ocr-routing-audit.mjs');
+  for (const status of ['disabled', 'deterministic_skip']) {
+    const summary = createRoutingLogSummary(summaryAudit({
+      decision_status: status,
+      decision_llm_enabled: status === 'deterministic_skip',
+      egress_status: 'not_checked',
+      latency_ms: null,
+      decision_api_cost: null,
+    }));
+    assert.equal(summary.selection_llm_status, status);
+    assert.equal(summary.selection_llm_attempted, false);
+    assert.equal(summary.selection_llm_succeeded, false);
+  }
+
+  const empty = createRoutingLogSummary(summaryAudit({
+    decision_status: 'not_requested',
+    egress_status: 'not_checked',
+    latency_ms: null,
+  }));
+  assert.equal(empty.selection_llm_status, 'not_requested');
 });
 
 test('routing log summary distinguishes attempted selection from actual review execution', async () => {

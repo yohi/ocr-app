@@ -419,6 +419,10 @@ OCR Engineは変更差分をバッチに分割し、各バッチを逐次レビ�
 
 判断特化LLMはレビューを実行するLLMとは別に、PRメタデータからレビュー戦略を選択します。
 `DECISION_LLM_ENABLED=true` で有効化されます。
+動的なレビュー候補選択は独立して `REVIEW_MODEL_ROUTING_ENABLED=true` で有効化できます。
+未設定時は `false` となり、従来どおり `DECISION_LLM_ENABLED=true` が off モードでのRouting起動条件です。
+新フラグだけを有効にした場合、Decision LLM APIは呼び出さず決定論的なRoutingを行います。
+旧動作へ戻すには `REVIEW_MODEL_ROUTING_ENABLED=false`（またはVariableを削除）にします。
 
 | 名前 | 種別 | 説明 |
 | --- | --- | --- |

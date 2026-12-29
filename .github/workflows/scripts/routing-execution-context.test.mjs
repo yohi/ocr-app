@@ -84,6 +84,27 @@ test('off-mode opt-in context revalidates without a target activation', () => {
   assert.equal(result.certifiedBundle, null);
 });
 
+test('seals independent off-mode routing activation with Decision LLM disabled', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'routing-context-deterministic-'));
+  const deterministicBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const deterministicContext = { ...context, binding: deterministicBinding,
+    authorization: { ...context.authorization, approval_refs: [] }, cli_inventory_sha256: null, cli_binary_sha256: null };
+  const trustedInputs = { needsModel: false, policySha256: `sha256:${hash}`, catalogSha256: `sha256:${hash}`,
+    sourceManifestSha256: `sha256:${hash}`, registry: { schema_version: '1', approvals: [], activations: [], revoked_refs: [] },
+    operationalDossiers: {} };
+  try {
+    writeRoutingExecutionContext({ runTemp: dir, context: deterministicContext });
+    const read = readRoutingExecutionContext({ runTemp: dir, expectedBinding: deterministicBinding });
+    assert.equal(read.binding.reviewModelRoutingEnabled, true);
+    const result = revalidateRoutingExecutionContext({ context: read, expectedBinding: deterministicBinding, trustedInputs,
+      repoIdentity: { repo_id: 10, full_name: 'org/repo' }, now, cliBinarySha256: null });
+    assert.equal(result.startupAuthorization.reason, 'GLOBAL_FLAG');
+    assert.throws(() => readRoutingExecutionContext({ runTemp: dir,
+      expectedBinding: { ...deterministicBinding, reviewModelRoutingEnabled: false } }),
+    { code: 'ROUTING_EXECUTION_CONTEXT_INVALID' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('rejects malformed, linked, oversized and run-mismatched context before consumer activity', () => {
   const dir = mkdtempSync(join(tmpdir(), 'routing-context-'));
   const path = join(dir, 'ocr-routing-execution-context.json');

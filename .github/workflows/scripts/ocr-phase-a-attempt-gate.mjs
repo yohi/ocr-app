@@ -29,6 +29,7 @@ export async function authorizePhaseAAttempt(candidate, {
   requestedMode,
   routeMode,
   decisionLlmEnabled,
+  reviewModelRoutingEnabled = false,
   expectedBinding,
   repoIdentity,
   snapshots,
@@ -38,13 +39,15 @@ export async function authorizePhaseAAttempt(candidate, {
   authorizedTerminalModel,
   authorizeBeforeSpawn,
 } = {}) {
-  const globalOptIn = routeMode === 'off' && decisionLlmEnabled === true &&
-    expectedBinding?.decisionLlmEnabled === true;
-  const allowedRoute = routeMode === 'enforce' || globalOptIn;
+  const offModeRouting = routeMode === 'off'
+    && (decisionLlmEnabled === true || reviewModelRoutingEnabled === true)
+    && expectedBinding?.decisionLlmEnabled === decisionLlmEnabled
+    && (expectedBinding?.reviewModelRoutingEnabled ?? false) === reviewModelRoutingEnabled;
+  const allowedRoute = routeMode === 'enforce' || offModeRouting;
   const allowedModels = [route?.selected_model_id, ...(route?.fallback_models ?? [])];
   // The terminal candidate comes only from runRoutingReview after its existing
   // terminal approval/probe path. A terminal field in the route alone is insufficient.
-  if (globalOptIn && typeof authorizedTerminalModel === 'string' &&
+  if (decisionLlmEnabled && routeMode === 'off' && typeof authorizedTerminalModel === 'string' &&
       authorizedTerminalModel === route?.terminal_model_id) {
     allowedModels.push(authorizedTerminalModel);
   }

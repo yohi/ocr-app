@@ -127,12 +127,13 @@ test('host creates one run-scoped quota pool state and forwards bounded diagnost
 
 test('off mode retains legacy Host and skips routing steps', () => {
   assert.match(workflow, /DECISION_ROUTING_MODE/);
+  assert.match(workflow, /REVIEW_MODEL_ROUTING_ENABLED: \$\{\{\s*vars\.REVIEW_MODEL_ROUTING_ENABLED \|\| 'false'\s*\}\}/);
   assert.match(step('Run Antigravity review host'), /runRoutingReview/);
   assert.match(step('Run Antigravity review host'), /runRoutingReview\(\{/);
   assert.match(step('Run Antigravity review host'), /env: process\.env/);
   assert.match(step('Run Antigravity review host'), /runHost: options => runHost/);
   assert.match(step('Run Antigravity review host'), /DECISION_ROUTING_MODE == 'off'/);
-  assert.match(step('Prepare dynamic routing'), /env\.DECISION_ROUTING_MODE == 'shadow'.*env\.DECISION_ROUTING_MODE == 'enforce'/);
+  assert.match(step('Prepare dynamic routing'), /env\.REVIEW_MODEL_ROUTING_ENABLED == 'true'/);
   const host = step('Run Antigravity review host');
   assert.match(host, /routingEnabled \? createRunBindingFromEnv/);
   assert.match(host, /loadReviewModelCatalogForDiagnosticsFromEnv/);
@@ -196,7 +197,7 @@ test('workflow compiles only the Phase A helper projection and binds each eviden
   assert.match(host, /routingAuthorized:\s*process\.env\.ROUTING_START_AUTHORIZED === 'true'/);
   assert.match(host, /decisionLlmEnabled,/);
   assert.match(host, /routingPrepared:\s*process\.env\.ROUTING_PREPARE_SUCCEEDED === 'true'/);
-  assert.match(condition('Run Antigravity review host'), /env\.DECISION_ROUTING_MODE == 'off' && env\.DECISION_LLM_ENABLED == 'true' && steps\.prepare-routing\.outcome == 'success'/);
+  assert.match(condition('Run Antigravity review host'), /env\.DECISION_ROUTING_MODE == 'off' && \(env\.DECISION_LLM_ENABLED == 'true' \|\| env\.REVIEW_MODEL_ROUTING_ENABLED == 'true'\) && steps\.prepare-routing\.outcome == 'success'/);
   assert.match(host, /ROUTING_PREPARE_SUCCEEDED:.*steps\.prepare-routing\.outcome == 'success'/);
   // The shared host-preparation entrypoint owns compilation and validation;
   // its exact evidence array continues into batch execution.
@@ -344,8 +345,8 @@ test('independent terminal proof requires an explicitly configured owner model a
 
 test('global-opt-in finalization skips terminal proof loading when no model was needed', () => {
   const finalizer = step('Finalize routing audit');
-  assert.match(finalizer, /needsModel:\s*\(runBinding\.mode === 'enforce' \|\| globalOptIn\) && decision\.reviewable_file_count > 0/);
-  assert.match(finalizer, /if\s*\(globalOptIn && trustedInputs\.needsModel\)\s*\{/);
+  assert.match(finalizer, /needsModel:\s*\(runBinding\.mode === 'enforce' \|\| offModeRouting\) && decision\.reviewable_file_count > 0/);
+  assert.match(finalizer, /if\s*\(runBinding\.mode === 'off' && runBinding\.decisionLlmEnabled && trustedInputs\.needsModel\)/);
 });
 
 test('enforce routing gate revalidates context and startup authorization before eligibility', () => {

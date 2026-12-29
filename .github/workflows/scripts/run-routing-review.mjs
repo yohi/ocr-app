@@ -60,8 +60,10 @@ export async function runRoutingReview({
 }) {
   const mode = env?.DECISION_ROUTING_MODE ?? 'off';
   const decisionLlmEnabled = env?.DECISION_LLM_ENABLED === 'true';
+  const reviewModelRoutingEnabled = env?.REVIEW_MODEL_ROUTING_ENABLED === 'true';
   const globalOptIn = mode === 'off' && decisionLlmEnabled && hostOptions.mode !== 'thread';
-  const appliedRoute = mode === 'enforce' || globalOptIn;
+  const offModeRoute = mode === 'off' && (decisionLlmEnabled || reviewModelRoutingEnabled) && hostOptions.mode !== 'thread';
+  const appliedRoute = mode === 'enforce' || offModeRoute;
   const host = hostOptions.mode === 'thread' ? runThreadHost : runHost;
   if (phaseAAttempt !== undefined && hostOptions.mode === 'thread') {
     return failedResult('thread', 'PHASE_A_REVIEW_MODE_INVALID');
@@ -75,13 +77,15 @@ export async function runRoutingReview({
       ? { phaseAAttempt, onPhaseAAttemptReceipt }
       : {}),
   };
-  if (mode === 'off' && !globalOptIn) return host(legacy);
+  if (mode === 'off' && !offModeRoute) return host(legacy);
 
   try {
     const { capResolvedModels, resolvePinnedModels, resolveCertifiedModels, isPinnedTerminalModelApproved } =
       await import('./validate-review-model-catalog.mjs');
-    if (globalOptIn && (expectedBinding?.mode !== 'off' || expectedBinding.decisionLlmEnabled !== true)) denied('RUN_BINDING_MISMATCH');
-    if (!globalOptIn && !['shadow', 'enforce'].includes(mode)) denied('ROUTING_EXECUTION_CONTEXT_INVALID');
+    if (offModeRoute && (expectedBinding?.mode !== 'off'
+      || expectedBinding.decisionLlmEnabled !== decisionLlmEnabled
+      || (expectedBinding.reviewModelRoutingEnabled ?? false) !== reviewModelRoutingEnabled)) denied('RUN_BINDING_MISMATCH');
+    if (!offModeRoute && !['shadow', 'enforce'].includes(mode)) denied('ROUTING_EXECUTION_CONTEXT_INVALID');
     const authorization = await fetchCurrentAuthorization({ ...authorityParams, now: now() });
     if (!authorization?.registry) denied('ROUTING_ACTIVATION_DENIED');
     const freshInputs = {
@@ -97,7 +101,7 @@ export async function runRoutingReview({
       operationalDossiers: authorization.operationalDossiers,
       certificationRepoIdentity: trustedInputs?.certificationRepoIdentity,
     };
-    const startupAuthorization = globalOptIn ? { authorized: true, reason: 'GLOBAL_FLAG', approvalRefs: [] }
+    const startupAuthorization = offModeRoute ? { authorized: true, reason: 'GLOBAL_FLAG', approvalRefs: [] }
       : evaluateStartup({
         mode,
         repoIdentity,
@@ -121,15 +125,15 @@ export async function runRoutingReview({
       const models = freshInputs.catalog?.models?.filter(model => available.has(model.model_id)) ?? [];
       const resolveEvidence = { verifiedCertificationRefs: evidence?.certification_refs ?? evidence?.verifiedCertificationRefs,
         cliAvailableModels: [...available],
-        ...(globalOptIn ? { index: evidence?.index, revokedRefs: evidence?.revokedRefs,
+        ...(offModeRoute ? { index: evidence?.index, revokedRefs: evidence?.revokedRefs,
           inventorySha256: evidence?.inventorySha256, cliBinarySha256: evidence?.cliBinarySha256,
           readEvidence: evidence?.readEvidence } : {}) };
       return { models, resolveEvidence };
     };
     const verifyCertifiedRoute = async (checked, attemptedModel = null) => {
       const { models, resolveEvidence } = getCertifiedRouteEvidence(checked);
-      const resolver = resolveModels ?? (globalOptIn ? resolvePinnedModels : resolveCertifiedModels);
-      const resolved = resolver(globalOptIn ? freshInputs.catalog : { ...freshInputs.catalog, models }, route.selected_strategy, resolveEvidence);
+      const resolver = resolveModels ?? (offModeRoute ? resolvePinnedModels : resolveCertifiedModels);
+      const resolved = resolver(offModeRoute ? freshInputs.catalog : { ...freshInputs.catalog, models }, route.selected_strategy, resolveEvidence);
       if (route.strategy_ceiling !== undefined && !Object.hasOwn(STRATEGY_RANK, route.strategy_ceiling)) {
         denied('ROUTING_ACTIVATION_DENIED');
       }
@@ -139,7 +143,7 @@ export async function runRoutingReview({
       } catch { denied('ROUTING_ACTIVATION_DENIED'); }
       if (canonical.primaryModelId !== route.selected_model_id
         || canonical.allowedFallbackModels.join('\0') !== route.fallback_models.join('\0')) denied('ROUTING_ACTIVATION_DENIED');
-      if (globalOptIn && attemptedModel != null && attemptedModel !== route.selected_model_id &&
+      if (offModeRoute && attemptedModel != null && attemptedModel !== route.selected_model_id &&
           !route.fallback_models.includes(attemptedModel) && attemptedModel !== terminalDefault) denied('ROUTING_ACTIVATION_DENIED');
       if (globalOptIn && attemptedModel != null && attemptedModel === terminalDefault) {
         const terminalEntry = freshInputs.catalog?.models?.find(entry => entry.model_id === terminalDefault);
@@ -162,7 +166,7 @@ export async function runRoutingReview({
       try {
         const current = await fetchCurrentAuthorization({ ...authorityParams, now: now() });
         if (!current?.registry) return false;
-        if (globalOptIn) {
+        if (offModeRoute) {
           const currentCli = await readInstalledCliIdentity({ env, targetRoot: env.TARGET_REPO_PATH });
           if (!currentCli || typeof currentCli.binarySha256 !== 'string' || !/^[0-9a-f]{64}$/.test(currentCli.binarySha256)
             || currentCli.resolvedPath !== cliIdentity?.resolvedPath || currentCli.binarySha256 !== cliIdentity?.binarySha256) return false;
@@ -194,6 +198,7 @@ export async function runRoutingReview({
           requestedMode: resolvePhaseAMode(env?.OCR_CODEGRAPH_PHASE_A_MODE).mode,
           routeMode: mode,
           decisionLlmEnabled,
+          reviewModelRoutingEnabled,
           expectedBinding,
           repoIdentity,
           snapshots: phaseAAttempt.snapshots,
@@ -292,7 +297,8 @@ export async function runRoutingReview({
     if (createRecorder) {
       try {
         recorder = await createRecorder({ context: sealed, writeResult, writeOutput,
-          catalog: certification ?? trustedInputs?.catalog, mode, decisionLlmEnabled, independentTerminal });
+          catalog: certification ?? trustedInputs?.catalog, mode, decisionLlmEnabled,
+          reviewModelRoutingEnabled, independentTerminal });
       } catch (error) {
         if (appliedRoute) throw error;
       }
@@ -313,6 +319,7 @@ export async function runRoutingReview({
     return runAuthorizedHost({ ...legacy,
       routingMode: mode,
       decisionLlmEnabled,
+      reviewModelRoutingEnabled,
       ...(appliedRoute && route.reviewable_file_count > 0 ? {
         model: route.selected_model_id,
         fallbackModels: [...route.fallback_models],

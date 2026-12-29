@@ -281,7 +281,7 @@ test('routing preparation fails closed when catalog Variables are missing', asyn
   }
 });
 
-// Runs one off+Decision preparation. Only the Decision API response differs between callers.
+// Runs one off+Decision preparation to verify that the deterministic ceiling skips the provider.
 async function withGlobalOptInPreparation(decisionResponse, verify) {
   const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-global-opt-in-'));
   const fixture = certificationFixture();
@@ -315,7 +315,7 @@ async function withGlobalOptInPreparation(decisionResponse, verify) {
       runGit: runGitFixture(sha, oldSha, targetRepo),
     });
 
-    assert.equal(decisionPosts, 1);
+    assert.equal(decisionPosts, 0);
     assert.equal(result.route.effective_mode, 'off');
     assert.equal(result.route.selected_model_id, 'certified-primary');
     assert.equal(result.route.terminal_model_id, 'gemini-3.8-flash-medium');
@@ -327,7 +327,75 @@ async function withGlobalOptInPreparation(decisionResponse, verify) {
   }
 }
 
-test('off mode with the global flag uses pinned allowlisted models despite expired approvals', async () => {
+test('explicit routing activation without Decision LLM selects the pinned model and makes no Decision API request', async () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-decision-disabled-'));
+  const fixture = certificationFixture();
+  const targetRepo = 'justice/repo';
+  let decisionPosts = 0;
+  const environment = { ...env('off'), REVIEW_MODEL_ROUTING_ENABLED: 'true', DECISION_LLM_ENABLED: 'false',
+    RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: targetRepo,
+    GITHUB_TOKEN: 'target-app-token', GITHUB_REPOSITORY: 'owner/repo' };
+  writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
+  try {
+    const result = await prepareRoutingStep({
+      env: environment,
+      trustedInputs: fixture.trust,
+      now: () => '2028-01-01T00:00:00.000Z',
+      fetchRepoIdentity: async ({ fullName }) => fullName === targetRepo
+        ? { id: 2, full_name: targetRepo } : { id: 1, full_name: 'owner/repo' },
+      readCliIdentity: async () => ({ binarySha256: hash(fixture.binary) }),
+      fetchImpl: async (_url, options) => {
+        if (options.method === 'POST') decisionPosts++;
+        return { ok: true, json: async () => ({ id: 2, full_name: targetRepo, private: true, visibility: 'private' }) };
+      },
+      runGit: runGitFixture('a'.repeat(40), 'b'.repeat(40), targetRepo),
+    });
+    assert.equal(decisionPosts, 0);
+    assert.equal(result.route.selected_model_id, 'certified-primary');
+    assert.equal(result.route.decision_llm_enabled, false);
+    assert.equal(result.route.decision_status, 'disabled');
+    assert.equal(result.route.terminal_model_id, null);
+    assert.equal(result.decisionRecord.egress_status, 'not_checked');
+  } finally {
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+});
+
+test('fixed Floor and Ceiling skip Decision API despite an enabled Decision LLM', async () => {
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-deterministic-skip-'));
+  const fixture = certificationFixture();
+  const targetRepo = 'justice/repo';
+  let decisionPosts = 0;
+  const environment = { ...env('off'), DECISION_LLM_ENABLED: 'true',
+    RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: targetRepo,
+    GITHUB_TOKEN: 'target-app-token', GITHUB_REPOSITORY: 'owner/repo', OCR_LLM_MODEL: 'gemini-3.8-flash-medium' };
+  writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
+  try {
+    const result = await prepareRoutingStep({
+      env: environment,
+      trustedInputs: fixture.trust,
+      now: () => '2028-01-01T00:00:00.000Z',
+      fetchRepoIdentity: async ({ fullName }) => fullName === targetRepo
+        ? { id: 2, full_name: targetRepo } : { id: 1, full_name: 'owner/repo' },
+      readCliIdentity: async () => ({ binarySha256: hash(fixture.binary) }),
+      fetchImpl: async (_url, options) => {
+        if (options.method === 'POST') decisionPosts++;
+        return { ok: true, json: async () => ({ id: 2, full_name: targetRepo, private: true, visibility: 'private' }) };
+      },
+      runGit: runGitFixture('a'.repeat(40), 'b'.repeat(40), targetRepo),
+    });
+    assert.equal(decisionPosts, 0);
+    assert.equal(result.route.selected_model_id, 'certified-primary');
+    assert.equal(result.route.decision_status, 'deterministic_skip');
+    assert.equal(result.route.terminal_model_id, 'gemini-3.8-flash-medium');
+    assert.equal(result.decisionRecord.decision_latency_ms, null);
+    assert.equal(result.decisionRecord.egress_status, 'not_checked');
+  } finally {
+    rmSync(runTemp, { recursive: true, force: true });
+  }
+});
+
+test('off mode with the global flag uses pinned models and records a deterministic Decision skip', async () => {
   await withGlobalOptInPreparation(
     () => ({ ok: false, status: 429, text: async () => { throw new Error('PRIVATE_HTTP_BODY'); } }),
     ({ result, runTemp, fixture, diagnosticLog, warningLog }) => {
@@ -336,13 +404,11 @@ test('off mode with the global flag uses pinned allowlisted models despite expir
       assert.equal(context.cli_inventory_sha256, fixture.trust.index.cli_inventory.sha256);
       assert.equal(context.cli_binary_sha256, hash(fixture.binary));
       assert.equal(result.decisionRecord.decision_llm_enabled, true);
-      assert.equal(result.decisionRecord.decision_status, 'unavailable');
+      assert.equal(result.decisionRecord.decision_status, 'deterministic_skip');
       assert.equal(result.route.route_source, 'deterministic_fallback');
-      assert.equal(result.egressStatus, 'allowed');
+      assert.equal(result.egressStatus, 'not_checked');
       const diagnosticLines = diagnosticLog.mock.calls.map(call => call.arguments.join(' '));
-      assert.equal(diagnosticLines.length, 1);
-      assert.match(diagnosticLines[0], /^DECISION_LLM_DIAGNOSTIC status=decision_unavailable reason=http_error failure_class=http_error http_status=429 latency_ms=[0-9]+$/);
-      assert.doesNotMatch(diagnosticLines[0], /PRIVATE_HTTP_BODY/);
+      assert.equal(diagnosticLines.length, 0);
       // The fixture maps the fast strategy to a deep model: reported, without blocking the deep route.
       assert.deepEqual(warningLog.mock.calls.map(call => call.arguments.join(' ')), [
         'REVIEW_MODEL_CATALOG_WARNING code=STRATEGY_TIER_MISMATCH strategy=fast',
@@ -355,16 +421,16 @@ test('off mode with the global flag uses pinned allowlisted models despite expir
     });
 });
 
-test('route explanation keeps a raw recommendation that the risk floor overrode', async () => {
+test('route explanation records a deterministic skip without fabricating a recommendation', async () => {
   await withGlobalOptInPreparation(
     () => new Response(JSON.stringify({ answers: { review_strategy: { type: 'choice', choice: 'fast',
       probabilities: { fast: 0.9, deep: 0.1 }, confidence: 0.8 } } }), { status: 200 }),
     ({ runTemp }) => {
       const explanation = JSON.parse(readFileSync(join(runTemp, 'ocr-routing', 'route-explanation.json'), 'utf8'));
-      assert.equal(explanation.decision_status, 'succeeded');
-      assert.equal(explanation.decision_proposal, 'fast');
-      assert.deepEqual(explanation.decision_probabilities, { fast: 0.9, deep: 0.1 });
-      assert.equal(explanation.decision_confidence, 0.8);
+      assert.equal(explanation.decision_status, 'deterministic_skip');
+      assert.equal(explanation.decision_proposal, null);
+      assert.equal(explanation.decision_probabilities, null);
+      assert.equal(explanation.decision_confidence, null);
       assert.equal(explanation.risk_floor, 'deep');
       assert.equal(explanation.strategy_ceiling, 'deep');
       assert.equal(explanation.selected_strategy, 'deep');
@@ -378,10 +444,12 @@ test('shadow reports a misaligned catalog although it resolves no model', async 
   const catalog = { ...catalogFixture, strategies: { ...catalogFixture.strategies, fast: catalogFixture.strategies.deep } };
   const warningLog = mock.method(console, 'warn', () => {});
   try {
-    const environment = { ...env('shadow'), RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: 'owner/repo', GITHUB_TOKEN: 'test-token' };
-    writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
-    const result = await prepareRoutingStep({ env: environment, now: () => '2026-01-01T00:00:00.000Z',
-      trustedInputs: { ...trustedInputs('shadow', { catalogSha256: reviewModelCatalogSha256(catalog) }), catalog },
+      const environment = { ...env('shadow'), RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: 'owner/repo', GITHUB_TOKEN: 'test-token' };
+      writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
+      const trust = trustedInputs('shadow', { catalogSha256: reviewModelCatalogSha256(catalog) });
+      const result = await prepareRoutingStep({ env: environment, now: () => '2026-01-01T00:00:00.000Z',
+        trustedInputs: { ...trust, catalog,
+          fetchCurrentAuthorization: async () => ({ registry: trust.registry, operationalDossiers: trust.operationalDossiers }) },
       fetchRepoIdentity: async () => ({ id: 1, full_name: 'owner/repo' }),
       fetchImpl: async () => ({ ok: true, json: async () => ({ id: 1, full_name: 'owner/repo', private: true, visibility: 'private' }) }),
       runGit: runGitFixture('a'.repeat(40), 'b'.repeat(40)) });
@@ -425,7 +493,7 @@ for (const mode of ['shadow', 'enforce']) {
           return Buffer.alloc(0);
         },
       });
-      assert.equal(networkCalls, 1);
+      assert.equal(networkCalls, 0);
       assert.equal(evidenceReads, 0);
       assert.equal(cliLookups, 0);
       assert.equal(identityGets, 2);

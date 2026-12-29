@@ -21,6 +21,7 @@ jobs:
     env:
       DECISION_ROUTING_MODE: ${{ vars.DECISION_ROUTING_MODE || 'off' }}
       DECISION_LLM_ENABLED: ${{ vars.DECISION_LLM_ENABLED || 'false' }}
+      REVIEW_MODEL_ROUTING_ENABLED: ${{ vars.REVIEW_MODEL_ROUTING_ENABLED || 'false' }}
       OCR_CODEGRAPH_PHASE_A_MODE: ${{ vars.OCR_CODEGRAPH_PHASE_A_MODE || 'off' }}
       OCR_REVIEW_MODEL_CATALOG_JSON: ${{ vars.OCR_REVIEW_MODEL_CATALOG_JSON || '' }}
       OCR_REVIEW_MODEL_CATALOG_SHA256: ${{ vars.OCR_REVIEW_MODEL_CATALOG_SHA256 || '' }}
@@ -65,6 +66,7 @@ jobs:
         env:
           DECISION_ROUTING_MODE: ${{ env.DECISION_ROUTING_MODE }}
           DECISION_LLM_ENABLED: ${{ env.DECISION_LLM_ENABLED }}
+          REVIEW_MODEL_ROUTING_ENABLED: ${{ env.REVIEW_MODEL_ROUTING_ENABLED }}
         run: |
           case "$DECISION_ROUTING_MODE" in
             off|shadow|enforce) ;;
@@ -73,6 +75,10 @@ jobs:
           case "$DECISION_LLM_ENABLED" in
             true|false) ;;
             *) printf '%s\n' 'DECISION_LLM_ENABLED_INVALID' >&2; exit 1 ;;
+          esac
+          case "$REVIEW_MODEL_ROUTING_ENABLED" in
+            true|false) ;;
+            *) printf '%s\n' 'REVIEW_MODEL_ROUTING_ENABLED_INVALID' >&2; exit 1 ;;
           esac
 
       - name: Generate GitHub App token
@@ -106,7 +112,7 @@ jobs:
         run: node self-repo/.github/workflows/scripts/check-pr-head.mjs
 
       - name: Install routing validator dependencies
-        if: steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE != 'off' || env.DECISION_LLM_ENABLED == 'true')
+        if: steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE != 'off' || env.DECISION_LLM_ENABLED == 'true' || env.REVIEW_MODEL_ROUTING_ENABLED == 'true')
         run: npm ci --prefix self-repo/.github/workflows --ignore-scripts
 
       - name: Authorize routing start
@@ -296,7 +302,7 @@ jobs:
 
       - name: Prepare dynamic routing
         id: prepare-routing
-        if: steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
+        if: steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED == 'true' || env.REVIEW_MODEL_ROUTING_ENABLED == 'true')) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
         continue-on-error: ${{ env.DECISION_ROUTING_MODE == 'shadow' }}
         env:
           BASE_REF: ${{ github.event.client_payload.base_ref }}
@@ -325,8 +331,9 @@ jobs:
             });
             await prepareRoutingStep({ runBinding, env: process.env, execGit });
           } catch (error) {
-            const globalOptIn = process.env.DECISION_ROUTING_MODE === 'off' && process.env.DECISION_LLM_ENABLED === 'true';
-            if (process.env.DECISION_ROUTING_MODE !== 'enforce' && !globalOptIn) throw error;
+            const offModeRouting = process.env.DECISION_ROUTING_MODE === 'off' &&
+              (process.env.DECISION_LLM_ENABLED === 'true' || process.env.REVIEW_MODEL_ROUTING_ENABLED === 'true');
+            if (process.env.DECISION_ROUTING_MODE !== 'enforce' && !offModeRouting) throw error;
             // Report only fixed error classes and stages; never emit raw exceptions or sensitive input.
             const knownCodes = new Set(['ROUTING_ACTIVATION_DENIED', 'REVIEW_CERTIFICATION_INVALID',
               'REVIEW_CLI_UNAVAILABLE', 'RUN_BINDING_MISMATCH', 'ROUTING_SOURCE_MANIFEST_INVALID',
@@ -341,7 +348,7 @@ jobs:
               fs.appendFileSync(process.env.GITHUB_ENV,
                 `PREPARE_FAILURE_CODE=${code}\nPREPARE_FAILURE_STAGE=${stage}\n`);
             } catch { /* Diagnostics must not change the failure verdict. */ }
-            console.error(globalOptIn ? 'DECISION_ROUTING_FAILED' : 'ROUTING_ACTIVATION_DENIED');
+            console.error(offModeRouting ? 'DECISION_ROUTING_FAILED' : 'ROUTING_ACTIVATION_DENIED');
             process.exitCode = 1;
           }
           EOF
@@ -470,7 +477,7 @@ jobs:
 
       - name: Run Antigravity review host
         id: host-review
-        if: ${{ !cancelled() && steps.initial-head.outcome == 'success' && steps.phase-a-config.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && (steps.phase-a-config.outputs.mode == 'off' || (((env.DECISION_ROUTING_MODE == 'enforce' && steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') || (env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true' && steps.prepare-routing.outcome == 'success')) && (steps.codegraph-image.outputs.available != 'true' || steps.structural-context.outputs.cleanup_safe == 'true'))) && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
+        if: ${{ !cancelled() && steps.initial-head.outcome == 'success' && steps.phase-a-config.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && (steps.phase-a-config.outputs.mode == 'off' || (((env.DECISION_ROUTING_MODE == 'enforce' && steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') || (env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED == 'true' || env.REVIEW_MODEL_ROUTING_ENABLED == 'true') && steps.prepare-routing.outcome == 'success')) && (steps.codegraph-image.outputs.available != 'true' || steps.structural-context.outputs.cleanup_safe == 'true'))) && (env.DECISION_ROUTING_MODE == 'off' || steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true') }}
         env:
           OCR_CODEGRAPH_PHASE_A_MODE: ${{ steps.phase-a-config.outputs.mode }}
           OCR_CODEGRAPH_IMAGE_AVAILABLE: ${{ steps.codegraph-image.outputs.available || 'false' }}
@@ -530,7 +537,8 @@ jobs:
             hostFailureStage = 'INPUT_LOAD';
             const requestedConcurrency = resolveReviewConcurrency(process.env);
             const parallelRoute = process.env.DECISION_ROUTING_MODE === 'enforce' ||
-              (process.env.DECISION_ROUTING_MODE === 'off' && process.env.DECISION_LLM_ENABLED === 'true');
+              (process.env.DECISION_ROUTING_MODE === 'off' &&
+                (process.env.DECISION_LLM_ENABLED === 'true' || process.env.REVIEW_MODEL_ROUTING_ENABLED === 'true'));
             const concurrency = parallelRoute ? requestedConcurrency : 1;
             const makeQuotaState = concurrency > 1 ? createParallelQuotaPoolState : createQuotaPoolState;
             const quotaPoolConfigPath = './self-repo/.github/workflows/config/review-model-quota-pools.json';
@@ -555,8 +563,10 @@ jobs:
             const phaseAStartedAt = Date.now();
             const mode = process.env.DECISION_ROUTING_MODE || 'off';
             const decisionLlmEnabled = process.env.DECISION_LLM_ENABLED === 'true';
+            const reviewModelRoutingEnabled = process.env.REVIEW_MODEL_ROUTING_ENABLED === 'true';
             const globalOptIn = mode === 'off' && decisionLlmEnabled;
-            const routingEnabled = mode !== 'off' || globalOptIn;
+            const offModeRouting = mode === 'off' && (decisionLlmEnabled || reviewModelRoutingEnabled);
+            const routingEnabled = mode !== 'off' || offModeRouting;
             const commandOptions = { encoding: 'utf8', ...(mode === 'enforce' ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}) };
             const prNumber = Number.parseInt(process.env.PR_NUMBER, 10);
             const maxPromptBytes = Number.parseInt(process.env.OCR_MAX_PROMPT_BYTES ?? '60000', 10);
@@ -580,6 +590,7 @@ jobs:
               routingMode: mode,
               routingAuthorized: process.env.ROUTING_START_AUTHORIZED === 'true',
               decisionLlmEnabled,
+              reviewModelRoutingEnabled,
               routingPrepared: process.env.ROUTING_PREPARE_SUCCEEDED === 'true',
               context,
               structuralContext: structural,
@@ -699,7 +710,7 @@ jobs:
               catalogSha256,
               sourceManifestSha256,
               readEvidence: createRoutingEvidenceReader({ trustedRoot, fileSystem: fs }),
-              ...(globalOptIn ? { certificationRepoIdentity: { repo_id: centralRepo.id, full_name: centralRepo.full_name } } : {}),
+              ...(offModeRouting ? { certificationRepoIdentity: { repo_id: centralRepo.id, full_name: centralRepo.full_name } } : {}),
             };
             const attemptRecorders = [];
             let appendSequence = 0;
@@ -1013,7 +1024,7 @@ jobs:
 
       - name: Finalize routing audit
         id: finalize-routing
-        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED == 'true' || env.REVIEW_MODEL_ROUTING_ENABLED == 'true')) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
         continue-on-error: ${{ env.DECISION_ROUTING_MODE == 'shadow' }}
         env:
           REVIEW_EXECUTION_BINDING: ${{ steps.host-review.outputs.REVIEW_EXECUTION_BINDING }}
@@ -1078,10 +1089,11 @@ jobs:
               centralRepoFullName: process.env.GITHUB_REPOSITORY, protectedRef: 'master', token: process.env.CENTRAL_GITHUB_TOKEN, fetchImpl: fetch, now: new Date().toISOString() });
             if (!current?.registry) throw new Error('ROUTING_AUTHORITY_UNAVAILABLE');
             const readEvidence = createRoutingEvidenceReader({ trustedRoot, fileSystem: fs });
-            const globalOptIn = runBinding.mode === 'off' && runBinding.decisionLlmEnabled;
+            const offModeRouting = runBinding.mode === 'off' &&
+              (runBinding.decisionLlmEnabled || runBinding.reviewModelRoutingEnabled);
             const trustedInputs = { ...current, catalog, readEvidence,
-              certificationRepoIdentity: globalOptIn ? { repo_id: Number(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`, '--jq', '.id'], commandOptions).trim()), full_name: process.env.GITHUB_REPOSITORY } : undefined,
-              needsModel: (runBinding.mode === 'enforce' || globalOptIn) && decision.reviewable_file_count > 0,
+              certificationRepoIdentity: offModeRouting ? { repo_id: Number(execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}`, '--jq', '.id'], commandOptions).trim()), full_name: process.env.GITHUB_REPOSITORY } : undefined,
+              needsModel: (runBinding.mode === 'enforce' || offModeRouting) && decision.reviewable_file_count > 0,
               policySha256: digest(resolve(trustedRoot, '.github/workflows/config/decision-egress-policy.json')),
               catalogSha256,
               index: JSON.parse(fs.readFileSync(resolve(trustedRoot, '.github/workflows/config/review-certification-index.json'), 'utf8')),
@@ -1092,7 +1104,7 @@ jobs:
             const revalidated = revalidateRoutingExecutionContext({ context: readRoutingExecutionContext({ runTemp: process.env.RUNNER_TEMP, expectedBinding: runBinding }),
               expectedBinding: runBinding, trustedInputs, repoIdentity: { repo_id: repositoryId, full_name: process.env.TARGET_REPO }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
             let auditBundle = revalidated.certifiedBundle;
-            if (globalOptIn && trustedInputs.needsModel) {
+            if (runBinding.mode === 'off' && runBinding.decisionLlmEnabled && trustedInputs.needsModel) {
               const { readAttemptedTerminalAuthorization } = await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs');
               const proof = readAttemptedTerminalAuthorization({ attempts, runTemp: process.env.RUNNER_TEMP, binding: runBinding,
                 route, model: process.env.OCR_LLM_MODEL, cliIdentity: cli,
@@ -1129,8 +1141,9 @@ jobs:
               opencodereview_version_matches: process.env.OPENCODEREVIEW_VERSION_MATCH === 'true',
             })}`);
           } catch (error) {
-            const globalOptIn = process.env.DECISION_ROUTING_MODE === 'off' && process.env.DECISION_LLM_ENABLED === 'true';
-            if (process.env.DECISION_ROUTING_MODE !== 'enforce' && !globalOptIn) throw error;
+            const offModeRouting = process.env.DECISION_ROUTING_MODE === 'off' &&
+              (process.env.DECISION_LLM_ENABLED === 'true' || process.env.REVIEW_MODEL_ROUTING_ENABLED === 'true');
+            if (process.env.DECISION_ROUTING_MODE !== 'enforce' && !offModeRouting) throw error;
             const safeDiagnostic = formatDiagnostic
               ? formatDiagnostic({ stage: auditStage, error })
               : 'ROUTING_AUDIT_DIAGNOSTIC code=UNKNOWN stage=LOAD_INPUTS reason=OTHER';
@@ -1148,7 +1161,7 @@ jobs:
 
       - name: Reauthorize routing audit upload
         id: reauthorize-upload
-        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED == 'true' || env.REVIEW_MODEL_ROUTING_ENABLED == 'true')) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce')))
         env:
           REVIEW_EXECUTION_BINDING: ${{ steps.host-review.outputs.REVIEW_EXECUTION_BINDING }}
           RUNNER_TEMP: ${{ runner.temp }}
@@ -1203,12 +1216,13 @@ jobs:
              if (!current?.registry) throw new Error('ROUTING_AUTHORITY_UNAVAILABLE');
              const { catalog, catalogSha256 } = loadReviewModelCatalogFromEnv(process.env);
              const readEvidence = createRoutingEvidenceReader({ trustedRoot: centralRoot, fileSystem: fs });
-             const globalOptIn = binding.mode === 'off' && binding.decisionLlmEnabled;
-             const needsModel = (binding.mode === 'enforce' || globalOptIn) && JSON.parse(fs.readFileSync(`${runTemp}/ocr-routing/decision.json`, 'utf8')).reviewable_file_count > 0;
+              const offModeRouting = binding.mode === 'off' &&
+                (binding.decisionLlmEnabled || binding.reviewModelRoutingEnabled);
+              const needsModel = (binding.mode === 'enforce' || offModeRouting) && JSON.parse(fs.readFileSync(`${runTemp}/ocr-routing/decision.json`, 'utf8')).reviewable_file_count > 0;
              const trustedInputs = { ...current, policySha256: digest(policyPath), catalogSha256, sourceManifestSha256,
               catalog, index: JSON.parse(fs.readFileSync(resolve(centralRoot, '.github/workflows/config/review-certification-index.json'), 'utf8')),
               readEvidence, needsModel,
-              ...(globalOptIn ? { certificationRepoIdentity: { repo_id: central.id, full_name: central.full_name } } : {}) };
+               ...(offModeRouting ? { certificationRepoIdentity: { repo_id: central.id, full_name: central.full_name } } : {}) };
             const cli = needsModel ? await readInstalledCliIdentity({ env: process.env, targetRoot }) : null;
             const checked = revalidateRoutingExecutionContext({ context: sealed, expectedBinding: binding, trustedInputs,
               repoIdentity: { repo_id: repo.id, full_name: repo.full_name }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
@@ -1217,7 +1231,7 @@ jobs:
               const { validateRoutingAttempts } = await import('./self-repo/.github/workflows/scripts/ocr-routing-audit.mjs');
               const route = readSelectedReviewRoute({ runBinding: binding, runTemp });
               let auditBundle = checked.certifiedBundle;
-              const proof = globalOptIn ? (await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs')).readAttemptedTerminalAuthorization({ attempts, runTemp, binding, route,
+               const proof = binding.mode === 'off' && binding.decisionLlmEnabled ? (await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs')).readAttemptedTerminalAuthorization({ attempts, runTemp, binding, route,
                 model: process.env.OCR_LLM_MODEL, cliIdentity: cli,
                 repoIdentity: { repo_id: repo.id, full_name: repo.full_name },
                 ownerConfigurationExplicitlyConfigured: process.env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED === 'true',
@@ -1230,7 +1244,8 @@ jobs:
             console.error(process.env.DECISION_ROUTING_MODE === 'enforce'
               ? 'Routing upload authorization denied: ROUTING_ACTIVATION_DENIED'
               : `Routing upload authorization denied: ${error?.code ?? error?.message ?? 'unknown'}`);
-            if ((process.env.DECISION_ROUTING_MODE === 'shadow' || (process.env.DECISION_ROUTING_MODE === 'off' && process.env.DECISION_LLM_ENABLED === 'true')) && !auditAvailable) {
+             if ((process.env.DECISION_ROUTING_MODE === 'shadow' || (process.env.DECISION_ROUTING_MODE === 'off' &&
+                 (process.env.DECISION_LLM_ENABLED === 'true' || process.env.REVIEW_MODEL_ROUTING_ENABLED === 'true'))) && !auditAvailable) {
               fs.appendFileSync(process.env.GITHUB_OUTPUT, 'SHADOW_AUDIT_UNAVAILABLE=true\n');
             }
           }
@@ -1240,7 +1255,7 @@ jobs:
 
       - name: Upload routing audit
         id: upload-routing
-        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && env.DECISION_LLM_ENABLED == 'true') || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce'))) && steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED == 'true' || env.REVIEW_MODEL_ROUTING_ENABLED == 'true')) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && (env.DECISION_ROUTING_MODE == 'shadow' || env.DECISION_ROUTING_MODE == 'enforce'))) && steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -1428,7 +1443,7 @@ jobs:
 
       - name: Post review comments
         id: post-review
-        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED != 'true' || (steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'))) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
+        if: always() && steps.initial-head.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && ((env.DECISION_ROUTING_MODE == 'off' && (env.DECISION_LLM_ENABLED != 'true' && env.REVIEW_MODEL_ROUTING_ENABLED != 'true' || (steps.finalize-routing.outcome == 'success' && steps.reauthorize-upload.outputs.AUTHORIZED == 'true' && steps.reauthorize-upload.outputs.SHADOW_AUDIT_UNAVAILABLE != 'true'))) || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}

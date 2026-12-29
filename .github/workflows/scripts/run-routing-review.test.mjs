@@ -44,15 +44,18 @@ function input(overrides = {}) {
   const expectedBinding = overrides.expectedBinding ?? {
     workflowRunId: '123', runAttempt: 1, headSha: 'a'.repeat(40), mode: env.DECISION_ROUTING_MODE,
     decisionLlmEnabled: env.DECISION_LLM_ENABLED === 'true',
+    reviewModelRoutingEnabled: env.REVIEW_MODEL_ROUTING_ENABLED === 'true',
   };
   const decision = ['shadow', 'enforce'].includes(expectedBinding.mode)
-    || (expectedBinding.mode === 'off' && expectedBinding.decisionLlmEnabled === true) ? {
+    || (expectedBinding.mode === 'off' && (expectedBinding.decisionLlmEnabled === true || expectedBinding.reviewModelRoutingEnabled === true)) ? {
     schema_version: '1', effective_mode: expectedBinding.mode, decision_llm_enabled: expectedBinding.decisionLlmEnabled ?? false,
     head_sha: expectedBinding.headSha,
     workflow_run_id: expectedBinding.workflowRunId, run_attempt: expectedBinding.runAttempt,
     classification_status: 'unclassified_code', risk_floor: 'deep', reviewable_file_count: 2,
     proposed_strategy: 'deep', selected_strategy: expectedBinding.mode === 'shadow' ? null : 'deep',
-    route_source: 'deterministic_fallback', decision_status: 'unavailable', egress_status: 'denied',
+    route_source: 'deterministic_fallback',
+    decision_status: expectedBinding.mode === 'off' && !expectedBinding.decisionLlmEnabled ? 'disabled' : 'unavailable',
+    egress_status: expectedBinding.mode === 'off' && !expectedBinding.decisionLlmEnabled ? 'not_checked' : 'denied',
     observer_status: 'not_started', decision_latency_ms: null, decision_api_cost: null,
     policy_version: 'v1', feature_schema_version: '3', decision_state_version: '1', model_catalog_version: 'v1',
   } : null;
@@ -85,6 +88,16 @@ function input(overrides = {}) {
     },
   };
 }
+
+test('off-mode deterministic routing uses the selected route when Decision LLM is disabled', async () => {
+  const { calls, args } = input({ env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'false',
+    REVIEW_MODEL_ROUTING_ENABLED: 'true' } });
+  const result = await runRoutingReview(args);
+  assert.equal(result.status, 'success');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'certified-primary');
+  assert.deepEqual(calls[0].fallbackModels, ['certified-fallback']);
+});
 
 function offModeTerminalFixture({ terminalModel, configuredModel = terminalModel, ownerFlag,
   probeAvailable, persist = () => undefined }) {
