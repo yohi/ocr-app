@@ -763,11 +763,6 @@ test('off-mode Routing-only zero-review skip requires empty attempts and skipped
     assert.throws(() => finalizeRoutingAudit({ ...common, reviewResult: { status } }),
       { message: 'AUDIT_EVENT_INVALID' });
   }
-  for (const status of ['failed', 'success']) {
-    assert.throws(() => finalizeRoutingAudit({
-      ...common, reviewResult: { status },
-    }), { message: 'AUDIT_EVENT_INVALID' });
-  }
   const nonempty = offModeSuccessfulAttemptChain();
   for (const status of ['skipped', 'failed', 'success']) {
     assert.throws(() => finalizeRoutingAudit({

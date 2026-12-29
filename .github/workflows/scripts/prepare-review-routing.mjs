@@ -363,11 +363,14 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
       ? normalizeAntigravityModel(env.OCR_LLM_MODEL)
       : env.OCR_LLM_MODEL;
   }
-  const routeStatus = features.reviewable_file_count === 0
-    ? 'no_reviewable_files'
-    : ['succeeded', 'disabled', 'deterministic_skip'].includes(normalizedDecisionStatus)
-      ? 'prepared'
-      : 'degraded';
+  let routeStatus;
+  if (features.reviewable_file_count === 0) {
+    routeStatus = 'no_reviewable_files';
+  } else if (['succeeded', 'disabled', 'deterministic_skip'].includes(normalizedDecisionStatus)) {
+    routeStatus = 'prepared';
+  } else {
+    routeStatus = 'degraded';
+  }
   const routeResult = {
     ...resolved,
     status: routeStatus,
