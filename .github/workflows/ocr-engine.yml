@@ -1173,6 +1173,7 @@ jobs:
           TARGET_REPO: ${{ github.event.client_payload.target_repo }}
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}
+          OCR_RESULT_PATH: /tmp/ocr-result.json
         run: |
           node --input-type=module - <<'EOF'
           import fs from 'node:fs';

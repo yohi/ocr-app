@@ -67,6 +67,11 @@ test('workflow supplies one variable-backed catalog pair and routing stages use 
   assert.doesNotMatch(prepare, /readTrusted\('\.github\/workflows\/config\/review-model-catalog\.json'\)/);
 });
 
+test('routing upload reauthorization receives the fixed review result path from its own step environment', () => {
+  const reauthorize = step('Reauthorize routing audit upload');
+  assert.match(reauthorize, /^        env:\n(?:(?!^        run:).*\n)*?          OCR_RESULT_PATH: \/tmp\/ocr-result\.json$/m);
+});
+
 test('host receives bounded batch sizing overrides from repository variables', () => {
   const host = step('Run Antigravity review host');
   for (const key of ['ANTIGRAVITY_MAX_DIFF_CHARS', 'ANTIGRAVITY_MAX_FILES_PER_BATCH']) {
