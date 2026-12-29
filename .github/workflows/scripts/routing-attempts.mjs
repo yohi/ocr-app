@@ -302,17 +302,19 @@ export function validateAttemptOrder(attempts, _binding, allowEmpty, _grouped = 
   } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_invalid' }); }
 }
 
-export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency = 1 }) {
+export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency = 1,
+  requirePinnedCertification = false }) {
   assertAuditProtocol(attempts, expectedConcurrency);
   const order = validateAttemptOrder(attempts, null, false);
   if (!selectedRoute || typeof selectedRoute.selected_model_id !== 'string' || !Array.isArray(selectedRoute.fallback_models)) invalid();
   const allowed = [selectedRoute.selected_model_id, ...selectedRoute.fallback_models];
   if (new Set(allowed).size !== allowed.length) invalid();
-  const advisory = selectedRoute.effective_mode === 'off' && selectedRoute.decision_llm_enabled === true;
+  const decisionTerminalAllowed = selectedRoute.effective_mode === 'off' && selectedRoute.decision_llm_enabled === true;
+  const pinnedCertificationRequired = requirePinnedCertification || decisionTerminalAllowed;
   // The run-bound route is the single source for the final fallback; never infer it from the fast strategy.
-  const terminal = advisory ? selectedRoute.terminal_model_id : null;
-  if (advisory && (typeof terminal !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(terminal))) invalid();
-  if (!advisory && selectedRoute.terminal_model_id != null) invalid();
+  const terminal = decisionTerminalAllowed ? selectedRoute.terminal_model_id : null;
+  if (decisionTerminalAllowed && (typeof terminal !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(terminal))) invalid();
+  if (!decisionTerminalAllowed && selectedRoute.terminal_model_id != null) invalid();
   const groups = new Map();
   for (const event of attempts) {
     if (event?.batch_index !== undefined && (!Number.isSafeInteger(event.batch_index)
@@ -352,9 +354,9 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
       const index = allowed.indexOf(model);
       // The final default is permitted only after the normal fallback chain,
       // only in off+Decision mode. Independent terminals require the run-bound proof.
-      if (!inTerminal && index < prior && advisory && model === terminal &&
+      if (!inTerminal && index < prior && decisionTerminalAllowed && model === terminal &&
           prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
-      if (!inTerminal && index === -1 && advisory && model === terminal &&
+      if (!inTerminal && index === -1 && decisionTerminalAllowed && model === terminal &&
           prior === allowed.length - 1 && seenStandard.size === allowed.length) inTerminal = true;
       if (inTerminal ? model !== terminal : index < prior) invalid();
       if (!inTerminal) { prior = index; seenStandard.add(index); }
@@ -383,7 +385,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
     validateSequence(candidates.map(event => event.model));
   }
   const attemptedModels = batchOrders.flatMap(order => order.completed.map(event => event.model));
-  if (advisory) {
+  if (pinnedCertificationRequired) {
     for (const modelId of new Set(attemptedModels)) {
       if (modelId === independent) continue;
       const matches = certifiedBundle?.catalog?.models?.filter(item => item.model_id === modelId) ?? [];
@@ -399,4 +401,21 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   Object.defineProperty(result, 'successModels', { value: successModels, enumerable: false });
   Object.defineProperty(result, 'independentTerminal', { value: independent, enumerable: false });
   return result;
+}
+
+export function validateReauthorizedRoutingAttempts({ runBinding, reviewableFileCount, reviewStatus,
+  attempts, selectedRoute, certifiedBundle, expectedConcurrency = 1 }) {
+  const appliedRoute = runBinding?.mode === 'enforce'
+    || (runBinding?.mode === 'off' && (runBinding.decisionLlmEnabled === true
+      || runBinding.reviewModelRoutingEnabled === true));
+  if (!appliedRoute) return null;
+  if (!Array.isArray(attempts)) invalid();
+  if (reviewableFileCount === 0) {
+    if (attempts.length !== 0 || reviewStatus !== 'skipped') invalid();
+    return { attemptedModels: [], successModel: null };
+  }
+  if (!Number.isSafeInteger(reviewableFileCount) || reviewableFileCount < 0 || attempts.length === 0) invalid();
+  return validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency,
+    requirePinnedCertification: runBinding.mode === 'off'
+      && (runBinding.decisionLlmEnabled === true || runBinding.reviewModelRoutingEnabled === true) });
 }

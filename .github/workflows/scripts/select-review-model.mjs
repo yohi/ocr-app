@@ -8,17 +8,19 @@ const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const DECISION_STATUS = Object.freeze({
   available: 'succeeded', unavailable: 'unavailable', invalid: 'invalid_response',
   egressDenied: 'egress_denied', notRequested: 'not_requested',
+  disabled: 'disabled', deterministicSkip: 'deterministic_skip',
 });
 
-function assertMode(mode, runBinding, decisionLlmEnabled) {
-  if (mode === 'off' && decisionLlmEnabled !== true) throw new Error('routing_disabled');
+function assertMode(mode, runBinding, decisionLlmEnabled, reviewModelRoutingEnabled) {
+  if (mode === 'off' && decisionLlmEnabled !== true && reviewModelRoutingEnabled !== true) throw new Error('routing_disabled');
   if (mode !== 'off' && mode !== 'shadow' && mode !== 'enforce') throw new Error('routing_mode_invalid');
   try {
     assertRunBindingValid(runBinding);
   } catch {
     throw new Error('run_binding_invalid');
   }
-  if (runBinding.mode !== mode || (runBinding.decisionLlmEnabled ?? false) !== decisionLlmEnabled) throw new Error('run_binding_mismatch');
+  if (runBinding.mode !== mode || (runBinding.decisionLlmEnabled ?? false) !== decisionLlmEnabled
+    || (runBinding.reviewModelRoutingEnabled ?? false) !== reviewModelRoutingEnabled) throw new Error('run_binding_mismatch');
 }
 
 function localFloor(features) {
@@ -32,6 +34,8 @@ function normalizedDecision(decision) {
   if (decision?.status === 'invalid_response') return { status: DECISION_STATUS.invalid };
   if (decision?.status === DECISION_STATUS.egressDenied) return { status: DECISION_STATUS.egressDenied };
   if (decision?.status === DECISION_STATUS.notRequested) return { status: DECISION_STATUS.notRequested };
+  if (decision?.status === DECISION_STATUS.disabled) return { status: DECISION_STATUS.disabled };
+  if (decision?.status === DECISION_STATUS.deterministicSkip) return { status: DECISION_STATUS.deterministicSkip };
   if (decision?.status !== 'decision_available' || !['fast', 'deep'].includes(decision.choice)) {
     return { status: DECISION_STATUS.invalid };
   }
@@ -113,8 +117,9 @@ function result({ mode, strategy, source, decisionProposal, riskFloor, strategyC
   return boundedRoute(route);
 }
 
-export function selectReviewRoute({ mode, decisionLlmEnabled = false, features, decision, certifiedCatalog, runBinding }) {
-  assertMode(mode, runBinding, decisionLlmEnabled);
+export function selectReviewRoute({ mode, decisionLlmEnabled = false, reviewModelRoutingEnabled = false,
+  features, decision, certifiedCatalog, runBinding }) {
+  assertMode(mode, runBinding, decisionLlmEnabled, reviewModelRoutingEnabled);
   if (features?.reviewable_file_count === 0) {
     return {
       selectedStrategy: null,

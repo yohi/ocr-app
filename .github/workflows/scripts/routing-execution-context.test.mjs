@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readRoutingExecutionContext, revalidateRoutingExecutionContext, writeRoutingExecutionContext } from './routing-execution-context.mjs';
+import { validateReauthorizedRoutingAttempts } from './routing-attempts.mjs';
+import { evaluateRoutingStartup } from './routing-authorization.mjs';
 
 const binding = { workflowRunId: '9007199254740993', runAttempt: 2, headSha: 'a'.repeat(40), mode: 'shadow' };
 const hash = 'b'.repeat(64);
@@ -13,9 +15,10 @@ const context = { schema_version: '1', binding, repo_identity: { repoId: 10, ful
   certification_refs: [], cli_inventory_sha256: hash, cli_binary_sha256: hash };
 const now = '2026-01-01T00:00:00.000Z';
 
-function authorizedInputs(needsModel = false) {
+function authorizedInputs(needsModel = false, mode = 'shadow') {
   const expires = '2027-01-01T00:00:00.000Z';
-  const kinds = ['owner_operation', 'security', 'audit_operation', 'g1'];
+  const kinds = ['owner_operation', 'security', 'audit_operation', 'g1',
+    ...(mode === 'enforce' ? ['g2', 'g3', 'g4'] : [])];
   const dossiers = {};
   const approvals = kinds.map((kind, index) => {
     const ref = `OWNER-TEST-${index}`;
@@ -35,7 +38,7 @@ function authorizedInputs(needsModel = false) {
   return { needsModel, policySha256: `sha256:${hash}`, catalogSha256: `sha256:${hash}`,
     sourceManifestSha256: `sha256:${hash}`, registry: { schema_version: '1', approvals, revoked_refs: [],
       activations: [{ repo_id: 10, full_name: 'org/repo', mode: 'shadow', issued_at: '2025-01-01T00:00:00.000Z',
-        expires_at: expires, policy_sha256: `sha256:${hash}`, catalog_sha256: `sha256:${hash}`, approval_refs: approvals.map(item => item.ref) }] },
+       expires_at: expires, policy_sha256: `sha256:${hash}`, catalog_sha256: `sha256:${hash}`, approval_refs: approvals.map(item => item.ref) }] },
     operationalDossiers: dossiers };
 }
 
@@ -82,6 +85,44 @@ test('off-mode opt-in context revalidates without a target activation', () => {
 
   assert.equal(result.startupAuthorization.reason, 'GLOBAL_FLAG');
   assert.equal(result.certifiedBundle, null);
+});
+
+test('seals independent off-mode routing activation with Decision LLM disabled', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'routing-context-deterministic-'));
+  const deterministicBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const deterministicContext = { ...context, binding: deterministicBinding,
+    authorization: { ...context.authorization, approval_refs: [] }, cli_inventory_sha256: null, cli_binary_sha256: null };
+  const trustedInputs = { needsModel: false, policySha256: `sha256:${hash}`, catalogSha256: `sha256:${hash}`,
+    sourceManifestSha256: `sha256:${hash}`, registry: { schema_version: '1', approvals: [], activations: [], revoked_refs: [] },
+    operationalDossiers: {} };
+  try {
+    writeRoutingExecutionContext({ runTemp: dir, context: deterministicContext });
+    const read = readRoutingExecutionContext({ runTemp: dir, expectedBinding: deterministicBinding });
+    assert.equal(read.binding.reviewModelRoutingEnabled, true);
+    const result = revalidateRoutingExecutionContext({ context: read, expectedBinding: deterministicBinding, trustedInputs,
+      repoIdentity: { repo_id: 10, full_name: 'org/repo' }, now, cliBinarySha256: null });
+    assert.equal(result.startupAuthorization.reason, 'GLOBAL_FLAG');
+    assert.throws(() => readRoutingExecutionContext({ runTemp: dir,
+      expectedBinding: { ...deterministicBinding, reviewModelRoutingEnabled: false } }),
+    { code: 'ROUTING_EXECUTION_CONTEXT_INVALID' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('rejects a persisted full context binding that omits an expected enabled Routing flag', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'routing-context-missing-routing-flag-'));
+  const expectedBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const missing = { ...expectedBinding };
+  delete missing.reviewModelRoutingEnabled;
+  const path = join(dir, 'ocr-routing-execution-context.json');
+  try {
+    for (const persistedBinding of [missing, { ...expectedBinding, reviewModelRoutingEnabled: false },
+      { ...expectedBinding, reviewModelRoutingEnabled: 'true' }]) {
+      writeFileSync(path, JSON.stringify({ ...context, binding: persistedBinding }));
+      assert.throws(() => readRoutingExecutionContext({ runTemp: dir, expectedBinding }),
+        { code: 'ROUTING_EXECUTION_CONTEXT_INVALID' });
+      rmSync(path);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('rejects malformed, linked, oversized and run-mismatched context before consumer activity', () => {
@@ -182,7 +223,7 @@ test('requires non-null CLI fields for model proof', () => {
 });
 
 test('returns the trusted catalog and verified model evidence as the certified bundle', () => {
-  const trustedInputs = authorizedInputs(true);
+  const trustedInputs = authorizedInputs(true, 'enforce');
   const evidence = new Map();
   const modelId = 'model-a';
   const capabilityBytes = Buffer.from('approved capability evidence');
@@ -209,8 +250,18 @@ test('returns the trusted catalog and verified model evidence as the certified b
     { ref: 'OWNER-CAPABILITY', kind: 'model', repo_id: 10, full_name: 'org/repo', subject_sha256: `sha256:${capabilityHash}`, issued_at: '2026-01-01T00:00:00.000Z', expires_at: '2027-01-01T00:00:00.000Z' },
     { ref: 'OWNER-CLI', kind: 'cli_inventory', repo_id: 10, full_name: 'org/repo', subject_sha256: `sha256:${inventoryHash}`, issued_at: '2026-01-01T00:00:00.000Z', expires_at: '2027-01-01T00:00:00.000Z' },
   );
-  const authorizedContext = { ...contextFor(trustedInputs, false), certification_refs: [`sha256:${certificationHash}`], cli_inventory_sha256: inventoryHash };
-  const result = revalidateRoutingExecutionContext({ context: authorizedContext, expectedBinding: binding,
+  const enforceBinding = { ...binding, mode: 'enforce', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  trustedInputs.registry.activations[0].mode = 'enforce';
+  let startupDenial = null;
+  const startupAuthorization = evaluateRoutingStartup({ mode: 'enforce', repoIdentity: { repo_id: 10, full_name: 'org/repo' },
+    registry: trustedInputs.registry, operationalDossiers: trustedInputs.operationalDossiers,
+    policySha256: trustedInputs.policySha256, catalogSha256: trustedInputs.catalogSha256,
+    sourceManifestSha256: trustedInputs.sourceManifestSha256, now }, reason => { startupDenial = reason; });
+  assert.equal(startupAuthorization.authorized, true, JSON.stringify({ startupAuthorization, startupDenial }));
+  const authorizedContext = { ...contextFor(trustedInputs, false), binding: enforceBinding,
+    authorization: { ...contextFor(trustedInputs, false).authorization, approval_refs: startupAuthorization.approvalRefs },
+    certification_refs: [`sha256:${certificationHash}`], cli_inventory_sha256: inventoryHash };
+  const result = revalidateRoutingExecutionContext({ context: authorizedContext, expectedBinding: enforceBinding,
     trustedInputs, repoIdentity: { repo_id: 10, full_name: 'org/repo' }, now, cliBinarySha256: hash });
   assert.deepEqual(result.certifiedBundle, {
     catalog,
@@ -219,6 +270,42 @@ test('returns the trusted catalog and verified model evidence as the certified b
       cli_available_models: [modelId],
     },
   });
+  const attempts = [
+    { schema_version: '1', run_attempt_id: 'a'.repeat(32), attempt_index: 1, event: 'attempt_started',
+      model: modelId, result: null, timestamp: '2026-01-01T00:00:00.000Z', duration_ms: null, host_status: null },
+    { schema_version: '1', run_attempt_id: 'a'.repeat(32), attempt_index: 1, event: 'attempt_completed',
+      model: modelId, result: 'host_validated_success', timestamp: '2026-01-01T00:00:01.000Z', duration_ms: 1, host_status: null },
+    { schema_version: '1', run_attempt_id: 'a'.repeat(32), attempt_index: null, event: 'host_completed',
+      model: null, result: null, timestamp: '2026-01-01T00:00:02.000Z', duration_ms: 2, host_status: 'success' },
+  ];
+  for (const decisionLlmEnabled of [false, true]) {
+    for (const reviewModelRoutingEnabled of [false, true]) {
+      assert.doesNotThrow(() => validateReauthorizedRoutingAttempts({
+        runBinding: { ...binding, mode: 'enforce', decisionLlmEnabled, reviewModelRoutingEnabled },
+        reviewableFileCount: 1, reviewStatus: 'success', attempts,
+        selectedRoute: { effective_mode: 'enforce', decision_llm_enabled: decisionLlmEnabled,
+          selected_model_id: modelId, fallback_models: [], selected_strategy: 'deep' },
+        certifiedBundle: result.certifiedBundle,
+      }), `Decision=${decisionLlmEnabled}, Routing=${reviewModelRoutingEnabled}`);
+    }
+  }
+  for (const ref of ['OWNER-CERT', 'OWNER-CLI']) {
+    const revokedInputs = { ...trustedInputs,
+      registry: { ...trustedInputs.registry, revoked_refs: [ref] } };
+    assert.throws(() => revalidateRoutingExecutionContext({
+      context: authorizedContext, expectedBinding: enforceBinding, trustedInputs: revokedInputs,
+      repoIdentity: { repo_id: 10, full_name: 'org/repo' }, now, cliBinarySha256: hash,
+    }), error => error.code === 'ROUTING_ACTIVATION_DENIED'
+      || error.code === 'ROUTING_EXECUTION_CONTEXT_INVALID', `revoked ${ref} must be rejected`);
+    const expiredInputs = { ...trustedInputs,
+      registry: { ...trustedInputs.registry, approvals: trustedInputs.registry.approvals.map(item =>
+        item.ref === ref ? { ...item, expires_at: '2025-12-31T23:59:59.000Z' } : item) } };
+    assert.throws(() => revalidateRoutingExecutionContext({
+      context: authorizedContext, expectedBinding: enforceBinding, trustedInputs: expiredInputs,
+      repoIdentity: { repo_id: 10, full_name: 'org/repo' }, now, cliBinarySha256: hash,
+    }), error => error.code === 'ROUTING_ACTIVATION_DENIED'
+      || error.code === 'ROUTING_EXECUTION_CONTEXT_INVALID', `expired ${ref} must be rejected`);
+  }
 });
 
 test('rejects an expired approval during fresh revalidation', () => {

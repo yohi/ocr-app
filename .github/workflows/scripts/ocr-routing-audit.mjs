@@ -3,15 +3,15 @@ import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals, assertReviewConcurrency } from './ocr-run-binding.mjs';
-import { validateAttemptEvent, validateAttemptOrder, validateRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
+import { validateAttemptEvent, validateAttemptOrder, validateReauthorizedRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
 import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
-export { validateRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
+export { validateRoutingAttempts, validateReauthorizedRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
 
 const RANK = Object.freeze({ fast: 0, deep: 1 });
 const CLASSIFICATIONS = ['allowlisted_docs_only', 'allowlisted_low_risk_code', 'high_risk_metadata', 'unclassified_code', 'unclassified_other', 'incomplete'];
 const STRATEGIES = ['fast', 'deep'];
 const ROUTE_SOURCES = ['model_decision', 'deterministic_fallback', 'not_requested'];
-const DECISION_STATUSES = ['succeeded', 'unavailable', 'not_requested', 'invalid_response'];
+const DECISION_STATUSES = ['succeeded', 'unavailable', 'not_requested', 'invalid_response', 'disabled', 'deterministic_skip'];
 const EGRESS_STATUSES = ['allowed', 'denied', 'not_checked'];
 const DECISION_KEYS = ['schema_version','effective_mode','decision_llm_enabled','head_sha','workflow_run_id','run_attempt','classification_status','risk_floor','reviewable_file_count','proposed_strategy','selected_strategy','route_source','decision_status','egress_status','observer_status','decision_latency_ms','decision_api_cost','policy_version','feature_schema_version','decision_state_version','model_catalog_version'];
 const AUDIT_KEYS = ['schema_version','repo_id','repo','pr_number','head_sha','workflow_run_id','run_attempt','effective_mode','decision_llm_enabled','decision_status','egress_status','classification_status','risk_floor','selected_strategy','proposed_strategy','policy_version','feature_schema_version','decision_state_version','model_catalog_version','owner_approval_ref','proposed_review_model','selected_review_model','host_success_model','executed_review_model','attempted_review_models','result_sha256','review_validation_status','head_validation_status','audit_status','review_scope_gap','features_incomplete','review_quality_measured','decision_api_cost','latency_ms'];
@@ -50,12 +50,26 @@ function catalogModel(catalog, model, enforce) {
   return found && (!enforce || found.certification_status === 'certified') ? model : null;
 }
 
+function isDisabledDecisionState(record, statusKey, latencyKey) {
+  const isDisabled = record.decision_status === 'disabled';
+  const isDeterministicSkip = record.decision_status === 'deterministic_skip';
+  return (isDisabled && record.decision_llm_enabled)
+    || (isDeterministicSkip && !record.decision_llm_enabled)
+    || ((isDisabled || isDeterministicSkip)
+      && (record.egress_status !== 'not_checked' || record[latencyKey] !== null
+        || (statusKey === 'decision' && record.reviewable_file_count === 0)));
+}
+
 export function validateRoutingDecisionRecord(record) {
   exactKeys(record, DECISION_KEYS);
   if (record.schema_version !== '1' || !/^[0-9a-f]{40}$/.test(record.head_sha) || !/^[1-9][0-9]{0,31}$/.test(record.workflow_run_id) || !Number.isSafeInteger(record.run_attempt) || record.run_attempt < 1) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.effective_mode, ['off','shadow','enforce']); enumValue(record.classification_status, CLASSIFICATIONS); enumValue(record.risk_floor, STRATEGIES);
-  if (typeof record.decision_llm_enabled !== 'boolean' || (record.effective_mode === 'off' && !record.decision_llm_enabled)) throw new Error('AUDIT_SCHEMA_INVALID');
+  const disabledDecisionAllowed = ['disabled', 'deterministic_skip'].includes(record.decision_status)
+    || (record.decision_status === 'not_requested' && record.reviewable_file_count === 0);
+  if (typeof record.decision_llm_enabled !== 'boolean' || (record.effective_mode === 'off' && !record.decision_llm_enabled
+      && !disabledDecisionAllowed)) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.route_source, ROUTE_SOURCES); enumValue(record.decision_status, DECISION_STATUSES); enumValue(record.egress_status, EGRESS_STATUSES); enumValue(record.observer_status, ['available','unavailable','not_started']);
+  if (isDisabledDecisionState(record, 'decision', 'decision_latency_ms')) throw new Error('AUDIT_SCHEMA_INVALID');
   if (record.proposed_strategy !== null) enumValue(record.proposed_strategy, STRATEGIES);
   if (record.selected_strategy !== null) enumValue(record.selected_strategy, STRATEGIES);
   if ((record.effective_mode === 'shadow' && record.selected_strategy !== null)
@@ -71,7 +85,12 @@ export function validateRoutingAudit(record) {
   exactKeys(record, AUDIT_KEYS);
   if (record.schema_version !== '3' || !Number.isSafeInteger(record.repo_id) || record.repo_id < 1 || !validRepo(record.repo) || !Number.isSafeInteger(record.pr_number) || record.pr_number < 1 || !/^[0-9a-f]{40}$/.test(record.head_sha) || !/^[1-9][0-9]{0,31}$/.test(record.workflow_run_id) || !Number.isSafeInteger(record.run_attempt) || record.run_attempt < 1) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.effective_mode, ['off','shadow','enforce']); enumValue(record.decision_status, DECISION_STATUSES); enumValue(record.egress_status, EGRESS_STATUSES);
-  if (typeof record.decision_llm_enabled !== 'boolean' || (record.effective_mode === 'off' && !record.decision_llm_enabled)) throw new Error('AUDIT_SCHEMA_INVALID');
+  if (isDisabledDecisionState(record, 'audit', 'latency_ms')) throw new Error('AUDIT_SCHEMA_INVALID');
+  const noDecisionRequested = record.decision_status === 'not_requested'
+    && record.selected_strategy === null && record.selected_review_model === null
+    && record.review_quality_measured === false;
+  if (typeof record.decision_llm_enabled !== 'boolean' || (record.effective_mode === 'off' && !record.decision_llm_enabled
+      && !noDecisionRequested && !['disabled', 'deterministic_skip'].includes(record.decision_status))) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.classification_status, CLASSIFICATIONS); enumValue(record.risk_floor, STRATEGIES);
   if (record.selected_strategy !== null) enumValue(record.selected_strategy, STRATEGIES);
   if (record.proposed_strategy !== null) enumValue(record.proposed_strategy, STRATEGIES);
@@ -127,7 +146,7 @@ export function createRoutingLogSummary(record) {
   return Object.freeze({
     effective_mode: record.effective_mode,
     selection_llm_attempted: record.egress_status === 'allowed'
-      && record.decision_status !== 'not_requested'
+      && ['succeeded', 'unavailable', 'invalid_response'].includes(record.decision_status)
       && record.latency_ms !== null,
     selection_llm_succeeded: record.decision_status === 'succeeded',
     selection_llm_status: record.decision_status,
@@ -178,8 +197,11 @@ export function writeRoutingDecision({ runTemp, record, mkdirSync = fs.mkdirSync
   writtenDecisionPaths.add(path);
 }
 
-export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false, catalog, independentTerminal = null, runAttemptId, runAttempt, batchIndex, nextAppendSequence, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
-  const appliedRoute = mode === 'enforce' || (mode === 'off' && decisionLlmEnabled === true);
+export function createAttemptRecorder({ runTemp, mode, decisionLlmEnabled = false,
+  reviewModelRoutingEnabled = false, catalog, independentTerminal = null, runAttemptId, runAttempt,
+  batchIndex, nextAppendSequence, appendFileSync = fs.appendFileSync, mkdirSync = fs.mkdirSync, chmodSync = fs.chmodSync }) {
+  const appliedRoute = mode === 'enforce'
+    || (mode === 'off' && (decisionLlmEnabled === true || reviewModelRoutingEnabled === true));
   if (!['shadow','enforce'].includes(mode) && !appliedRoute) throw new Error('AUDIT_MODE_INVALID');
   if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) throw new Error('AUDIT_EVENT_INVALID: runAttempt must be a positive safe integer');
   const boundRunAttemptId = runAttemptId ?? randomBytes(16).toString('hex');
@@ -229,21 +251,27 @@ export function finalizeRoutingAudit(input) {
   validateRoutingDecisionRecord(decision); assertRunBindingValid(runBinding); assertSerializedRunBindingMatches(runBinding, decision);
   assertRunBindingEquals(runBinding, { workflowRunId: decision.workflow_run_id, runAttempt: decision.run_attempt,
     headSha: decision.head_sha, mode: decision.effective_mode, decisionLlmEnabled: decision.decision_llm_enabled });
-  const appliedRoute = decision.effective_mode === 'enforce' || (decision.effective_mode === 'off' && decision.decision_llm_enabled);
-  if (appliedRoute && Array.isArray(attempts) && attempts.length === 0 && (decision.reviewable_file_count !== 0 || reviewResult?.status !== 'skipped')) throw new Error('AUDIT_EVENT_INVALID');
+  const appliedRoute = runBinding.mode === 'enforce'
+    || (runBinding.mode === 'off' && (runBinding.decisionLlmEnabled === true
+      || runBinding.reviewModelRoutingEnabled === true));
   let chain = attempts;
   let validatedAttempts = { attemptedModels: [], successModel: null };
-  if (appliedRoute && decision.reviewable_file_count > 0) {
-    if (typeof runTemp !== 'string' || !selectedRoute || !certifiedBundle) throw new Error('AUDIT_EVENT_INVALID');
-    try {
-      const path = join(runTemp, 'ocr-routing', 'attempts.ndjson');
-      const lines = fileSystem.readFileSync(path, 'utf8').split(/\r?\n/);
-      if (lines.at(-1) === '') lines.pop();
-      if (lines.length === 0 || lines.some(line => line.trim() === '')) throw new Error('AUDIT_EVENT_INVALID');
-      chain = lines.map(line => JSON.parse(line));
-      if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
-    } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
-    validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle, expectedConcurrency });
+  if (appliedRoute) {
+    if (decision.reviewable_file_count > 0) {
+      if (typeof runTemp !== 'string' || !selectedRoute || !certifiedBundle) throw new Error('AUDIT_EVENT_INVALID');
+      try {
+        const path = join(runTemp, 'ocr-routing', 'attempts.ndjson');
+        const lines = fileSystem.readFileSync(path, 'utf8').split(/\r?\n/);
+        if (lines.at(-1) === '') lines.pop();
+        if (lines.length === 0 || lines.some(line => line.trim() === '')) throw new Error('AUDIT_EVENT_INVALID');
+        chain = lines.map(line => JSON.parse(line));
+        if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
+      } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
+    }
+    validatedAttempts = validateReauthorizedRoutingAttempts({
+      runBinding, reviewableFileCount: decision.reviewable_file_count, reviewStatus: reviewResult?.status,
+      attempts: chain, selectedRoute, certifiedBundle, expectedConcurrency,
+    });
     if (validatedAttempts.independentTerminal && (certifiedBundle.terminalAuthorization.repo_id !== (policy?.repoId ?? policy?.repo_id) ||
         certifiedBundle.terminalAuthorization.repo !== (policy?.repo ?? policy?.repoName))) throw new Error('AUDIT_EVENT_INVALID');
   }
@@ -255,7 +283,7 @@ export function finalizeRoutingAudit(input) {
     validatedAttempts = { attemptedModels: order.completed.map(item => item.model),
       successModel: order.success?.model ?? null,
       successModels: order.success ? [order.success.model] : [] };
-  } else if (appliedRoute && reviewResult?.status === 'skipped' && decision.reviewable_file_count === 0) {
+  } else if (appliedRoute && decision.reviewable_file_count === 0) {
     order = validateAttemptOrder(chain, runBinding, true);
   }
   const status = value => ['passed','failed','not_run'].includes(value) ? value : 'not_run';

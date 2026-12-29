@@ -178,6 +178,30 @@ test('off mode applies a valid decision only with the bound decision LLM opt-in'
   }), /review_model_unavailable/);
 });
 
+test('off mode applies deterministic routing with Decision LLM disabled when separately bound as enabled', () => {
+  const routingBinding = { ...runBinding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const pinned = { catalog: pendingCatalog, evidence: {
+    cliAvailableModels: pinnedInventory.models,
+    index: pinnedIndex,
+    revokedRefs: [],
+    inventorySha256: pinnedIndex.cli_inventory.sha256,
+    cliBinarySha256: pinnedInventory.cli_binary_sha256,
+    readEvidence: readConfig,
+  } };
+  const result = select({
+    mode: 'off',
+    decisionLlmEnabled: false,
+    reviewModelRoutingEnabled: true,
+    runBinding: routingBinding,
+    features: { risk_floor: 'deep' },
+    decision: { status: 'deterministic_skip' },
+    certifiedCatalog: pinned,
+  });
+  assert.equal(result.selectedStrategy, 'deep');
+  assert.equal(result.selectedReviewModel, pendingCatalog.strategies.deep.preferred_model_id);
+  assert.equal(result.decisionStatus, 'deterministic_skip');
+});
+
 test('returned route strings reject newline injection and model IDs are bounded', () => {
   const malicious = structuredClone(certifiedCatalog);
   malicious.strategies.fast.preferred_model_id = `model\nGITHUB_OUTPUT=evil`;

@@ -4,7 +4,7 @@ import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, test } from 'node:test';
-import { createRoutingDecisionRecord, createRoutingLogSummary, finalizeRoutingAudit as finalizeRoutingAuditCore, validateRoutingAudit, validateRoutingDecisionRecord, verifyValidatedResultEvidence, validateRoutingAttempts, assertAuditProtocol } from './ocr-routing-audit.mjs';
+import { createRoutingDecisionRecord, createRoutingLogSummary, finalizeRoutingAudit as finalizeRoutingAuditCore, validateRoutingAudit, validateRoutingDecisionRecord, verifyValidatedResultEvidence, validateRoutingAttempts, validateReauthorizedRoutingAttempts, assertAuditProtocol } from './ocr-routing-audit.mjs';
 import { publishRoutingReview } from './publish-routing-review.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
 import { serializeReviewExecutionBinding, readReviewExecutionConcurrency } from './ocr-run-binding.mjs';
@@ -46,7 +46,11 @@ async function execute(name, imports, env = {}) {
     .replace(/^import (.+?) from '([^']+)';$/gm, (_, names, source) =>
       `const ${names.startsWith('{') ? names.replace(/ as /g, ': ') : `{ default: ${names} }`} = await imports('${source}');`)
     .replace(/\bimport\(/g, 'imports(');
-  const process = { env, exitCode: 0, cwd: () => '.' };
+  const declaredEnv = name === 'Reauthorize routing audit upload'
+    ? Object.fromEntries([...step(name).matchAll(/^          ([A-Z][A-Z0-9_]*): ([^$\n]+)$/gm)]
+      .map(([, key, value]) => [key, value]))
+    : {};
+  const process = { env: { ...env, ...declaredEnv }, exitCode: 0, cwd: () => '.' };
   process.logs = [];
   const console = {
     error: (...values) => process.logs.push(values.join(' ')),
@@ -56,8 +60,9 @@ async function execute(name, imports, env = {}) {
   return process;
 }
 
-function fixture(count = 1) {
-  const decision = createRoutingDecisionRecord({ runBinding: binding,
+function fixture(count = 1, { mode = 'enforce', decisionLlmEnabled = false, reviewModelRoutingEnabled = false } = {}) {
+  const runBinding = { ...binding, mode, decisionLlmEnabled, reviewModelRoutingEnabled };
+  const decision = createRoutingDecisionRecord({ runBinding,
     features: { classification_status: 'unclassified_code', risk_floor: 'deep', reviewable_file_count: count },
     decision: {}, egressStatus: 'denied', route: { proposedStrategy: null, selectedStrategy: count ? 'deep' : null,
       routeSource: count ? 'deterministic_fallback' : 'not_requested', decisionStatus: 'not_requested' },
@@ -99,6 +104,7 @@ function fixture(count = 1) {
   const outputs = [];
   const hostInputs = [];
   const fakeFs = { readFileSync: file => {
+    if (file === resultPath) return Buffer.from(files.get('/tmp/ocr-result.json'));
     if (files.has(file)) return file === '/tmp/ocr-result.json' ? Buffer.from(files.get(file)) : files.get(file);
     if (file.includes('review-model-quota-pools.json')) return JSON.stringify({ schema_version: '1', pools: [] });
     if (file.includes('review-model-catalog.json')) return JSON.stringify(catalog);
@@ -110,18 +116,19 @@ function fixture(count = 1) {
   }, existsSync: file => files.has(file), lstatSync: () => ({ isFile: () => true, isSymbolicLink: () => false }),
   appendFileSync: (_file, value) => outputs.push(value),
   writeFileSync: (file, value) => files.set(file, value) };
-  const selected = { ...route, reviewable_file_count: count, selected_model_id: count ? 'primary' : null,
-    selected_strategy: count ? 'deep' : null };
+  const selected = { ...route, effective_mode: mode, decision_llm_enabled: decisionLlmEnabled,
+    reviewable_file_count: count, selected_model_id: count ? 'primary' : null, selected_strategy: count ? 'deep' : null };
   files.set('/run/ocr-routing/final.json', JSON.stringify(finalizeRoutingAudit({ decision,
     attempts: count ? attempts : [], reviewResult: { status: count ? 'success' : 'skipped' },
-    validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding: binding,
+    validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding,
     policy: { repoId: 7, repo: 'owner/repo', prNumber: 1, review_scope_gap: false, features_incomplete: false,
       selectedReviewModel: selected.selected_model_id }, catalog, selectedRoute: selected, certifiedBundle: bundle,
     runTemp: '/run', resultSha256: crypto.createHash('sha256').update(resultBytes).digest('hex'), fs: fakeFs })));
-  const env = { RUNNER_TEMP: '/run', GITHUB_OUTPUT: '/out', GITHUB_ENV: '/env', DECISION_ROUTING_MODE: 'enforce', COMMIT_SHA: binding.headSha,
+  const env = { RUNNER_TEMP: '/run', GITHUB_OUTPUT: '/out', GITHUB_ENV: '/env', DECISION_ROUTING_MODE: mode,
+    DECISION_LLM_ENABLED: String(decisionLlmEnabled), REVIEW_MODEL_ROUTING_ENABLED: String(reviewModelRoutingEnabled), COMMIT_SHA: binding.headSha,
     GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_REPOSITORY: 'central/repo',
     TARGET_REPO: 'owner/repo', PR_NUMBER: '1', GITHUB_TOKEN: 'target-test', CENTRAL_GITHUB_TOKEN: 'central-test',
-    REVIEW_EXECUTION_BINDING: serializeReviewExecutionBinding(binding, 1),
+    REVIEW_EXECUTION_BINDING: serializeReviewExecutionBinding(runBinding, 1),
     OCR_REVIEW_MODEL_CATALOG_JSON: JSON.stringify(catalog),
     OCR_REVIEW_MODEL_CATALOG_SHA256: reviewModelCatalogSha256(catalog),
     VALIDATION_STATUS: 'passed', HEAD_STATUS: 'passed', DELIVERY_OUTCOME: 'success', ARTIFACT_ID: 'artifact', CHECK_RUN_ID: '1',
@@ -165,9 +172,10 @@ function fixture(count = 1) {
     },
     'node:child_process': { execFileSync: (command, args) => command === 'gh'
       ? args.includes('--jq') ? '7' : JSON.stringify({ id: 7, full_name: args[1].slice(6) }) : '' },
-    'prepare-review-routing.mjs': { createRunBindingFromEnv: () => binding, readSelectedReviewRoute: () => selected },
+    'prepare-review-routing.mjs': { createRunBindingFromEnv: () => runBinding, readSelectedReviewRoute: () => selected },
     'ocr-run-binding.mjs': { createRunBindingFromEnv: env => ({ ...binding, mode: env.DECISION_ROUTING_MODE,
-      decisionLlmEnabled: env.DECISION_LLM_ENABLED === 'true' }), serializeReviewExecutionBinding, readReviewExecutionConcurrency },
+      decisionLlmEnabled: env.DECISION_LLM_ENABLED === 'true',
+      reviewModelRoutingEnabled: env.REVIEW_MODEL_ROUTING_ENABLED === 'true' }), serializeReviewExecutionBinding, readReviewExecutionConcurrency },
     'routing-authorization.mjs': { fetchCurrentRoutingAuthorization: authority, hashRoutingSourceManifest: () => `sha256:${'d'.repeat(64)}` },
     'routing-execution-context.mjs': { readRoutingExecutionContext: () => ({}), revalidateRoutingExecutionContext: revalidate },
     'load-review-certification.mjs': { createRoutingEvidenceReader: () => () => Buffer.from('evidence'),
@@ -232,7 +240,7 @@ function fixture(count = 1) {
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,
       createAttemptRecorder: () => ({ seal() {} }),
       writeRoutingAudit: ({ record }) => files.set('/run/ocr-routing/final.json', JSON.stringify(record)),
-      validateRoutingDecisionRecord, validateRoutingAudit, validateRoutingAttempts, assertAuditProtocol },
+      validateRoutingDecisionRecord, validateRoutingAudit, validateRoutingAttempts, validateReauthorizedRoutingAttempts, assertAuditProtocol },
     'ocr-review-context-compiler.mjs': {
       compileReviewBatches: () => ({ batches: [batch], coverage: { complete: true }, diagnostics: [] }),
       validateBatchPlan: () => ({ complete: true }),
@@ -489,7 +497,7 @@ test('production finalizer supplies the certified route and run path for a nonem
   const env = { ...value.env, OPENCODEREVIEW_VERSION_EXPECTED: '1.15.2',
     OPENCODEREVIEW_VERSION_ACTUAL: '1.15.2', OPENCODEREVIEW_VERSION_MATCH: 'true' };
   const result = await execute('Finalize routing audit', value.imports, env);
-  assert.equal(result.exitCode, 0);
+  assert.equal(result.exitCode, 0, result.logs.join('\n'));
   const summaryLine = result.logs.find(line => line.startsWith('OCR_ROUTING_SUMMARY '));
   assert.ok(summaryLine, 'finalizer must emit OCR_ROUTING_SUMMARY');
   const summary = JSON.parse(summaryLine.slice('OCR_ROUTING_SUMMARY '.length));
@@ -573,8 +581,35 @@ test('OCR_ROUTING_SUMMARY preserves ordinary model IDs containing sk-hyphen sequ
 
 test('production upload reauthorization accepts a normal zero-byte skip stream', async () => {
   const value = fixture(0);
-  const result = await execute('Reauthorize routing audit upload', value.imports, value.env);
-  assert.equal(result.exitCode, 0);
+  const env = { ...value.env };
+  delete env.OCR_RESULT_PATH;
+  const result = await execute('Reauthorize routing audit upload', value.imports, env);
+  assert.equal(result.exitCode, 0, result.logs.join('\n'));
+  assert.ok(value.outputs.includes('AUTHORIZED=true\n'));
+  assert.deepEqual(value.calls, ['authority']);
+});
+
+for (const configuration of [
+  { mode: 'off', reviewModelRoutingEnabled: true, description: 'dynamic routing opt-in' },
+  { mode: 'off', decisionLlmEnabled: true, description: 'legacy Decision LLM opt-in' },
+]) {
+  test(`production upload reauthorization accepts the zero-byte skip in off mode with ${configuration.description}`, async () => {
+    const value = fixture(0, configuration);
+    const env = { ...value.env };
+    delete env.OCR_RESULT_PATH;
+    const result = await execute('Reauthorize routing audit upload', value.imports, env);
+    assert.equal(result.exitCode, 0, result.logs.join('\n'));
+    assert.ok(value.outputs.includes('AUTHORIZED=true\n'), `${result.logs.join('\n')}\n${value.outputs.join('')}`);
+    assert.deepEqual(value.calls, ['authority']);
+  });
+}
+
+test('production upload reauthorization accepts a valid reviewed result without a fixture-supplied result path', async () => {
+  const value = fixture(1);
+  const env = { ...value.env };
+  delete env.OCR_RESULT_PATH;
+  const result = await execute('Reauthorize routing audit upload', value.imports, env);
+  assert.equal(result.exitCode, 0, result.logs.join('\n'));
   assert.ok(value.outputs.includes('AUTHORIZED=true\n'));
   assert.deepEqual(value.calls, ['authority']);
 });
@@ -1096,7 +1131,8 @@ test('production finalization and upload reauthorization require the same truste
     const finalized = await execute('Finalize routing audit', value.imports, env);
     assert.equal(finalized.exitCode, 0, finalized.logs.join('\n'));
     value.outputs.length = 0;
-    assert.equal((await execute('Reauthorize routing audit upload', value.imports, env)).exitCode, 0);
+    const upload = await execute('Reauthorize routing audit upload', value.imports, env);
+    assert.equal(upload.exitCode, 0, upload.logs.join('\n'));
     assert.ok(value.outputs.includes('AUTHORIZED=true\n'));
     const noProtocol = journal.map(({ quota_protocol, quota, append_sequence, ...rest }) => rest);
     for (const invalid of [noProtocol, parallelAuditJournal(concurrency + 1), journal.map((item, i) => i === 0 ? { ...item, quota: undefined } : item)]) {

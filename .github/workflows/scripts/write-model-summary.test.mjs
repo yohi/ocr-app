@@ -67,6 +67,17 @@ test('disabled decision LLM and missing audit never claim model execution', () =
   assert.match(summary, /レビュー試行モデル（監査記録） \| 未確認/);
 });
 
+test('summary distinguishes deterministic routing activation from Decision LLM activation', () => {
+  const summary = formatModelSummary({
+    reviewModelCatalog: catalogFixture,
+    mode: 'off', enabled: 'false', reviewModelRoutingEnabled: 'true',
+    configuredReviewModel: 'gemini-3.8-flash-medium',
+    decision: { decision_status: 'disabled', egress_status: 'not_checked' },
+  });
+  assert.match(summary, /判断特化LLM \| 無効/);
+  assert.match(summary, /動的モデルRouting \| 有効/);
+});
+
 test('untrusted model IDs cannot inject markdown into the GitHub Summary', () => {
   const secret = 'SECRET_SENTINEL';
   const summary = formatModelSummary({

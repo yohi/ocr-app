@@ -27,7 +27,8 @@ function digestMatches(contextDigest, trustedDigest) {
 function validContext(context) {
   const legacyBinding = exact(context?.binding, ['workflowRunId', 'runAttempt', 'headSha', 'mode']);
   const optedInBinding = exact(context?.binding, ['workflowRunId', 'runAttempt', 'headSha', 'mode', 'decisionLlmEnabled']);
-  if (!exact(context, KEYS) || context.schema_version !== '1' || (!legacyBinding && !optedInBinding)
+  const routingBinding = exact(context?.binding, ['workflowRunId', 'runAttempt', 'headSha', 'mode', 'decisionLlmEnabled', 'reviewModelRoutingEnabled']);
+  if (!exact(context, KEYS) || context.schema_version !== '1' || (!legacyBinding && !optedInBinding && !routingBinding)
     || !exact(context.repo_identity, ['repoId', 'fullName', 'headSha'])
     || !exact(context.authorization, ['policy_sha256', 'catalog_sha256', 'source_manifest_sha256', 'approval_refs'])
     || !Array.isArray(context.authorization.approval_refs) || !context.authorization.approval_refs.every(v => typeof v === 'string')
@@ -71,7 +72,7 @@ export function readRoutingExecutionContext({ runTemp, expectedBinding, fileSyst
     if (bytes.byteLength > LIMIT) return failure(INVALID, 'CONTEXT_READ_INVALID');
     const context = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     if (!validContext(context)) return failure(INVALID, 'CONTEXT_SCHEMA_INVALID');
-    try { assertRunBindingEquals(expectedBinding, context.binding); }
+    try { assertRunBindingEquals(expectedBinding, context.binding, true); }
     catch { return failure(INVALID, 'RUN_BINDING_MISMATCH'); }
     return context;
   } catch (error) {
@@ -83,16 +84,17 @@ export function readRoutingExecutionContext({ runTemp, expectedBinding, fileSyst
 export function revalidateRoutingExecutionContext({ context, expectedBinding, trustedInputs, repoIdentity, now, cliBinarySha256 }) {
   try {
     if (!validContext(context)) return failure(INVALID, 'CONTEXT_SCHEMA_INVALID');
-    try { assertRunBindingEquals(expectedBinding, context.binding); }
+    try { assertRunBindingEquals(expectedBinding, context.binding, true); }
     catch { return failure(INVALID, 'RUN_BINDING_MISMATCH'); }
-    const globalOptIn = expectedBinding.mode === 'off' && expectedBinding.decisionLlmEnabled === true;
+    const offModeRouting = expectedBinding.mode === 'off'
+      && (expectedBinding.decisionLlmEnabled === true || expectedBinding.reviewModelRoutingEnabled === true);
     if (context.repo_identity.repoId !== repoIdentity.repo_id || context.repo_identity.fullName !== repoIdentity.full_name
       || context.repo_identity.headSha !== expectedBinding.headSha) return failure(INVALID, 'REPO_IDENTITY_MISMATCH');
     if (!digestMatches(context.authorization.policy_sha256, trustedInputs.policySha256)) return failure(INVALID, 'POLICY_DIGEST_MISMATCH');
     if (!digestMatches(context.authorization.catalog_sha256, trustedInputs.catalogSha256)) return failure(INVALID, 'CATALOG_DIGEST_MISMATCH');
     if (!digestMatches(context.authorization.source_manifest_sha256, trustedInputs.sourceManifestSha256)) return failure(INVALID, 'SOURCE_MANIFEST_MISMATCH');
     let startupAuthorization;
-    if (globalOptIn) {
+    if (offModeRouting) {
       if (context.authorization.approval_refs.length !== 0) return failure(INVALID, 'OPT_IN_APPROVAL_REFS_INVALID');
       startupAuthorization = { authorized: true, reason: 'GLOBAL_FLAG', approvalRefs: [] };
     } else {
@@ -111,7 +113,7 @@ export function revalidateRoutingExecutionContext({ context, expectedBinding, tr
     let certifiedBundle = null;
     if (trustedInputs.needsModel) {
       if (trustedInputs.index?.cli_inventory?.sha256 !== context.cli_inventory_sha256) return failure(DENIED, 'CLI_INVENTORY_DIGEST_MISMATCH');
-      if (globalOptIn) {
+      if (offModeRouting) {
         if (context.certification_refs.length !== 0) return failure(INVALID, 'OPT_IN_CERTIFICATION_REFS_INVALID');
         const pinned = loadPinnedCliInventory({ index: trustedInputs.index,
           readEvidence: trustedInputs.readEvidence, cliBinarySha256 });

@@ -413,12 +413,16 @@ OCR Engineは変更差分をバッチに分割し、各バッチを逐次レビ�
 
 タイムアウト時は、Hostが実際に観測した最終候補のタイムアウトに限り、失敗したバッチを最大3個の小さいバッチへ再分割して一度だけ再処理します（1 runにつき実効Worker数まで、逐次1・並列2〜3グループ、最大9追加子バッチ、元バッチを含む最大100実行）。回復開始前に全子バッチ分の共有予算を予約し、再帰的な再分割は行いません。全変更レコード・Prompt上限・実行Receiptを再検証し、再処理が失敗・再分割不能・予算不足の場合は後続バッチを打ち切ります。別Workerの停止で新規実行を禁止しても、全子バッチが正常完了済みの親結果は確定できます（HEAD不一致・監査不完全・Receipt失敗時を除く）。レビュー全体の成功には引き続き全Coverageが必要です。成功済みバッチは再実行しません。`OCR_TIMEOUT_RECOVERY=false` で従来のタイムアウト処理に戻せます。レビュー失敗時はThread Resolutionを実行しません。
 
-同一PRのWorkflowは従来どおり直列に集約します。準備前・各バッチ前・実行中（15秒間隔、HEAD APIの通信上限5秒）にGitHub上の現在HEADを確認し、不一致または確認不能なら旧レビューを協調停止します。実行中のCLIを終了し、未実行バッチを成功扱いせず、既存の最終HEAD検証を維持します。GitHub Actionsの強制キャンセルは有効化せず、可能な範囲で監査とCheck Runの終了処理を維持します。並列実行は `OCR_REVIEW_CONCURRENCY`（1〜3、既定1）で有効化できます。off+Decisionまたはenforceのみ適用し、それ以外は逐次実行です。各Workerは独立したprompt-only cwdとCLI HOMEを使用し、許可されたCLI設定・OAuthファイルだけを一時領域に複製します。初回試行・回復probeはPoolごとに単独実行し、成功確認済みPoolを並列利用します。429発生後は新規試行を抑止し、既に許可された試行の完了を記録します。全Workerの終了後に監査を確定し、`OCR_REVIEW_CONCURRENCY=1` で従来経路へ戻せます。CLIの実同時実行とOAuth更新の挙動は実環境で確認が必要です。
+同一PRのWorkflowは従来どおり直列に集約します。準備前・各バッチ前・実行中（15秒間隔、HEAD APIの通信上限5秒）にGitHub上の現在HEADを確認し、不一致または確認不能なら旧レビューを協調停止します。実行中のCLIを終了し、未実行バッチを成功扱いせず、既存の最終HEAD検証を維持します。GitHub Actionsの強制キャンセルは有効化せず、可能な範囲で監査とCheck Runの終了処理を維持します。並列実行は `OCR_REVIEW_CONCURRENCY`（1〜3、既定1）で設定できます。offモードでは `DECISION_LLM_ENABLED=true` または `REVIEW_MODEL_ROUTING_ENABLED=true` のいずれかの場合、または `DECISION_ROUTING_MODE=enforce` の場合に許可され、それ以外は逐次実行です。各Workerは独立したprompt-only cwdとCLI HOMEを使用し、許可されたCLI設定・OAuthファイルだけを一時領域に複製します。初回試行・回復probeはPoolごとに単独実行し、成功確認済みPoolを並列利用します。429発生後は新規試行を抑止し、既に許可された試行の完了を記録します。全Workerの終了後に監査を確定し、`OCR_REVIEW_CONCURRENCY=1` で従来経路へ戻せます。CLIの実同時実行とOAuth更新の挙動は実環境で確認が必要です。
 
 ### 判断特化LLM（Decisions API）の設定
 
 判断特化LLMはレビューを実行するLLMとは別に、PRメタデータからレビュー戦略を選択します。
 `DECISION_LLM_ENABLED=true` で有効化されます。
+動的なレビュー候補選択は独立して `REVIEW_MODEL_ROUTING_ENABLED=true` で有効化できます。
+未設定時は `false` となり、従来どおり `DECISION_LLM_ENABLED=true` が off モードでのRouting起動条件です。
+新フラグだけを有効にした場合、Decision LLM APIは呼び出さず決定論的なRoutingを行います。
+旧動作へ戻すには `REVIEW_MODEL_ROUTING_ENABLED=false`（またはVariableを削除）にします。
 
 | 名前 | 種別 | 説明 |
 | --- | --- | --- |

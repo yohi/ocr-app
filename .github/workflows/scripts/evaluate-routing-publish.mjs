@@ -33,8 +33,12 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
   try {
     assertSerializedRunBindingMatches(expectedBinding, decisionRecord);
     assertSerializedRunBindingMatches(expectedBinding, finalAudit);
-    assertRunBindingEquals(expectedBinding, { workflowRunId: decisionRecord.workflow_run_id, runAttempt: decisionRecord.run_attempt, headSha: decisionRecord.head_sha, mode: decisionRecord.effective_mode });
-    assertRunBindingEquals(expectedBinding, { workflowRunId: finalAudit.workflow_run_id, runAttempt: finalAudit.run_attempt, headSha: finalAudit.head_sha, mode: finalAudit.effective_mode });
+    assertRunBindingEquals(expectedBinding, { workflowRunId: decisionRecord.workflow_run_id, runAttempt: decisionRecord.run_attempt,
+      headSha: decisionRecord.head_sha, mode: decisionRecord.effective_mode,
+      decisionLlmEnabled: decisionRecord.decision_llm_enabled });
+    assertRunBindingEquals(expectedBinding, { workflowRunId: finalAudit.workflow_run_id, runAttempt: finalAudit.run_attempt,
+      headSha: finalAudit.head_sha, mode: finalAudit.effective_mode,
+      decisionLlmEnabled: finalAudit.decision_llm_enabled });
   } catch { return result('RUN_BINDING_MISMATCH'); }
   try {
     assertReviewConcurrency(expectedBinding, expectedConcurrency);
@@ -65,7 +69,9 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
   } else {
     let validation;
     try {
-      validation = validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency });
+      validation = validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency,
+        requirePinnedCertification: expectedBinding.mode === 'off'
+          && (expectedBinding.decisionLlmEnabled === true || expectedBinding.reviewModelRoutingEnabled === true) });
     }
     catch { return result('ROUTE_ATTEMPT_MISMATCH'); }
     const successModels = validation.successModels ?? (validation.successModel ? [validation.successModel] : []);
