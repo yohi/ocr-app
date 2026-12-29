@@ -327,16 +327,19 @@ async function withGlobalOptInPreparation(decisionResponse, verify) {
   }
 }
 
-test('explicit routing activation without Decision LLM selects the pinned model and makes no Decision API request', async () => {
-  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-decision-disabled-'));
+async function prepareExplicitOffModeRoute({ prefix, decisionLlmEnabled, reviewModelRoutingEnabled, reviewModel }) {
+  const runTemp = mkdtempSync(join(tmpdir(), prefix));
   const fixture = certificationFixture();
   const targetRepo = 'justice/repo';
   let decisionPosts = 0;
-  const environment = { ...env('off'), REVIEW_MODEL_ROUTING_ENABLED: 'true', DECISION_LLM_ENABLED: 'false',
+  const environment = { ...env('off'),
+    REVIEW_MODEL_ROUTING_ENABLED: reviewModelRoutingEnabled ? 'true' : 'false',
+    DECISION_LLM_ENABLED: decisionLlmEnabled ? 'true' : 'false',
     RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: targetRepo,
-    GITHUB_TOKEN: 'target-app-token', GITHUB_REPOSITORY: 'owner/repo' };
-  writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
+    GITHUB_TOKEN: 'target-app-token', GITHUB_REPOSITORY: 'owner/repo',
+    ...(reviewModel ? { OCR_LLM_MODEL: reviewModel } : {}) };
   try {
+    writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
     const result = await prepareRoutingStep({
       env: environment,
       trustedInputs: fixture.trust,
@@ -350,49 +353,35 @@ test('explicit routing activation without Decision LLM selects the pinned model 
       },
       runGit: runGitFixture('a'.repeat(40), 'b'.repeat(40), targetRepo),
     });
-    assert.equal(decisionPosts, 0);
-    assert.equal(result.route.selected_model_id, 'certified-primary');
-    assert.equal(result.route.decision_llm_enabled, false);
-    assert.equal(result.route.decision_status, 'disabled');
-    assert.equal(result.route.terminal_model_id, null);
-    assert.equal(result.decisionRecord.egress_status, 'not_checked');
+    return { result, decisionPosts };
   } finally {
     rmSync(runTemp, { recursive: true, force: true });
   }
+}
+
+test('explicit routing activation without Decision LLM selects the pinned model and makes no Decision API request', async () => {
+  const { result, decisionPosts } = await prepareExplicitOffModeRoute({
+    prefix: 'ocr-routing-decision-disabled-', decisionLlmEnabled: false, reviewModelRoutingEnabled: true,
+  });
+  assert.equal(decisionPosts, 0);
+  assert.equal(result.route.selected_model_id, 'certified-primary');
+  assert.equal(result.route.decision_llm_enabled, false);
+  assert.equal(result.route.decision_status, 'disabled');
+  assert.equal(result.route.terminal_model_id, null);
+  assert.equal(result.decisionRecord.egress_status, 'not_checked');
 });
 
 test('fixed Floor and Ceiling skip Decision API despite an enabled Decision LLM', async () => {
-  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-deterministic-skip-'));
-  const fixture = certificationFixture();
-  const targetRepo = 'justice/repo';
-  let decisionPosts = 0;
-  const environment = { ...env('off'), DECISION_LLM_ENABLED: 'true',
-    RUNNER_TEMP: runTemp, OCR_PREVIEW_PATH: join(runTemp, 'preview.json'), BASE_REF: 'main', TARGET_REPO: targetRepo,
-    GITHUB_TOKEN: 'target-app-token', GITHUB_REPOSITORY: 'owner/repo', OCR_LLM_MODEL: 'gemini-3.8-flash-medium' };
-  writeFileSync(environment.OCR_PREVIEW_PATH, JSON.stringify({ reviewable_files: [{ path: 'src/example.js' }] }));
-  try {
-    const result = await prepareRoutingStep({
-      env: environment,
-      trustedInputs: fixture.trust,
-      now: () => '2028-01-01T00:00:00.000Z',
-      fetchRepoIdentity: async ({ fullName }) => fullName === targetRepo
-        ? { id: 2, full_name: targetRepo } : { id: 1, full_name: 'owner/repo' },
-      readCliIdentity: async () => ({ binarySha256: hash(fixture.binary) }),
-      fetchImpl: async (_url, options) => {
-        if (options.method === 'POST') decisionPosts++;
-        return { ok: true, json: async () => ({ id: 2, full_name: targetRepo, private: true, visibility: 'private' }) };
-      },
-      runGit: runGitFixture('a'.repeat(40), 'b'.repeat(40), targetRepo),
-    });
-    assert.equal(decisionPosts, 0);
-    assert.equal(result.route.selected_model_id, 'certified-primary');
-    assert.equal(result.route.decision_status, 'deterministic_skip');
-    assert.equal(result.route.terminal_model_id, 'gemini-3.8-flash-medium');
-    assert.equal(result.decisionRecord.decision_latency_ms, null);
-    assert.equal(result.decisionRecord.egress_status, 'not_checked');
-  } finally {
-    rmSync(runTemp, { recursive: true, force: true });
-  }
+  const { result, decisionPosts } = await prepareExplicitOffModeRoute({
+    prefix: 'ocr-routing-deterministic-skip-', decisionLlmEnabled: true, reviewModelRoutingEnabled: false,
+    reviewModel: 'gemini-3.8-flash-medium',
+  });
+  assert.equal(decisionPosts, 0);
+  assert.equal(result.route.selected_model_id, 'certified-primary');
+  assert.equal(result.route.decision_status, 'deterministic_skip');
+  assert.equal(result.route.terminal_model_id, 'gemini-3.8-flash-medium');
+  assert.equal(result.decisionRecord.decision_latency_ms, null);
+  assert.equal(result.decisionRecord.egress_status, 'not_checked');
 });
 
 test('off mode with the global flag uses pinned models and records a deterministic Decision skip', async () => {
