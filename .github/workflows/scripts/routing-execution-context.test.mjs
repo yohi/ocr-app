@@ -105,6 +105,23 @@ test('seals independent off-mode routing activation with Decision LLM disabled',
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('rejects a persisted full context binding that omits an expected enabled Routing flag', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'routing-context-missing-routing-flag-'));
+  const expectedBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const missing = { ...expectedBinding };
+  delete missing.reviewModelRoutingEnabled;
+  const path = join(dir, 'ocr-routing-execution-context.json');
+  try {
+    for (const persistedBinding of [missing, { ...expectedBinding, reviewModelRoutingEnabled: false },
+      { ...expectedBinding, reviewModelRoutingEnabled: 'true' }]) {
+      writeFileSync(path, JSON.stringify({ ...context, binding: persistedBinding }));
+      assert.throws(() => readRoutingExecutionContext({ runTemp: dir, expectedBinding }),
+        { code: 'ROUTING_EXECUTION_CONTEXT_INVALID' });
+      rmSync(path);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('rejects malformed, linked, oversized and run-mismatched context before consumer activity', () => {
   const dir = mkdtempSync(join(tmpdir(), 'routing-context-'));
   const path = join(dir, 'ocr-routing-execution-context.json');

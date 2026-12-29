@@ -439,6 +439,137 @@ test('route validation rejects out-of-chain models and unavailable bundle models
   assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: { selected_model_id: deepModel, fallback_models: [], selected_strategy: 'deep' }, certifiedBundle: { ...bundle, catalog: { models: [{ model_id: deepModel, capability_tier: 'fast' }] } } }), { message: 'AUDIT_EVENT_INVALID' });
 });
 
+test('off-mode Routing-only attempts require non-revoked pinned model and CLI approvals', () => {
+  const selectedRoute = {
+    effective_mode: 'off', decision_llm_enabled: false,
+    selected_model_id: deepModel, fallback_models: [], selected_strategy: 'deep',
+  };
+  const chain = [
+    event({ event: 'attempt_started' }),
+    event({ event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10 }),
+    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 10, host_status: 'success' }),
+  ];
+  const model = realCatalog.models.find(item => item.model_id === deepModel);
+  const modelApprovalRef = pinnedIndex.certifications.find(item =>
+    `sha256:${item.sha256}` === model.certification_reference).approval_ref;
+  const bundle = revokedRefs => ({ catalog: realCatalog, evidence: {
+    ...pinnedEvidence(revokedRefs), certification_refs: realBundle.evidence.certification_refs,
+  } });
+
+  assert.doesNotThrow(() => validateRoutingAttempts({
+    attempts: chain, selectedRoute, certifiedBundle: bundle([]), requirePinnedCertification: true,
+  }));
+  for (const ref of [modelApprovalRef, pinnedIndex.cli_inventory.approval_ref]) {
+    assert.throws(() => validateRoutingAttempts({
+      attempts: chain, selectedRoute, certifiedBundle: bundle([ref]), requirePinnedCertification: true,
+    }), { message: 'AUDIT_EVENT_INVALID' });
+  }
+});
+
+test('final audit rejects an off-mode Routing-only Host success after a pinned approval is revoked', () => {
+  const runBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const selectedRoute = {
+    effective_mode: 'off', decision_llm_enabled: false,
+    selected_model_id: deepModel, fallback_models: [], selected_strategy: 'deep',
+  };
+  const chain = [
+    event({ event: 'attempt_started' }),
+    event({ event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10 }),
+    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 10, host_status: 'success' }),
+  ];
+  const model = realCatalog.models.find(item => item.model_id === deepModel);
+  const modelApprovalRef = pinnedIndex.certifications.find(item =>
+    `sha256:${item.sha256}` === model.certification_reference).approval_ref;
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-only-finalize-'));
+  mkdirSync(join(runTemp, 'ocr-routing'));
+  writeFileSync(join(runTemp, 'ocr-routing', 'attempts.ndjson'), `${chain.map(JSON.stringify).join('\n')}\n`);
+  const decisionRecord = createRoutingDecisionRecord({ runBinding, features, decision: { latencyMs: null, cost: null },
+    egressStatus: 'not_checked', route: { ...route, decisionStatus: 'disabled' }, policyVersions: versions });
+  try {
+    const accepted = finalizeRoutingAudit({
+      decision: decisionRecord, attempts: chain, reviewResult: { status: 'success' },
+      validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding,
+      policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
+        proposedReviewModel: deepModel, selectedReviewModel: deepModel,
+        review_scope_gap: false, features_incomplete: false },
+      catalog: realCatalog, selectedRoute,
+      certifiedBundle: { catalog: realCatalog, evidence: { ...pinnedEvidence(),
+        certification_refs: realBundle.evidence.certification_refs } }, runTemp,
+    });
+    assert.equal(accepted.host_success_model, deepModel);
+    for (const ref of [modelApprovalRef, pinnedIndex.cli_inventory.approval_ref]) {
+      assert.throws(() => finalizeRoutingAudit({
+        decision: decisionRecord, attempts: chain, reviewResult: { status: 'success' },
+        validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding,
+        policy: { repoId: 42, repo: 'owner/repo', prNumber: 7, review_scope_gap: false, features_incomplete: false },
+        catalog: realCatalog, selectedRoute,
+        certifiedBundle: { catalog: realCatalog, evidence: { ...pinnedEvidence([ref]),
+          certification_refs: realBundle.evidence.certification_refs } }, runTemp,
+      }), { message: 'AUDIT_EVENT_INVALID' });
+    }
+  } finally { rmSync(runTemp, { recursive: true, force: true }); }
+});
+
+test('publish reauthorization rejects revoked pinned approvals after Host success', () => {
+  const runBinding = { ...binding, reviewModelRoutingEnabled: true };
+  const selectedRoute = {
+    effective_mode: 'enforce', decision_llm_enabled: false,
+    selected_model_id: deepModel, fallback_models: realCatalog.models.find(item => item.model_id === deepModel).allowed_fallbacks,
+    selected_strategy: 'deep', proposed_strategy: 'deep',
+  };
+  const chain = [
+    event({ event: 'attempt_started' }),
+    event({ event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10 }),
+    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 10, host_status: 'success' }),
+  ];
+  const approvedRefs = realCatalog.models.filter(item => item.certification_status === 'certified').map(item => ({
+    certification_reference: item.certification_reference, model_id: item.model_id,
+    capability_tier: item.capability_tier, catalog_version: item.catalog_version,
+  }));
+  const evidenceFor = revokedRefs => ({
+    ...pinnedEvidence(revokedRefs),
+    certification_refs: approvedRefs,
+    verifiedCertificationRefs: approvedRefs,
+  });
+  const decisionRecord = createRoutingDecisionRecord({
+    runBinding, features, decision: { latencyMs: null, cost: null }, egressStatus: 'denied', route,
+    policyVersions: { policyVersion: versions.policyVersion, modelCatalogVersion: realCatalog.catalog_version },
+  });
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-upload-recheck-'));
+  mkdirSync(join(runTemp, 'ocr-routing'));
+  writeFileSync(join(runTemp, 'ocr-routing', 'attempts.ndjson'), `${chain.map(JSON.stringify).join('\n')}\n`);
+  try {
+    const initialBundle = { catalog: realCatalog, evidence: evidenceFor([]) };
+    const finalAudit = finalizeRoutingAudit({
+      decision: decisionRecord, attempts: chain, reviewResult: { status: 'success' },
+      validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding,
+      policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
+        proposedReviewModel: deepModel, selectedReviewModel: deepModel,
+        review_scope_gap: false, features_incomplete: false },
+      catalog: realCatalog, selectedRoute, certifiedBundle: initialBundle, runTemp,
+    });
+    const common = {
+      mode: 'enforce', expectedBinding: runBinding, decisionRecord, finalAudit,
+      delivery: { outcome: 'success', artifactId: 'artifact-1', runId: runBinding.workflowRunId,
+        runAttempt: runBinding.runAttempt },
+      checkRunId: 'check-1', startupAuthorization: { authorized: true, approvalRefs: [] },
+      headSha: runBinding.headSha, selectedRoute, attempts: chain,
+    };
+    const authorized = evaluatePublishEligibility({ ...common, certifiedBundle: initialBundle });
+    assert.equal(authorized.authorized, true, authorized.reason);
+    const model = realCatalog.models.find(item => item.model_id === deepModel);
+    const modelApprovalRef = pinnedIndex.certifications.find(item =>
+      `sha256:${item.sha256}` === model.certification_reference).approval_ref;
+    for (const ref of [modelApprovalRef, pinnedIndex.cli_inventory.approval_ref]) {
+      const rejected = evaluatePublishEligibility({
+        ...common, certifiedBundle: { catalog: realCatalog, evidence: evidenceFor([ref]) },
+      });
+      assert.equal(rejected.authorized, false, `revoked approval ${ref} must be rejected`);
+      assert.equal(rejected.reason, 'ROUTE_ATTEMPT_MISMATCH');
+    }
+  } finally { rmSync(runTemp, { recursive: true, force: true }); }
+});
+
 test('route validation accepts failed Host completion without completed attempts', () => {
   const failedChain = [event({ event: 'host_completed', attempt_index: null, model: null, result: null, host_status: 'failed' })];
   const bundle = { catalog, evidence: { certification_refs: [], cli_available_models: [] } };
@@ -499,6 +630,31 @@ test('zero-review skip permits an empty event chain', () => {
   const result = finalizeRoutingAudit({ decision: emptyDecision, attempts: [], reviewResult: { status: 'skipped' }, validation: { status: 'not_run' }, headCheck: { status: 'not_run' }, runBinding: binding, policy: { repoId: 42, repo: 'owner/repo', prNumber: 7, review_scope_gap: false, features_incomplete: false }, catalog });
   assert.equal(result.executed_review_model, null);
   assert.throws(() => finalizeRoutingAudit({ decision: emptyDecision, attempts: [], reviewResult: { status: 'success' }, validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding: binding, policy: { repoId: 42, repo: 'owner/repo', prNumber: 7, review_scope_gap: false, features_incomplete: false }, catalog }), { message: 'AUDIT_EVENT_INVALID' });
+});
+
+test('off-mode Routing-only zero-review skip requires empty attempts and skipped Host status', () => {
+  const runBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const decisionRecord = createRoutingDecisionRecord({
+    runBinding, features: { ...features, reviewable_file_count: 0 },
+    decision: { latencyMs: null, cost: null }, egressStatus: 'denied',
+    route: { ...route, selectedStrategy: null, decisionStatus: 'not_requested' },
+    policyVersions: versions,
+  });
+  const common = {
+    decision: decisionRecord, attempts: [], runBinding,
+    validation: { status: 'not_run' }, headCheck: { status: 'not_run' },
+    policy: { repoId: 42, repo: 'owner/repo', prNumber: 7, review_scope_gap: false, features_incomplete: false },
+    catalog,
+  };
+  const skipped = finalizeRoutingAudit({ ...common, reviewResult: { status: 'skipped' } });
+  assert.equal(skipped.review_quality_measured, false);
+  assert.equal(skipped.host_success_model, null);
+  assert.equal(skipped.executed_review_model, null);
+  assert.deepEqual(skipped.attempted_review_models, []);
+  for (const status of ['success', 'failed']) {
+    assert.throws(() => finalizeRoutingAudit({ ...common, reviewResult: { status } }),
+      { message: 'AUDIT_EVENT_INVALID' });
+  }
 });
 
 test('shadow successful review records completed, success, and executed models without enforce events', () => {

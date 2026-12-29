@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRunBindingFromEnv, assertRunBindingValid, assertRunBindingEquals, assertSerializedRunBindingMatches } from './ocr-run-binding.mjs';
+import {
+  createRunBindingFromEnv,
+  assertRunBindingValid,
+  assertRunBindingEquals,
+  assertSerializedRunBindingMatches,
+  serializeReviewExecutionBinding,
+  readReviewExecutionConcurrency,
+} from './ocr-run-binding.mjs';
 
 const sha = 'A'.repeat(40);
 const env = (overrides = {}) => ({ GITHUB_RUN_ID: '9007199254740993', GITHUB_RUN_ATTEMPT: '2', COMMIT_SHA: sha, DECISION_ROUTING_MODE: 'shadow', ...overrides });
@@ -45,6 +52,43 @@ test('review model routing activation remains independent from the Decision LLM 
   }));
   assert.equal(legacyDecision.decisionLlmEnabled, true);
   assert.equal(legacyDecision.reviewModelRoutingEnabled, false);
+});
+
+test('complete bindings require an expected enabled Routing flag while partial records remain compatible', () => {
+  const expected = createRunBindingFromEnv(env({
+    DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'false', REVIEW_MODEL_ROUTING_ENABLED: 'true',
+  }));
+  const missing = { ...expected };
+  delete missing.reviewModelRoutingEnabled;
+
+  assert.throws(() => assertRunBindingEquals(expected, missing, true), { code: 'RUN_BINDING_MISMATCH' });
+  assert.throws(() => assertRunBindingEquals(expected, { ...expected, reviewModelRoutingEnabled: false }, true),
+    { code: 'RUN_BINDING_MISMATCH' });
+  for (const malformed of [null, 'true', 1]) {
+    assert.throws(() => assertRunBindingEquals(expected, { ...expected, reviewModelRoutingEnabled: malformed }, true),
+      { code: 'RUN_BINDING_MISMATCH' });
+  }
+  assert.doesNotThrow(() => assertRunBindingEquals(expected, expected, true));
+  assert.doesNotThrow(() => assertRunBindingEquals({ ...expected, reviewModelRoutingEnabled: false }, {
+    ...expected, reviewModelRoutingEnabled: false,
+  }, true));
+  const bothFlags = createRunBindingFromEnv(env({
+    DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'true', REVIEW_MODEL_ROUTING_ENABLED: 'true',
+  }));
+  assert.doesNotThrow(() => assertRunBindingEquals(bothFlags, bothFlags, true));
+  assert.doesNotThrow(() => assertRunBindingEquals(expected, missing));
+  assert.doesNotThrow(() => assertSerializedRunBindingMatches(expected, {
+    workflow_run_id: expected.workflowRunId, run_attempt: expected.runAttempt, head_sha: expected.headSha,
+    effective_mode: expected.mode, decision_llm_enabled: false,
+  }));
+  const concurrencyRecord = JSON.parse(serializeReviewExecutionBinding(expected, 1));
+  assert.equal(readReviewExecutionConcurrency(JSON.stringify(concurrencyRecord), expected), 1);
+  for (const actualBinding of [missing, { ...expected, reviewModelRoutingEnabled: false },
+    { ...expected, reviewModelRoutingEnabled: 'true' }]) {
+    assert.throws(() => readReviewExecutionConcurrency(JSON.stringify({
+      ...concurrencyRecord, binding: actualBinding,
+    }), expected), error => ['RUN_BINDING_INVALID', 'RUN_BINDING_MISMATCH'].includes(error.code));
+  }
 });
 
 test('accepts off mode only as a valid bound routing mode', () => {

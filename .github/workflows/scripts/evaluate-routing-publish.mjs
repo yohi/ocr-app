@@ -65,7 +65,8 @@ export function evaluatePublishEligibility({ mode, expectedBinding, decisionReco
   } else {
     let validation;
     try {
-      validation = validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency });
+      validation = validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency,
+        requirePinnedCertification: expectedBinding.reviewModelRoutingEnabled === true });
     }
     catch { return result('ROUTE_ATTEMPT_MISMATCH'); }
     const successModels = validation.successModels ?? (validation.successModel ? [validation.successModel] : []);

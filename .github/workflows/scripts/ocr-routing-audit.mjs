@@ -247,9 +247,9 @@ export function finalizeRoutingAudit(input) {
   validateRoutingDecisionRecord(decision); assertRunBindingValid(runBinding); assertSerializedRunBindingMatches(runBinding, decision);
   assertRunBindingEquals(runBinding, { workflowRunId: decision.workflow_run_id, runAttempt: decision.run_attempt,
     headSha: decision.head_sha, mode: decision.effective_mode, decisionLlmEnabled: decision.decision_llm_enabled });
-  const appliedRoute = decision.effective_mode === 'enforce'
-    || (decision.effective_mode === 'off' && (decision.decision_llm_enabled
-      || ['disabled', 'deterministic_skip'].includes(decision.decision_status)));
+  const appliedRoute = runBinding.mode === 'enforce'
+    || (runBinding.mode === 'off' && (runBinding.decisionLlmEnabled === true
+      || runBinding.reviewModelRoutingEnabled === true));
   if (appliedRoute && Array.isArray(attempts) && attempts.length === 0 && (decision.reviewable_file_count !== 0 || reviewResult?.status !== 'skipped')) throw new Error('AUDIT_EVENT_INVALID');
   let chain = attempts;
   let validatedAttempts = { attemptedModels: [], successModel: null };
@@ -263,7 +263,8 @@ export function finalizeRoutingAudit(input) {
       chain = lines.map(line => JSON.parse(line));
       if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
     } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
-    validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle, expectedConcurrency });
+    validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle, expectedConcurrency,
+      requirePinnedCertification: runBinding.reviewModelRoutingEnabled === true });
     if (validatedAttempts.independentTerminal && (certifiedBundle.terminalAuthorization.repo_id !== (policy?.repoId ?? policy?.repo_id) ||
         certifiedBundle.terminalAuthorization.repo !== (policy?.repo ?? policy?.repoName))) throw new Error('AUDIT_EVENT_INVALID');
   }

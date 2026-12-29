@@ -72,7 +72,7 @@ export function readRoutingExecutionContext({ runTemp, expectedBinding, fileSyst
     if (bytes.byteLength > LIMIT) return failure(INVALID, 'CONTEXT_READ_INVALID');
     const context = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     if (!validContext(context)) return failure(INVALID, 'CONTEXT_SCHEMA_INVALID');
-    try { assertRunBindingEquals(expectedBinding, context.binding); }
+    try { assertRunBindingEquals(expectedBinding, context.binding, true); }
     catch { return failure(INVALID, 'RUN_BINDING_MISMATCH'); }
     return context;
   } catch (error) {
@@ -84,7 +84,7 @@ export function readRoutingExecutionContext({ runTemp, expectedBinding, fileSyst
 export function revalidateRoutingExecutionContext({ context, expectedBinding, trustedInputs, repoIdentity, now, cliBinarySha256 }) {
   try {
     if (!validContext(context)) return failure(INVALID, 'CONTEXT_SCHEMA_INVALID');
-    try { assertRunBindingEquals(expectedBinding, context.binding); }
+    try { assertRunBindingEquals(expectedBinding, context.binding, true); }
     catch { return failure(INVALID, 'RUN_BINDING_MISMATCH'); }
     const offModeRouting = expectedBinding.mode === 'off'
       && (expectedBinding.decisionLlmEnabled === true || expectedBinding.reviewModelRoutingEnabled === true);

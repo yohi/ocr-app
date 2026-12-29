@@ -33,13 +33,13 @@ export function createRunBindingFromEnv(env) {
     reviewModelRoutingEnabled: reviewModelRoutingEnabled === 'true' };
 }
 
-export function assertRunBindingEquals(expected, actual) {
+export function assertRunBindingEquals(expected, actual, requireRoutingFlag = false) {
   assertRunBindingValid(expected);
   const expectedDecisionFlag = expected.decisionLlmEnabled ?? false;
   const actualDecisionFlag = actual?.decisionLlmEnabled ?? false;
   const expectedRoutingFlag = expected.reviewModelRoutingEnabled ?? false;
   const actualRoutingFlag = actual?.reviewModelRoutingEnabled ?? false;
-  if (!actual || typeof actual !== 'object' || typeof actual.workflowRunId !== 'string' || typeof actual.runAttempt !== 'number' || typeof actual.headSha !== 'string' || typeof actual.mode !== 'string' || (Object.hasOwn(actual, 'decisionLlmEnabled') && typeof actual.decisionLlmEnabled !== 'boolean') || (Object.hasOwn(actual, 'reviewModelRoutingEnabled') && typeof actual.reviewModelRoutingEnabled !== 'boolean') || expected.workflowRunId !== actual.workflowRunId || expected.runAttempt !== actual.runAttempt || expected.headSha !== actual.headSha || expected.mode !== actual.mode || expectedDecisionFlag !== actualDecisionFlag || (Object.hasOwn(actual, 'reviewModelRoutingEnabled') && expectedRoutingFlag !== actualRoutingFlag)) fail(RUN_BINDING_MISMATCH);
+  if (!actual || typeof actual !== 'object' || typeof actual.workflowRunId !== 'string' || typeof actual.runAttempt !== 'number' || typeof actual.headSha !== 'string' || typeof actual.mode !== 'string' || (Object.hasOwn(actual, 'decisionLlmEnabled') && typeof actual.decisionLlmEnabled !== 'boolean') || (Object.hasOwn(actual, 'reviewModelRoutingEnabled') && typeof actual.reviewModelRoutingEnabled !== 'boolean') || expected.workflowRunId !== actual.workflowRunId || expected.runAttempt !== actual.runAttempt || expected.headSha !== actual.headSha || expected.mode !== actual.mode || expectedDecisionFlag !== actualDecisionFlag || (Object.hasOwn(actual, 'reviewModelRoutingEnabled') && expectedRoutingFlag !== actualRoutingFlag) || (requireRoutingFlag && expectedRoutingFlag && !Object.hasOwn(actual, 'reviewModelRoutingEnabled'))) fail(RUN_BINDING_MISMATCH);
 }
 
 export function assertSerializedRunBindingMatches(expected, record) {
@@ -70,6 +70,6 @@ export function readReviewExecutionConcurrency(serialized, expectedBinding) {
       Object.keys(record).length !== 3 || record.schema_version !== '1' ||
       !Object.hasOwn(record, 'binding') || !Object.hasOwn(record, 'effective_concurrency')) fail(RUN_BINDING_INVALID);
   assertReviewConcurrency(record.binding, record.effective_concurrency);
-  assertRunBindingEquals(expectedBinding, record.binding);
+  assertRunBindingEquals(expectedBinding, record.binding, true);
   return record.effective_concurrency;
 }
