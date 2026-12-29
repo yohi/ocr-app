@@ -1184,7 +1184,7 @@ jobs:
           import { readRoutingExecutionContext, revalidateRoutingExecutionContext } from './self-repo/.github/workflows/scripts/routing-execution-context.mjs';
           import { createRoutingEvidenceReader, readInstalledCliIdentity } from './self-repo/.github/workflows/scripts/load-review-certification.mjs';
           import { loadReviewModelCatalogFromEnv } from './self-repo/.github/workflows/scripts/review-model-catalog-source.mjs';
-          import { validateRoutingDecisionRecord, validateRoutingAudit, assertAuditProtocol } from './self-repo/.github/workflows/scripts/ocr-routing-audit.mjs';
+          import { validateRoutingDecisionRecord, validateRoutingAudit, assertAuditProtocol, validateReauthorizedRoutingAttempts } from './self-repo/.github/workflows/scripts/ocr-routing-audit.mjs';
           import { readReviewExecutionConcurrency } from './self-repo/.github/workflows/scripts/ocr-run-binding.mjs';
           const output = authorized => fs.appendFileSync(process.env.GITHUB_OUTPUT, `AUTHORIZED=${authorized}\n`);
           let authorized = false;
@@ -1219,6 +1219,8 @@ jobs:
               const offModeRouting = binding.mode === 'off' &&
                 (binding.decisionLlmEnabled || binding.reviewModelRoutingEnabled);
               const needsModel = (binding.mode === 'enforce' || offModeRouting) && JSON.parse(fs.readFileSync(`${runTemp}/ocr-routing/decision.json`, 'utf8')).reviewable_file_count > 0;
+              const appliedRoute = binding.mode === 'enforce' || offModeRouting;
+              const reviewResult = appliedRoute ? JSON.parse(fs.readFileSync(process.env.OCR_RESULT_PATH, 'utf8')) : null;
              const trustedInputs = { ...current, policySha256: digest(policyPath), catalogSha256, sourceManifestSha256,
               catalog, index: JSON.parse(fs.readFileSync(resolve(centralRoot, '.github/workflows/config/review-certification-index.json'), 'utf8')),
               readEvidence, needsModel,
@@ -1226,19 +1228,21 @@ jobs:
             const cli = needsModel ? await readInstalledCliIdentity({ env: process.env, targetRoot }) : null;
             const checked = revalidateRoutingExecutionContext({ context: sealed, expectedBinding: binding, trustedInputs,
               repoIdentity: { repo_id: repo.id, full_name: repo.full_name }, now: new Date().toISOString(), cliBinarySha256: cli?.binarySha256 ?? null });
+            let route = null;
+            let auditBundle = checked.certifiedBundle;
             if (needsModel) {
               const { readSelectedReviewRoute } = await import('./self-repo/.github/workflows/scripts/prepare-review-routing.mjs');
-              const { validateRoutingAttempts } = await import('./self-repo/.github/workflows/scripts/ocr-routing-audit.mjs');
-              const route = readSelectedReviewRoute({ runBinding: binding, runTemp });
-              let auditBundle = checked.certifiedBundle;
+              route = readSelectedReviewRoute({ runBinding: binding, runTemp });
                const proof = binding.mode === 'off' && binding.decisionLlmEnabled ? (await import('./self-repo/.github/workflows/scripts/terminal-model-authorization.mjs')).readAttemptedTerminalAuthorization({ attempts, runTemp, binding, route,
                 model: process.env.OCR_LLM_MODEL, cliIdentity: cli,
                 repoIdentity: { repo_id: repo.id, full_name: repo.full_name },
                 ownerConfigurationExplicitlyConfigured: process.env.OCR_LLM_MODEL_EXPLICITLY_CONFIGURED === 'true',
                 catalog, evidence: checked.certifiedBundle.evidence }) : null;
               if (proof) auditBundle = { ...auditBundle, terminalAuthorization: proof };
-              validateRoutingAttempts({ attempts, selectedRoute: route, certifiedBundle: auditBundle, expectedConcurrency });
             }
+            validateReauthorizedRoutingAttempts({ runBinding: binding,
+              reviewableFileCount: decision.reviewable_file_count, reviewStatus: reviewResult?.status,
+              attempts, selectedRoute: route, certifiedBundle: auditBundle, expectedConcurrency });
             authorized = true;
           } catch (error) {
             console.error(process.env.DECISION_ROUTING_MODE === 'enforce'

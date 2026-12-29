@@ -17,8 +17,10 @@ import {
   validateRoutingDecisionRecord,
   validateRoutingAudit,
   validateRoutingAttempts,
+  validateReauthorizedRoutingAttempts,
 } from './ocr-routing-audit.mjs';
 import { validateAttemptOrder, validateQuotaHistory } from './routing-attempts.mjs';
+import { revalidateRoutingExecutionContext } from './routing-execution-context.mjs';
 import { parseQuotaPoolConfig } from './review-quota-pools.mjs';
 import { resolveRetryDelay, runHost } from './antigravity-host.mjs';
 
@@ -463,6 +465,83 @@ test('off-mode Routing-only attempts require non-revoked pinned model and CLI ap
   }
 });
 
+test('fresh upload reauthorization rejects revoked off-mode Routing model and CLI approvals', () => {
+  const runBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
+  const routeForUpload = {
+    effective_mode: 'off', decision_llm_enabled: false,
+    selected_model_id: deepModel,
+    fallback_models: realCatalog.models.find(item => item.model_id === deepModel).allowed_fallbacks,
+    selected_strategy: 'deep',
+  };
+  const chain = offModeSuccessfulAttemptChain();
+  const identitySha256 = 'b'.repeat(64);
+  const model = realCatalog.models.find(item => item.model_id === deepModel);
+  const modelApprovalRef = pinnedIndex.certifications.find(item =>
+    item.sha256 === model.certification_reference.slice('sha256:'.length)).approval_ref;
+  const context = {
+    schema_version: '1',
+    binding: runBinding,
+    repo_identity: { repoId: 42, fullName: 'owner/repo', headSha: runBinding.headSha },
+    authorization: {
+      policy_sha256: identitySha256, catalog_sha256: identitySha256,
+      source_manifest_sha256: identitySha256, approval_refs: [],
+    },
+    certification_refs: [],
+    cli_inventory_sha256: pinnedIndex.cli_inventory.sha256,
+    cli_binary_sha256: pinnedInventory.cli_binary_sha256,
+  };
+  const freshBundle = revokedRefs => {
+    const trustedInputs = {
+      needsModel: true,
+      policySha256: `sha256:${identitySha256}`,
+      catalogSha256: `sha256:${identitySha256}`,
+      sourceManifestSha256: `sha256:${identitySha256}`,
+      registry: { schema_version: '1', approvals: [], activations: [], revoked_refs: revokedRefs },
+      operationalDossiers: {},
+      index: pinnedIndex,
+      catalog: realCatalog,
+      readEvidence: readConfig,
+    };
+    const checked = revalidateRoutingExecutionContext({
+      context, expectedBinding: runBinding, trustedInputs,
+      repoIdentity: { repo_id: 42, full_name: 'owner/repo' },
+      now: '2026-12-29T00:00:00.000Z', cliBinarySha256: pinnedInventory.cli_binary_sha256,
+    });
+    return checked.certifiedBundle;
+  };
+
+  const initialBundle = freshBundle([]);
+  const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-reauthorize-after-audit-'));
+  mkdirSync(join(runTemp, 'ocr-routing'));
+  writeFileSync(join(runTemp, 'ocr-routing', 'attempts.ndjson'), `${chain.map(JSON.stringify).join('\n')}\n`);
+  try {
+    const decisionRecord = createRoutingDecisionRecord({
+      runBinding, features, decision: { latencyMs: null, cost: null }, egressStatus: 'not_checked',
+      route: { ...route, decisionStatus: 'disabled' }, policyVersions: versions,
+    });
+    const finalAudit = finalizeRoutingAudit({
+      decision: decisionRecord, attempts: chain, reviewResult: { status: 'success' },
+      validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding,
+      policy: { repoId: 42, repo: 'owner/repo', prNumber: 7,
+        proposedReviewModel: deepModel, selectedReviewModel: deepModel,
+        review_scope_gap: false, features_incomplete: false },
+      catalog: realCatalog, selectedRoute: routeForUpload, certifiedBundle: initialBundle, runTemp,
+    });
+    assert.equal(finalAudit.host_success_model, deepModel);
+  } finally { rmSync(runTemp, { recursive: true, force: true }); }
+
+  assert.doesNotThrow(() => validateReauthorizedRoutingAttempts({
+    runBinding, reviewableFileCount: 1, reviewStatus: 'success',
+    attempts: chain, selectedRoute: routeForUpload, certifiedBundle: initialBundle,
+  }));
+  for (const ref of [modelApprovalRef, pinnedIndex.cli_inventory.approval_ref]) {
+    assert.throws(() => validateReauthorizedRoutingAttempts({
+      runBinding, reviewableFileCount: 1, reviewStatus: 'success',
+      attempts: chain, selectedRoute: routeForUpload, certifiedBundle: freshBundle([ref]),
+    }), { message: 'AUDIT_EVENT_INVALID' });
+  }
+});
+
 test('final audit rejects an off-mode Routing-only Host success after a pinned approval is revoked', () => {
   const runBinding = { ...binding, mode: 'off', decisionLlmEnabled: false, reviewModelRoutingEnabled: true };
   const selectedRoute = {
@@ -507,7 +586,39 @@ test('final audit rejects an off-mode Routing-only Host success after a pinned a
   } finally { rmSync(runTemp, { recursive: true, force: true }); }
 });
 
-test('publish reauthorization rejects revoked pinned approvals after Host success', () => {
+test('enforce routing uses the revalidated certification bundle without off-mode pinned fields', () => {
+  const selectedRoute = {
+    effective_mode: 'enforce', decision_llm_enabled: false,
+    selected_model_id: deepModel, fallback_models: realCatalog.models.find(item => item.model_id === deepModel).allowed_fallbacks,
+    selected_strategy: 'deep',
+  };
+  const chain = offModeSuccessfulAttemptChain();
+  for (const decisionLlmEnabled of [false, true]) {
+    for (const reviewModelRoutingEnabled of [true, false]) {
+      const runBinding = { ...binding, mode: 'enforce', decisionLlmEnabled, reviewModelRoutingEnabled };
+      const decisionRecord = createRoutingDecisionRecord({
+        runBinding, features, decision: { latencyMs: null, cost: null }, egressStatus: 'denied',
+        route: { ...route, decisionStatus: 'unavailable' }, policyVersions: versions,
+      });
+      const runTemp = mkdtempSync(join(tmpdir(), 'ocr-enforce-verified-bundle-'));
+      mkdirSync(join(runTemp, 'ocr-routing'));
+      writeFileSync(join(runTemp, 'ocr-routing', 'attempts.ndjson'), `${chain.map(JSON.stringify).join('\n')}\n`);
+      try {
+        const finalAudit = finalizeRoutingAudit({
+          decision: decisionRecord, attempts: chain, reviewResult: { status: 'success' },
+          validation: { status: 'passed' }, headCheck: { status: 'passed' }, runBinding,
+          policy: { repoId: 42, repo: 'owner/repo', prNumber: 7, proposedReviewModel: deepModel,
+            selectedReviewModel: deepModel, review_scope_gap: false, features_incomplete: false },
+          catalog: realCatalog, selectedRoute, certifiedBundle: realBundle, runTemp,
+        });
+        assert.equal(finalAudit.executed_review_model, deepModel,
+          `Decision=${decisionLlmEnabled}, Routing=${reviewModelRoutingEnabled}`);
+      } finally { rmSync(runTemp, { recursive: true, force: true }); }
+    }
+  }
+});
+
+test('enforce publish uses revalidated certification instead of off-mode pinned approval fields', () => {
   const runBinding = { ...binding, reviewModelRoutingEnabled: true };
   const selectedRoute = {
     effective_mode: 'enforce', decision_llm_enabled: false,
@@ -529,7 +640,8 @@ test('publish reauthorization rejects revoked pinned approvals after Host succes
     verifiedCertificationRefs: approvedRefs,
   });
   const decisionRecord = createRoutingDecisionRecord({
-    runBinding, features, decision: { latencyMs: null, cost: null }, egressStatus: 'denied', route,
+    runBinding, features, decision: { latencyMs: null, cost: null }, egressStatus: 'not_checked',
+    route,
     policyVersions: { policyVersion: versions.policyVersion, modelCatalogVersion: realCatalog.catalog_version },
   });
   const runTemp = mkdtempSync(join(tmpdir(), 'ocr-routing-upload-recheck-'));
@@ -561,8 +673,7 @@ test('publish reauthorization rejects revoked pinned approvals after Host succes
       const rejected = evaluatePublishEligibility({
         ...common, certifiedBundle: { catalog: realCatalog, evidence: evidenceFor([ref]) },
       });
-      assert.equal(rejected.authorized, false, `revoked approval ${ref} must be rejected`);
-      assert.equal(rejected.reason, 'ROUTE_ATTEMPT_MISMATCH');
+      assert.equal(rejected.authorized, true, `enforce must not require off-mode pinned field ${ref}: ${rejected.reason}`);
     }
   } finally { rmSync(runTemp, { recursive: true, force: true }); }
 });
@@ -652,6 +763,45 @@ test('off-mode Routing-only zero-review skip requires empty attempts and skipped
     assert.throws(() => finalizeRoutingAudit({ ...common, reviewResult: { status } }),
       { message: 'AUDIT_EVENT_INVALID' });
   }
+  for (const status of ['failed', 'success']) {
+    assert.throws(() => finalizeRoutingAudit({
+      ...common, reviewResult: { status },
+    }), { message: 'AUDIT_EVENT_INVALID' });
+  }
+  const nonempty = offModeSuccessfulAttemptChain();
+  for (const status of ['skipped', 'failed', 'success']) {
+    assert.throws(() => finalizeRoutingAudit({
+      ...common, attempts: nonempty, reviewResult: { status },
+    }), { message: 'AUDIT_EVENT_INVALID' }, `non-empty attempts with ${status} must be rejected`);
+  }
+});
+
+test('upload reauthorization requires an empty skipped zero-review chain and a nonempty reviewed chain', () => {
+  const runBinding = { ...binding, mode: 'enforce', decisionLlmEnabled: false, reviewModelRoutingEnabled: false };
+  const common = { runBinding, reviewableFileCount: 0, attempts: [] };
+  assert.doesNotThrow(() => validateReauthorizedRoutingAttempts({
+    ...common, reviewStatus: 'skipped', selectedRoute: null, certifiedBundle: null,
+  }));
+  for (const reviewStatus of ['failed', 'success']) {
+    assert.throws(() => validateReauthorizedRoutingAttempts({
+      ...common, reviewStatus, selectedRoute: null, certifiedBundle: null,
+    }), { message: 'AUDIT_EVENT_INVALID' });
+  }
+  for (const reviewStatus of ['skipped', 'failed', 'success']) {
+    assert.throws(() => validateReauthorizedRoutingAttempts({
+      ...common, attempts: offModeSuccessfulAttemptChain(), reviewStatus,
+      selectedRoute: null, certifiedBundle: null,
+    }), { message: 'AUDIT_EVENT_INVALID' });
+  }
+  assert.throws(() => validateReauthorizedRoutingAttempts({
+    ...common, reviewableFileCount: 1, reviewStatus: 'success',
+    selectedRoute: { selected_model_id: deepModel, fallback_models: [], selected_strategy: 'deep' },
+    certifiedBundle: realBundle,
+  }), { message: 'AUDIT_EVENT_INVALID' });
+  assert.equal(validateReauthorizedRoutingAttempts({
+    runBinding: { ...binding, mode: 'shadow' }, reviewableFileCount: 0, reviewStatus: 'success',
+    attempts: offModeSuccessfulAttemptChain(), selectedRoute: null, certifiedBundle: null,
+  }), null);
 });
 
 test('shadow successful review records completed, success, and executed models without enforce events', () => {

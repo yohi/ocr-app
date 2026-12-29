@@ -402,3 +402,20 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
   Object.defineProperty(result, 'independentTerminal', { value: independent, enumerable: false });
   return result;
 }
+
+export function validateReauthorizedRoutingAttempts({ runBinding, reviewableFileCount, reviewStatus,
+  attempts, selectedRoute, certifiedBundle, expectedConcurrency = 1 }) {
+  const appliedRoute = runBinding?.mode === 'enforce'
+    || (runBinding?.mode === 'off' && (runBinding.decisionLlmEnabled === true
+      || runBinding.reviewModelRoutingEnabled === true));
+  if (!appliedRoute) return null;
+  if (!Array.isArray(attempts)) invalid();
+  if (reviewableFileCount === 0) {
+    if (attempts.length !== 0 || reviewStatus !== 'skipped') invalid();
+    return { attemptedModels: [], successModel: null };
+  }
+  if (!Number.isSafeInteger(reviewableFileCount) || reviewableFileCount < 0 || attempts.length === 0) invalid();
+  return validateRoutingAttempts({ attempts, selectedRoute, certifiedBundle, expectedConcurrency,
+    requirePinnedCertification: runBinding.mode === 'off'
+      && (runBinding.decisionLlmEnabled === true || runBinding.reviewModelRoutingEnabled === true) });
+}

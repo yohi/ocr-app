@@ -4,7 +4,7 @@ import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, test } from 'node:test';
-import { createRoutingDecisionRecord, createRoutingLogSummary, finalizeRoutingAudit as finalizeRoutingAuditCore, validateRoutingAudit, validateRoutingDecisionRecord, verifyValidatedResultEvidence, validateRoutingAttempts, assertAuditProtocol } from './ocr-routing-audit.mjs';
+import { createRoutingDecisionRecord, createRoutingLogSummary, finalizeRoutingAudit as finalizeRoutingAuditCore, validateRoutingAudit, validateRoutingDecisionRecord, verifyValidatedResultEvidence, validateRoutingAttempts, validateReauthorizedRoutingAttempts, assertAuditProtocol } from './ocr-routing-audit.mjs';
 import { publishRoutingReview } from './publish-routing-review.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
 import { serializeReviewExecutionBinding, readReviewExecutionConcurrency } from './ocr-run-binding.mjs';
@@ -99,6 +99,7 @@ function fixture(count = 1) {
   const outputs = [];
   const hostInputs = [];
   const fakeFs = { readFileSync: file => {
+    if (file === resultPath) return Buffer.from(files.get('/tmp/ocr-result.json'));
     if (files.has(file)) return file === '/tmp/ocr-result.json' ? Buffer.from(files.get(file)) : files.get(file);
     if (file.includes('review-model-quota-pools.json')) return JSON.stringify({ schema_version: '1', pools: [] });
     if (file.includes('review-model-catalog.json')) return JSON.stringify(catalog);
@@ -232,7 +233,7 @@ function fixture(count = 1) {
     'ocr-routing-audit.mjs': { createRoutingLogSummary, finalizeRoutingAudit: input => finalizeRoutingAudit({ ...input, fs: fakeFs }), verifyValidatedResultEvidence,
       createAttemptRecorder: () => ({ seal() {} }),
       writeRoutingAudit: ({ record }) => files.set('/run/ocr-routing/final.json', JSON.stringify(record)),
-      validateRoutingDecisionRecord, validateRoutingAudit, validateRoutingAttempts, assertAuditProtocol },
+      validateRoutingDecisionRecord, validateRoutingAudit, validateRoutingAttempts, validateReauthorizedRoutingAttempts, assertAuditProtocol },
     'ocr-review-context-compiler.mjs': {
       compileReviewBatches: () => ({ batches: [batch], coverage: { complete: true }, diagnostics: [] }),
       validateBatchPlan: () => ({ complete: true }),
@@ -489,7 +490,7 @@ test('production finalizer supplies the certified route and run path for a nonem
   const env = { ...value.env, OPENCODEREVIEW_VERSION_EXPECTED: '1.15.2',
     OPENCODEREVIEW_VERSION_ACTUAL: '1.15.2', OPENCODEREVIEW_VERSION_MATCH: 'true' };
   const result = await execute('Finalize routing audit', value.imports, env);
-  assert.equal(result.exitCode, 0);
+  assert.equal(result.exitCode, 0, result.logs.join('\n'));
   const summaryLine = result.logs.find(line => line.startsWith('OCR_ROUTING_SUMMARY '));
   assert.ok(summaryLine, 'finalizer must emit OCR_ROUTING_SUMMARY');
   const summary = JSON.parse(summaryLine.slice('OCR_ROUTING_SUMMARY '.length));
@@ -574,7 +575,7 @@ test('OCR_ROUTING_SUMMARY preserves ordinary model IDs containing sk-hyphen sequ
 test('production upload reauthorization accepts a normal zero-byte skip stream', async () => {
   const value = fixture(0);
   const result = await execute('Reauthorize routing audit upload', value.imports, value.env);
-  assert.equal(result.exitCode, 0);
+  assert.equal(result.exitCode, 0, result.logs.join('\n'));
   assert.ok(value.outputs.includes('AUTHORIZED=true\n'));
   assert.deepEqual(value.calls, ['authority']);
 });
@@ -1096,7 +1097,8 @@ test('production finalization and upload reauthorization require the same truste
     const finalized = await execute('Finalize routing audit', value.imports, env);
     assert.equal(finalized.exitCode, 0, finalized.logs.join('\n'));
     value.outputs.length = 0;
-    assert.equal((await execute('Reauthorize routing audit upload', value.imports, env)).exitCode, 0);
+    const upload = await execute('Reauthorize routing audit upload', value.imports, env);
+    assert.equal(upload.exitCode, 0, upload.logs.join('\n'));
     assert.ok(value.outputs.includes('AUTHORIZED=true\n'));
     const noProtocol = journal.map(({ quota_protocol, quota, append_sequence, ...rest }) => rest);
     for (const invalid of [noProtocol, parallelAuditJournal(concurrency + 1), journal.map((item, i) => i === 0 ? { ...item, quota: undefined } : item)]) {

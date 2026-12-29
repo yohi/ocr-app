@@ -100,6 +100,21 @@ test('publishing requires a fully matching sealed and delivered audit', () => {
   assert.equal(evaluatePublishEligibility(args({ checkRunId: '' })).reason, 'CHECK_RUN_MISSING');
 });
 
+test('enforce publication uses verified certification for every Decision and Routing flag combination', () => {
+  for (const decisionLlmEnabled of [false, true]) {
+    for (const reviewModelRoutingEnabled of [false, true]) {
+      const expectedBinding = { ...binding, decisionLlmEnabled, reviewModelRoutingEnabled };
+      const result = evaluatePublishEligibility(args({
+        expectedBinding,
+        decisionRecord: { ...decisionRecord, decision_llm_enabled: decisionLlmEnabled },
+        finalAudit: { ...finalAudit, decision_llm_enabled: decisionLlmEnabled },
+      }));
+      assert.equal(result.authorized, true,
+        `Decision=${decisionLlmEnabled}, Routing=${reviewModelRoutingEnabled}: ${result.reason}`);
+    }
+  }
+});
+
 test('scope gap blocks regardless of unrelated startup approval', () => {
   const blocked = evaluatePublishEligibility(args({ finalAudit: { ...finalAudit, review_scope_gap: true } }));
   assert.deepEqual(blocked, { authorized: false, reason: 'REVIEW_SCOPE_GAP_BLOCKED' });

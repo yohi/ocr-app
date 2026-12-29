@@ -361,6 +361,14 @@ test('enforce routing gate revalidates context and startup authorization before 
   assert.match(gate, /startupAuthorization: revalidated\.startupAuthorization,[\s\S]*mode: 'enforce'/);
 });
 
+test('routing upload reauthorization validates empty-review results and binding-scoped certification', () => {
+  const upload = step('Reauthorize routing audit upload');
+  assert.match(upload, /validateReauthorizedRoutingAttempts/);
+  assert.match(upload, /reviewResult\??\.status/);
+  assert.match(upload, /decision\.reviewable_file_count/);
+  assert.match(upload, /binding/);
+});
+
 test('finalizer binds validated-result step output to current raw bytes', () => {
   const finalizer = step('Finalize routing audit');
   assert.match(finalizer, /VALIDATED_RESULT_SHA256:\s*\$\{\{\s*steps\.validate-review\.outputs\.RESULT_SHA256\s*\}\}/);

@@ -3,9 +3,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assertRunBindingValid, assertSerializedRunBindingMatches, assertRunBindingEquals, assertReviewConcurrency } from './ocr-run-binding.mjs';
-import { validateAttemptEvent, validateAttemptOrder, validateRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
+import { validateAttemptEvent, validateAttemptOrder, validateReauthorizedRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
 import { isCredentialShapedModelId } from './credential-shaped-model-id.mjs';
-export { validateRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
+export { validateRoutingAttempts, validateReauthorizedRoutingAttempts, assertAuditProtocol } from './routing-attempts.mjs';
 
 const RANK = Object.freeze({ fast: 0, deep: 1 });
 const CLASSIFICATIONS = ['allowlisted_docs_only', 'allowlisted_low_risk_code', 'high_risk_metadata', 'unclassified_code', 'unclassified_other', 'incomplete'];
@@ -254,21 +254,24 @@ export function finalizeRoutingAudit(input) {
   const appliedRoute = runBinding.mode === 'enforce'
     || (runBinding.mode === 'off' && (runBinding.decisionLlmEnabled === true
       || runBinding.reviewModelRoutingEnabled === true));
-  if (appliedRoute && Array.isArray(attempts) && attempts.length === 0 && (decision.reviewable_file_count !== 0 || reviewResult?.status !== 'skipped')) throw new Error('AUDIT_EVENT_INVALID');
   let chain = attempts;
   let validatedAttempts = { attemptedModels: [], successModel: null };
-  if (appliedRoute && decision.reviewable_file_count > 0) {
-    if (typeof runTemp !== 'string' || !selectedRoute || !certifiedBundle) throw new Error('AUDIT_EVENT_INVALID');
-    try {
-      const path = join(runTemp, 'ocr-routing', 'attempts.ndjson');
-      const lines = fileSystem.readFileSync(path, 'utf8').split(/\r?\n/);
-      if (lines.at(-1) === '') lines.pop();
-      if (lines.length === 0 || lines.some(line => line.trim() === '')) throw new Error('AUDIT_EVENT_INVALID');
-      chain = lines.map(line => JSON.parse(line));
-      if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
-    } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
-    validatedAttempts = validateRoutingAttempts({ attempts: chain, selectedRoute, certifiedBundle, expectedConcurrency,
-      requirePinnedCertification: runBinding.reviewModelRoutingEnabled === true });
+  if (appliedRoute) {
+    if (decision.reviewable_file_count > 0) {
+      if (typeof runTemp !== 'string' || !selectedRoute || !certifiedBundle) throw new Error('AUDIT_EVENT_INVALID');
+      try {
+        const path = join(runTemp, 'ocr-routing', 'attempts.ndjson');
+        const lines = fileSystem.readFileSync(path, 'utf8').split(/\r?\n/);
+        if (lines.at(-1) === '') lines.pop();
+        if (lines.length === 0 || lines.some(line => line.trim() === '')) throw new Error('AUDIT_EVENT_INVALID');
+        chain = lines.map(line => JSON.parse(line));
+        if (!isDeepStrictEqual(chain, attempts)) throw new Error('AUDIT_EVENT_INVALID');
+      } catch (cause) { throw Object.assign(new Error('AUDIT_EVENT_INVALID', { cause }), { reason: 'attempt_chain_unavailable' }); }
+    }
+    validatedAttempts = validateReauthorizedRoutingAttempts({
+      runBinding, reviewableFileCount: decision.reviewable_file_count, reviewStatus: reviewResult?.status,
+      attempts: chain, selectedRoute, certifiedBundle, expectedConcurrency,
+    });
     if (validatedAttempts.independentTerminal && (certifiedBundle.terminalAuthorization.repo_id !== (policy?.repoId ?? policy?.repo_id) ||
         certifiedBundle.terminalAuthorization.repo !== (policy?.repo ?? policy?.repoName))) throw new Error('AUDIT_EVENT_INVALID');
   }
@@ -280,7 +283,7 @@ export function finalizeRoutingAudit(input) {
     validatedAttempts = { attemptedModels: order.completed.map(item => item.model),
       successModel: order.success?.model ?? null,
       successModels: order.success ? [order.success.model] : [] };
-  } else if (appliedRoute && reviewResult?.status === 'skipped' && decision.reviewable_file_count === 0) {
+  } else if (appliedRoute && decision.reviewable_file_count === 0) {
     order = validateAttemptOrder(chain, runBinding, true);
   }
   const status = value => ['passed','failed','not_run'].includes(value) ? value : 'not_run';
