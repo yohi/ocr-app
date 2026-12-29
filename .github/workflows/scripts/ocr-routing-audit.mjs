@@ -50,20 +50,26 @@ function catalogModel(catalog, model, enforce) {
   return found && (!enforce || found.certification_status === 'certified') ? model : null;
 }
 
+function isDisabledDecisionState(record, statusKey, latencyKey) {
+  const isDisabled = record.decision_status === 'disabled';
+  const isDeterministicSkip = record.decision_status === 'deterministic_skip';
+  return (isDisabled && record.decision_llm_enabled)
+    || (isDeterministicSkip && !record.decision_llm_enabled)
+    || ((isDisabled || isDeterministicSkip)
+      && (record.egress_status !== 'not_checked' || record[latencyKey] !== null
+        || (statusKey === 'decision' && record.reviewable_file_count === 0)));
+}
+
 export function validateRoutingDecisionRecord(record) {
   exactKeys(record, DECISION_KEYS);
   if (record.schema_version !== '1' || !/^[0-9a-f]{40}$/.test(record.head_sha) || !/^[1-9][0-9]{0,31}$/.test(record.workflow_run_id) || !Number.isSafeInteger(record.run_attempt) || record.run_attempt < 1) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.effective_mode, ['off','shadow','enforce']); enumValue(record.classification_status, CLASSIFICATIONS); enumValue(record.risk_floor, STRATEGIES);
+  const disabledDecisionAllowed = ['disabled', 'deterministic_skip'].includes(record.decision_status)
+    || (record.decision_status === 'not_requested' && record.reviewable_file_count === 0);
   if (typeof record.decision_llm_enabled !== 'boolean' || (record.effective_mode === 'off' && !record.decision_llm_enabled
-      && !['disabled', 'deterministic_skip'].includes(record.decision_status)
-      && !(record.decision_status === 'not_requested' && record.reviewable_file_count === 0))) throw new Error('AUDIT_SCHEMA_INVALID');
+      && !disabledDecisionAllowed)) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.route_source, ROUTE_SOURCES); enumValue(record.decision_status, DECISION_STATUSES); enumValue(record.egress_status, EGRESS_STATUSES); enumValue(record.observer_status, ['available','unavailable','not_started']);
-  if ((record.decision_status === 'disabled' && record.decision_llm_enabled)
-      || (record.decision_status === 'deterministic_skip' && !record.decision_llm_enabled)
-      || (['disabled', 'deterministic_skip'].includes(record.decision_status)
-        && (record.reviewable_file_count === 0 || record.egress_status !== 'not_checked' || record.decision_latency_ms !== null))) {
-    throw new Error('AUDIT_SCHEMA_INVALID');
-  }
+  if (isDisabledDecisionState(record, 'decision', 'decision_latency_ms')) throw new Error('AUDIT_SCHEMA_INVALID');
   if (record.proposed_strategy !== null) enumValue(record.proposed_strategy, STRATEGIES);
   if (record.selected_strategy !== null) enumValue(record.selected_strategy, STRATEGIES);
   if ((record.effective_mode === 'shadow' && record.selected_strategy !== null)
@@ -79,14 +85,12 @@ export function validateRoutingAudit(record) {
   exactKeys(record, AUDIT_KEYS);
   if (record.schema_version !== '3' || !Number.isSafeInteger(record.repo_id) || record.repo_id < 1 || !validRepo(record.repo) || !Number.isSafeInteger(record.pr_number) || record.pr_number < 1 || !/^[0-9a-f]{40}$/.test(record.head_sha) || !/^[1-9][0-9]{0,31}$/.test(record.workflow_run_id) || !Number.isSafeInteger(record.run_attempt) || record.run_attempt < 1) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.effective_mode, ['off','shadow','enforce']); enumValue(record.decision_status, DECISION_STATUSES); enumValue(record.egress_status, EGRESS_STATUSES);
-  if ((record.decision_status === 'disabled' && record.decision_llm_enabled)
-      || (record.decision_status === 'deterministic_skip' && !record.decision_llm_enabled)
-      || (['disabled', 'deterministic_skip'].includes(record.decision_status)
-        && (record.egress_status !== 'not_checked' || record.latency_ms !== null))) throw new Error('AUDIT_SCHEMA_INVALID');
+  if (isDisabledDecisionState(record, 'audit', 'latency_ms')) throw new Error('AUDIT_SCHEMA_INVALID');
+  const noDecisionRequested = record.decision_status === 'not_requested'
+    && record.selected_strategy === null && record.selected_review_model === null
+    && record.review_quality_measured === false;
   if (typeof record.decision_llm_enabled !== 'boolean' || (record.effective_mode === 'off' && !record.decision_llm_enabled
-      && !['disabled', 'deterministic_skip'].includes(record.decision_status)
-      && !(record.decision_status === 'not_requested' && record.selected_strategy === null
-        && record.selected_review_model === null && record.review_quality_measured === false))) throw new Error('AUDIT_SCHEMA_INVALID');
+      && !noDecisionRequested && !['disabled', 'deterministic_skip'].includes(record.decision_status))) throw new Error('AUDIT_SCHEMA_INVALID');
   enumValue(record.classification_status, CLASSIFICATIONS); enumValue(record.risk_floor, STRATEGIES);
   if (record.selected_strategy !== null) enumValue(record.selected_strategy, STRATEGIES);
   if (record.proposed_strategy !== null) enumValue(record.proposed_strategy, STRATEGIES);

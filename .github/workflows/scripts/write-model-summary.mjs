@@ -72,8 +72,9 @@ export function formatModelSummary({
   } else if (enabled === 'false') {
     decisionSetting = '無効';
   }
-  const routingSetting = reviewModelRoutingEnabled === 'true' ? '有効'
-    : reviewModelRoutingEnabled === 'false' ? '無効' : UNKNOWN;
+  let routingSetting = UNKNOWN;
+  if (reviewModelRoutingEnabled === 'true') routingSetting = '有効';
+  else if (reviewModelRoutingEnabled === 'false') routingSetting = '無効';
   const chosen = model(selectedRoute?.selected_model_id ?? audit?.selected_review_model ?? null, trustedReviewModelIds);
   const terminal = selectedRoute?.terminal_model_id;
   const auditedTerminal = mode === 'off' && decisionEnabled && audit?.effective_mode === 'off' &&

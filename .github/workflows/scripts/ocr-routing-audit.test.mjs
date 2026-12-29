@@ -128,6 +128,11 @@ const realBundle = { catalog: certifiedRealCatalog, evidence: {
   cli_available_models: proCliModelInventory.map(model => model.model_id),
 } };
 const event = (fields) => ({ schema_version: '1', run_attempt_id: 'a'.repeat(32), attempt_index: 1, event: 'attempt_started', model: deepModel, result: null, timestamp: '2026-10-20T12:00:00.000Z', duration_ms: null, host_status: null, ...fields });
+const offModeSuccessfulAttemptChain = () => [
+  event({ event: 'attempt_started' }),
+  event({ event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10 }),
+  event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 10, host_status: 'success' }),
+];
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 test('anchors the catalog and certified publish fixture to the Pro CLI inventory', () => {
@@ -428,11 +433,7 @@ test('fallback success is sealed without impersonating the primary model', () =>
 });
 
 test('route validation rejects out-of-chain models and unavailable bundle models', () => {
-  const chain = [
-    event({ event: 'attempt_started' }),
-    event({ event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10 }),
-    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 10, host_status: 'success' }),
-  ];
+  const chain = offModeSuccessfulAttemptChain();
   const bundle = { catalog, evidence: { certification_refs: [], cli_available_models: [deepModel] } };
   assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: { selected_model_id: 'other-model', fallback_models: [], selected_strategy: 'deep' }, certifiedBundle: bundle }), { message: 'AUDIT_EVENT_INVALID' });
   assert.throws(() => validateRoutingAttempts({ attempts: chain, selectedRoute: { selected_model_id: deepModel, fallback_models: [], selected_strategy: 'deep' }, certifiedBundle: { ...bundle, evidence: { ...bundle.evidence, cli_available_models: [] } } }), { message: 'AUDIT_EVENT_INVALID' });
@@ -444,11 +445,7 @@ test('off-mode Routing-only attempts require non-revoked pinned model and CLI ap
     effective_mode: 'off', decision_llm_enabled: false,
     selected_model_id: deepModel, fallback_models: [], selected_strategy: 'deep',
   };
-  const chain = [
-    event({ event: 'attempt_started' }),
-    event({ event: 'attempt_completed', result: 'host_validated_success', duration_ms: 10 }),
-    event({ event: 'host_completed', attempt_index: null, model: null, result: null, duration_ms: 10, host_status: 'success' }),
-  ];
+  const chain = offModeSuccessfulAttemptChain();
   const model = realCatalog.models.find(item => item.model_id === deepModel);
   const modelApprovalRef = pinnedIndex.certifications.find(item =>
     `sha256:${item.sha256}` === model.certification_reference).approval_ref;

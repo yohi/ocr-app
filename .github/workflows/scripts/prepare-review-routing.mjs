@@ -291,7 +291,9 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
       runBinding: binding, installationToken: env.GITHUB_TOKEN, policy, fetchImpl,
       decisionLlmEnabled, routingMode: binding.mode })
     : { allowed: false, approval_ref: null };
-  let egressStatus = grant.allowed ? 'allowed' : decisionLlmEnabled && !deterministicDecisionSkip ? 'denied' : 'not_checked';
+  let egressStatus = 'not_checked';
+  if (grant.allowed) egressStatus = 'allowed';
+  else if (decisionLlmEnabled && !deterministicDecisionSkip) egressStatus = 'denied';
   let decision = { status: decisionLlmEnabled ? 'not_requested' : 'disabled', latencyMs: null, cost: null };
   let verifiedBundle = null;
   let cliIdentity = null;
@@ -355,13 +357,20 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   const auditRoute = { ...resolved, decisionStatus: normalizedDecisionStatus };
   const record = createRoutingDecisionRecord({ runBinding: binding, features, decision, egressStatus, route: auditRoute, policyVersions: { policyVersion: policy.policy_version, modelCatalogVersion: catalog.catalog_version } });
   const policyVersions = { policyVersion: policy.policy_version, modelCatalogVersion: catalog.catalog_version };
-  const terminalModelId = globalOptIn && typeof env.OCR_LLM_MODEL === 'string' && env.OCR_LLM_MODEL.trim()
-    ? normalizeAntigravityModel(env.OCR_LLM_MODEL)
-    : globalOptIn ? env.OCR_LLM_MODEL : null;
+  let terminalModelId = null;
+  if (globalOptIn) {
+    terminalModelId = typeof env.OCR_LLM_MODEL === 'string' && env.OCR_LLM_MODEL.trim()
+      ? normalizeAntigravityModel(env.OCR_LLM_MODEL)
+      : env.OCR_LLM_MODEL;
+  }
+  const routeStatus = features.reviewable_file_count === 0
+    ? 'no_reviewable_files'
+    : ['succeeded', 'disabled', 'deterministic_skip'].includes(normalizedDecisionStatus)
+      ? 'prepared'
+      : 'degraded';
   const routeResult = {
     ...resolved,
-    status: features.reviewable_file_count === 0 ? 'no_reviewable_files'
-      : ['succeeded', 'disabled', 'deterministic_skip'].includes(normalizedDecisionStatus) ? 'prepared' : 'degraded',
+    status: routeStatus,
     decisionStatus: normalizedDecisionStatus,
     reviewableCount: features.reviewable_file_count,
     selectedModelId: resolved.selectedReviewModel,
