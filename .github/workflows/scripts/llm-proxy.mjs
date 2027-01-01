@@ -113,15 +113,52 @@ export function transformPayload(payload) {
   return cleanedPayload;
 }
 
+const MAX_FORWARD_BODY_BYTES = 1024 * 1024;
+
+function createForwardingServer({ port, forward }) {
+  const server = http.createServer((req, res) => {
+    const reply = (status, body) => {
+      if (res.headersSent || res.destroyed) return;
+      const bytes = Buffer.from(JSON.stringify(body));
+      res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes.length });
+      res.end(bytes);
+    };
+    const refuse = () => reply(400, { error: { message: 'REQUEST_REFUSED' } });
+    const chunks = [];
+    let size = 0;
+    req.on('error', () => {});
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size <= MAX_FORWARD_BODY_BYTES) chunks.push(chunk);
+    });
+    req.on('end', async () => {
+      try {
+        if (size > MAX_FORWARD_BODY_BYTES || req.method !== 'POST' || req.url !== '/chat/completions') return refuse();
+        const { status, body } = await forward(JSON.parse(Buffer.concat(chunks).toString('utf-8')), req.headers);
+        reply(status, body);
+      } catch {
+        refuse();
+      }
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => resolve(server));
+  });
+}
+
 /**
  * ローカルプロキシサーバーを作成・起動する
  *
  * @param {object} options
  * @param {string} options.targetUrl - 転送先の実際の LLM エンドポイント URL
  * @param {number} [options.port=8080] - バインドするローカルポート
+ * @param {Function} [options.forward] - 指定時は透過転送を行わず、JSON要求をこの関数へ渡して
+ *   戻り値 {status, body} だけを返す。URL・ヘッダー・本文はログへ出力しない。
  * @returns {Promise<http.Server>} 起動した http.Server インスタンス
  */
-export function createProxyServer({ targetUrl, port = 8080 }) {
+export function createProxyServer({ targetUrl, port = 8080, forward }) {
+  if (typeof forward === 'function') return createForwardingServer({ port, forward });
   if (!targetUrl) {
     throw new Error('targetUrl is required for createProxyServer');
   }

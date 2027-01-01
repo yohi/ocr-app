@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isReviewApiModel, isReviewRuntimeAvailable, reviewApiRuntimeSha256 } from './review-api-routes.mjs';
 
 const HASH = /^[0-9a-f]{64}$/;
 const DATE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
@@ -6,6 +7,9 @@ const CERTIFICATION_KEYS = [
   'schema_version', 'model_id', 'capability_tier', 'catalog_version',
   'issued_at', 'expires_at', 'capability_evidence_sha256', 'cli_evidence_sha256',
 ];
+// Schema 2 binds an API runtime instead of an agy inventory entry. The two
+// versions are not interchangeable: agy evidence never certifies an API route.
+const API_CERTIFICATION_KEYS = [...CERTIFICATION_KEYS.slice(0, -1), 'runtime_evidence_sha256'];
 const INVENTORY_KEYS = [
   'schema_version', 'cli_version', 'cli_binary_sha256', 'models', 'observed_at', 'expires_at',
 ];
@@ -48,7 +52,7 @@ export function validatePinnedModelCertification({ model, evidence } = {}) {
       || !isRecord(index, ['schema_version', 'certifications', 'cli_inventory'])
       || index.schema_version !== '1'
       || !Array.isArray(available) || !available.every(id => typeof id === 'string' && id.length > 0)
-      || new Set(available).size !== available.length || !available.includes(model.model_id)
+      || new Set(available).size !== available.length || !isReviewRuntimeAvailable(model.model_id, available)
       || !HASH.test(inventorySha256)
       || !HASH.test(evidence.cliBinarySha256)
       || !isRecord(index?.cli_inventory, ['path', 'sha256', 'approval_ref'])
@@ -88,16 +92,19 @@ export function validatePinnedModelCertification({ model, evidence } = {}) {
     if (!(Buffer.isBuffer(bytes) || bytes instanceof Uint8Array) || bytes.byteLength > 65_536
       || digest(bytes) !== sha256) return null;
     const certification = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-    if (!isRecord(certification, CERTIFICATION_KEYS)
-      || certification.schema_version !== '1'
+    const apiModel = isReviewApiModel(model.model_id);
+    if (!isRecord(certification, apiModel ? API_CERTIFICATION_KEYS : CERTIFICATION_KEYS)
+      || certification.schema_version !== (apiModel ? '2' : '1')
       || certification.model_id !== model.model_id
       || certification.capability_tier !== model.capability_tier
       || certification.catalog_version !== model.catalog_version
       || !HASH.test(certification.capability_evidence_sha256)
-      || !HASH.test(certification.cli_evidence_sha256)
+      || (apiModel
+        ? certification.runtime_evidence_sha256 !== reviewApiRuntimeSha256(model.model_id)
+        : !HASH.test(certification.cli_evidence_sha256))
       || !validDate(certification.issued_at) || !validDate(certification.expires_at)
       || Date.parse(certification.issued_at) >= Date.parse(certification.expires_at)
-      || !available.includes(certification.model_id)) return null;
+      || !isReviewRuntimeAvailable(certification.model_id, available)) return null;
     return { approvalRef: entry.approval_ref };
   } catch {
     return null;

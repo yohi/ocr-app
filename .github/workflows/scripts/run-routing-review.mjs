@@ -8,6 +8,7 @@ import { authorizePhaseAAttempt as authorizePhaseAAttemptThroughRoute } from './
 import { resolvePhaseAMode } from './ocr-phase-a-config.mjs';
 import { terminalModelDenialReason, probeTerminalModelAvailability, writeTerminalAuthorization } from './terminal-model-authorization.mjs';
 import { normalizeAntigravityModel } from './antigravity-host.mjs';
+import { isReviewRuntimeAvailable } from './review-api-routes.mjs';
 
 const STRATEGY_RANK = Object.freeze({ fast: 0, deep: 1 });
 
@@ -122,7 +123,8 @@ export async function runRoutingReview({
     const getCertifiedRouteEvidence = checked => {
       const evidence = checked.certifiedBundle?.evidence;
       const available = new Set(evidence?.cli_available_models ?? evidence?.cliAvailableModels ?? []);
-      const models = freshInputs.catalog?.models?.filter(model => available.has(model.model_id)) ?? [];
+      const models = freshInputs.catalog?.models?.filter(model =>
+        isReviewRuntimeAvailable(model.model_id, [...available])) ?? [];
       const resolveEvidence = { verifiedCertificationRefs: evidence?.certification_refs ?? evidence?.verifiedCertificationRefs,
         cliAvailableModels: [...available],
         ...(offModeRoute ? { index: evidence?.index, revokedRefs: evidence?.revokedRefs,

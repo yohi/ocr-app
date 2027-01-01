@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { isPinnedTerminalModelApproved, validatePinnedModelCertification } from './pinned-model-certification.mjs';
+import { isReviewRuntimeAvailable } from './review-api-routes.mjs';
 
 export { isPinnedTerminalModelApproved };
 
@@ -92,7 +93,7 @@ export function validateCatalogSemantics(catalog, { verifiedCertificationRefs, c
   for (const model of catalog.models) {
     if (models.has(model.model_id)) fail('duplicate_model_id');
     if (model.catalog_version !== catalog.catalog_version) fail('catalog_version_mismatch');
-    if (!Array.isArray(cliAvailableModels) || !cliAvailableModels.includes(model.model_id)) {
+    if (!Array.isArray(cliAvailableModels) || !isReviewRuntimeAvailable(model.model_id, cliAvailableModels)) {
       fail('model_unavailable');
     }
     models.set(model.model_id, model);
@@ -131,7 +132,7 @@ export function resolvePinnedModels(catalog, strategy, evidence) {
     const primary = byId.get(catalog.strategies[strategy].preferred_model_id);
     const fallbacks = primary.allowed_fallbacks.map(id => byId.get(id));
     const eligible = model => model?.certification_status === 'certified'
-      && available.includes(model.model_id)
+      && isReviewRuntimeAvailable(model.model_id, available)
       && tierRank[model.capability_tier] >= tierRank[strategy];
     if (![primary, ...fallbacks].every(eligible)) throw new Error('not_allowlisted');
     // Expiration is ignored in advisory mode; explicit revocation and the

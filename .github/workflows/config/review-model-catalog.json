@@ -134,6 +134,22 @@
       "certification_reference": "sha256:53153bbbd1a60877c1f2d95a38abe0d4bd87eec319ea0e7113155cbd5df84f6d",
       "allowed_fallbacks": [],
       "catalog_version": "1.0.1"
+    },
+    {
+      "model_id": "google-ai-studio/gemini-4-hydrogen",
+      "capability_tier": "deep",
+      "certification_status": "pending",
+      "certification_reference": null,
+      "allowed_fallbacks": [],
+      "catalog_version": "1.0.1"
+    },
+    {
+      "model_id": "ollama-cloud/glm-5.3-flash",
+      "capability_tier": "fast",
+      "certification_status": "pending",
+      "certification_reference": null,
+      "allowed_fallbacks": [],
+      "catalog_version": "1.0.1"
     }
   ],
   "strategies": {

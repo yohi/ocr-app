@@ -1,3 +1,4 @@
+import { isReviewApiModel } from './review-api-routes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -141,7 +142,13 @@ test('anchors the catalog and certified publish fixture to the Pro CLI inventory
   assert.equal(realCatalog.catalog_version, catalogVersion);
   assert.equal(realCatalog.strategies.fast.preferred_model_id, 'gemini-4-hydrogen-medium');
   assert.equal(realCatalog.strategies.deep.preferred_model_id, deepModel);
-  assert.deepEqual(realCatalog.models.filter(model =>
+  // API routes are not agy inventory models; they ship unapproved only.
+  const apiEntries = realCatalog.models.filter(model => isReviewApiModel(model.model_id));
+  assert.deepEqual(apiEntries.map(model => [model.model_id, model.certification_status, model.certification_reference]), [
+    ['google-ai-studio/gemini-4-hydrogen', 'pending', null],
+    ['ollama-cloud/glm-5.3-flash', 'pending', null],
+  ]);
+  assert.deepEqual(realCatalog.models.filter(model => !apiEntries.includes(model) &&
     !['gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high', 'claude-opus-5-5-high'].includes(model.model_id))
     .map(({ model_id, capability_tier, allowed_fallbacks }) => ({ model_id, capability_tier, allowed_fallbacks })),
   proCliModelInventory.filter(model =>
