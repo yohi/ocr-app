@@ -506,6 +506,9 @@ jobs:
           TARGET_REPO_PATH: target-repo
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}
+          OCR_REVIEW_GATEWAY_ACCOUNT_ID: ${{ vars.OCR_REVIEW_GATEWAY_ACCOUNT_ID || '' }}
+          OCR_REVIEW_GATEWAY_ID: ${{ vars.OCR_REVIEW_GATEWAY_ID || '' }}
+          OCR_REVIEW_GATEWAY_RUN_TOKEN: ${{ secrets.OCR_REVIEW_GATEWAY_RUN_TOKEN }}
         run: |
           node --input-type=module - <<'EOF'
           import fs from 'node:fs';
@@ -524,6 +527,14 @@ jobs:
             const agyHostModule = await import('./self-repo/.github/workflows/scripts/antigravity-host.mjs');
             const runHost = agyHostModule.runHost;
             const resolveBatchLimits = agyHostModule.resolveBatchLimits;
+            // Loaded only when a Gateway setting exists. Without it the Host denies
+            // every API route. takeReviewGatewayConfig removes the Run Token from
+            // the environment before any child process starts.
+            const reviewApi = ['OCR_REVIEW_GATEWAY_ACCOUNT_ID', 'OCR_REVIEW_GATEWAY_ID', 'OCR_REVIEW_GATEWAY_RUN_TOKEN']
+              .some(key => process.env[key])
+              ? await import('./self-repo/.github/workflows/scripts/review-api-host.mjs')
+              : null;
+            const reviewGateway = reviewApi?.takeReviewGatewayConfig(process.env) ?? null;
             const { createRunBindingFromEnv, serializeReviewExecutionBinding } = await import('./self-repo/.github/workflows/scripts/ocr-run-binding.mjs');
             const { createAttemptRecorder } = await import('./self-repo/.github/workflows/scripts/ocr-routing-audit.mjs');
             const { runRoutingReview } = await import('./self-repo/.github/workflows/scripts/run-routing-review.mjs');
@@ -712,6 +723,9 @@ jobs:
               readEvidence: createRoutingEvidenceReader({ trustedRoot, fileSystem: fs }),
               ...(offModeRouting ? { certificationRepoIdentity: { repo_id: centralRepo.id, full_name: centralRepo.full_name } } : {}),
             };
+            const reviewApiHost = reviewApi?.createReviewApiHost({ gateway: reviewGateway, repoIdentity, trustedInputs, quotaPoolState, context,
+              repoPath: 'target-repo', rulePath: 'self-repo/.github/workflows/config/markdown-review-rules.json',
+              runTemp: process.env.RUNNER_TEMP, maxPromptBytes });
             const attemptRecorders = [];
             let appendSequence = 0;
             const executionReceipts = [];
@@ -770,6 +784,7 @@ jobs:
                   quotaPoolState,
                   reviewAbortSignal: headGuard.signal,
                   ...attemptOptions,
+                  ...(reviewApiHost ? { invokeReviewApi: reviewApiHost.forBatch(batch) } : {}),
                   cwd: workspace?.cwd ?? 'target-repo',
                   ...(workspace ? { childEnvironment: workspace.childEnvironment } : {}),
                   runHost: options => runHost({

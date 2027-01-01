@@ -72,6 +72,51 @@ cooldown. The current structured agy diagnostic does not expose a trusted
 attempted, skipped, marked, probed, and cleared pool events without recording
 raw provider responses.
 
+## Cloudflare AI Gateway BYOK routes
+
+`scripts/review-api-routes.mjs` defines two API routes. Both are `pending` and
+disabled; adding Gateway settings alone never selects them.
+
+| Model ID | Execution | Quota pool (owner) |
+| --- | --- | --- |
+| `google-ai-studio/gemini-4-hydrogen` | compiled batch prompt, one native `generateContent` request | `google_ai_studio_free` (Google project) |
+| `ollama-cloud/glm-5.3-flash` | pinned OpenCodeReview Native Mode through a loopback proxy | `ollama_cloud_pro` (Ollama Pro account) |
+
+These IDs are separate from agy model IDs and never use agy certifications.
+The Gateway ID, key alias, and model name do not create a separate quota.
+Agent Compass and daily development may consume the same account pools, which
+this workflow cannot observe until the provider returns 429.
+
+An Owner must complete all of the following before a route can run:
+
+1. Create a production Gateway with unified billing off, payload logging,
+   cache, and automatic retry off, and the provider keys stored as BYOK. Run
+   Tokens cannot verify these settings, so confirm them in the dashboard.
+2. Set the Repository Variables `OCR_REVIEW_GATEWAY_ACCOUNT_ID` and
+   `OCR_REVIEW_GATEWAY_ID`, and the secret `OCR_REVIEW_GATEWAY_RUN_TOKEN` (AI
+   Gateway Run permission for that Gateway only). Provider keys are not needed.
+3. Add a schema `"2"` certification to `review-certification-index.json`. It has
+   the schema `"1"` keys, but two keys replace `cli_evidence_sha256`:
+   `runtime_evidence_sha256` must equal `reviewApiRuntimeSha256(modelId)`, and
+   `gateway_identity_sha256` must equal
+   `reviewGatewayIdentitySha256(accountId, gatewayId)` for the Gateway confirmed
+   in step 1. Never record the raw IDs. Changing the route, limits, OCR binary,
+   or Gateway invalidates it. Unlike schema `"1"` in advisory routing, the
+   period is enforced: the API Host sends nothing before `issued_at` or from
+   `expires_at`, and refuses a review that completes after expiry. The hash
+   identifies the Gateway; it does not prove its dashboard settings.
+4. For the Google route, add each approved repository to
+   `GOOGLE_FREE_TIER_REPOSITORIES`. Free-tier content may be used by the
+   provider, and a public repository is not approval. An unapproved repository
+   stops the review instead of falling back, so do not select this route in a
+   catalog shared with unapproved repositories.
+5. Update the catalog Variables as described above.
+
+The routes run only for certified off-mode routing. Enforce, Shadow, legacy,
+thread, Terminal, and CodeGraph Phase A runs reject them. The Ollama route also
+rejects a batch that holds only part of a file, because Native Mode reviews
+whole files; another certified candidate must cover that case.
+
 
 ## Terminal Model（off + Decision）
 

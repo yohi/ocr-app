@@ -10,6 +10,7 @@ import { isRateLimitExhausted, markRateLimitExhausted } from './ocr-rate-limit-s
 import { markReviewTimeout } from './ocr-review-timeout-signal.mjs';
 import { reviewStopCode } from './review-head-guard.mjs';
 import { authorizePhaseAAttempt as denyPhaseAAttempt } from './ocr-phase-a-attempt-gate.mjs';
+import { isReviewApiModel } from './review-api-routes.mjs';
 
 const SCHEMA_VERSION = '1.0';
 const REVIEW_MODE = 'review';
@@ -265,9 +266,18 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
   executablePath, executableIdentity, targetRoot, readCliIdentity, env, routingMode, decisionLlmEnabled,
   reviewModelRoutingEnabled = false,
   authorizeBeforeSpawn, authorizePhaseAAttempt = denyPhaseAAttempt, phaseAAttempt,
-  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate, reviewAbortSignal, childEnvironment }) {
+  onDiagnostic, attemptIndex, modelCatalog, independentTerminalModel, quotaPoolState, quotaGate, reviewAbortSignal, childEnvironment, invokeReviewApi }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off'
     && (decisionLlmEnabled === true || reviewModelRoutingEnabled === true));
+  const effectiveModel = normalizeAntigravityModel(model);
+  const apiModel = isReviewApiModel(effectiveModel);
+  // API routes exist only for certified review routing. Never hand their IDs to
+  // agy, and never let a legacy, Shadow, thread or Phase A run reach them.
+  if (apiModel && (!certifiedRoute || mode !== REVIEW_MODE || phaseAAttempt !== undefined
+    || typeof authorizeBeforeSpawn !== 'function' || typeof invokeReviewApi !== 'function')) {
+    cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
+    return { error: new Error('ROUTING_ACTIVATION_DENIED'), failureKind: 'authorization_denied' };
+  }
   if (phaseAAttempt !== undefined) {
     if (mode !== REVIEW_MODE || !matchesPhaseAAttempt(phaseAAttempt, prompt)
       || typeof authorizePhaseAAttempt !== 'function') {
@@ -331,6 +341,36 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
     return { error: new Error(reviewStopCode(reviewAbortSignal) ?? 'AUDIT_INCOMPLETE'), failureKind: 'spawn_failed' };
   }
+  try {
+    const trustedModelIds = Array.isArray(modelCatalog?.models)
+      ? modelCatalog.models.map(entry => entry?.model_id)
+      : [];
+    if (independentTerminalModel === effectiveModel && isSafeTerminalModelId(effectiveModel)) trustedModelIds.push(effectiveModel);
+    if (quotaPoolState && quotaGate && typeof quotaPoolState.diagnosticIdentity === 'function') {
+      const identity = quotaPoolState.diagnosticIdentity(effectiveModel);
+      const event = quotaGate.recoveryProbe ? 'recovery_probe' : 'attempt_started';
+      onDiagnostic(formatQuotaPoolDiagnostic({
+        event,
+        pool: identity?.poolId,
+        model: identity?.modelId,
+        reason: quotaGate.recoveryProbe ? 'expired' : 'available',
+        marks: quotaGate.marks,
+        expiresInMs: quotaGate.expiresInMs,
+      }));
+    }
+    onDiagnostic(formatModelAttemptDiagnostic({
+      model: effectiveModel, attempt: attemptIndex, trustedModelIds,
+    }));
+  } catch { /* Diagnostic output is best-effort; never change the verdict. */ }
+  if (apiModel) {
+    const result = await invokeReviewApi({ model: effectiveModel, prompt, timeoutMs, signal: reviewAbortSignal });
+    // Both kinds mean that no request was sent, so the probe is still unspent.
+    // The quota audit also counts a spawn_failed probe as returned.
+    if (['authorization_denied', 'spawn_failed'].includes(result?.failureKind)) {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
+    }
+    return result;
+  }
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -340,32 +380,10 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
     let terminationResult = null;
     let graceTimer;
     let closeTimer;
-    const effectiveModel = normalizeAntigravityModel(model);
     const workspace = resolvePath(cwd);
     let timer;
     let child;
     let childSpawned = false;
-    try {
-      const trustedModelIds = Array.isArray(modelCatalog?.models)
-        ? modelCatalog.models.map(entry => entry?.model_id)
-        : [];
-      if (independentTerminalModel === effectiveModel && isSafeTerminalModelId(effectiveModel)) trustedModelIds.push(effectiveModel);
-      if (quotaPoolState && quotaGate && typeof quotaPoolState.diagnosticIdentity === 'function') {
-        const identity = quotaPoolState.diagnosticIdentity(effectiveModel);
-        const event = quotaGate.recoveryProbe ? 'recovery_probe' : 'attempt_started';
-        onDiagnostic(formatQuotaPoolDiagnostic({
-          event,
-          pool: identity?.poolId,
-          model: identity?.modelId,
-          reason: quotaGate.recoveryProbe ? 'expired' : 'available',
-          marks: quotaGate.marks,
-          expiresInMs: quotaGate.expiresInMs,
-        }));
-      }
-      onDiagnostic(formatModelAttemptDiagnostic({
-        model: effectiveModel, attempt: attemptIndex, trustedModelIds,
-      }));
-    } catch { /* Diagnostic output is best-effort; never change the verdict. */ }
     try {
       const command = certifiedRoute ? executablePath : 'agy';
       child = spawn(command, [
@@ -612,6 +630,7 @@ async function runMode({
   quotaPoolState,
   reviewAbortSignal,
   childEnvironment,
+  invokeReviewApi,
 }) {
   const certifiedRoute = routingMode === 'enforce' || (routingMode === 'off'
     && (decisionLlmEnabled === true || reviewModelRoutingEnabled === true));
@@ -956,6 +975,7 @@ async function runMode({
           quotaGate,
           reviewAbortSignal,
           childEnvironment,
+          invokeReviewApi,
         });
       } catch (error) {
         childResult = { error };

@@ -25,6 +25,18 @@
         "gemini-4-hydrogen-medium",
         "gemini-4-hydrogen-high"
       ]
+    },
+    {
+      "pool_id": "google_ai_studio_free",
+      "models": [
+        "google-ai-studio/gemini-4-hydrogen"
+      ]
+    },
+    {
+      "pool_id": "ollama_cloud_pro",
+      "models": [
+        "ollama-cloud/glm-5.3-flash"
+      ]
     }
   ]
 }

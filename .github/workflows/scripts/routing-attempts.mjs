@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { parseQuotaPoolConfig, MAX_POOL_TTL_MS, DEFAULT_MAX_RECOVERY_PROBES } from './review-quota-pools.mjs';
 import { validatePinnedModelCertification } from './pinned-model-certification.mjs';
+import { isReviewRuntimeAvailable } from './review-api-routes.mjs';
 import { independentTerminalForRoute, isSafeTerminalModelId, terminalModelDenialReason } from './terminal-model-authorization.mjs';
 
 const KEYS = ['schema_version', 'run_attempt_id', 'attempt_index', 'event', 'model', 'result', 'timestamp', 'duration_ms', 'host_status'];
@@ -368,7 +369,7 @@ export function validateRoutingAttempts({ attempts, selectedRoute, certifiedBund
             RANK[entry.capability_tier] < RANK[required] ||
             RANK[entry.capability_tier] > RANK[strategyCeiling])) invalid();
       if (inTerminal && independent === model) continue;
-      if (certifiedBundle && (!Array.isArray(available) || !available.includes(model))) invalid();
+      if (certifiedBundle && (!Array.isArray(available) || !isReviewRuntimeAvailable(model, available))) invalid();
       if ((!entry && certifiedBundle) ||
           (inTerminal && (!entry || entry.certification_status !== 'certified')) ||
           (!inTerminal && entry?.capability_tier && required && RANK[entry.capability_tier] < RANK[required])) invalid();
