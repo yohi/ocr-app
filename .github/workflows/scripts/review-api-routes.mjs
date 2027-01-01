@@ -58,7 +58,7 @@ export function isReviewRuntimeAvailable(modelId, cliAvailableModels) {
 export function reviewApiRuntimeSha256(modelId) {
   const route = reviewApiRoute(modelId);
   if (!route) return null;
-  const identity = Object.keys(route).sort().map(key => [key, route[key]]);
+  const identity = Object.keys(route).sort((a, b) => a < b ? -1 : a > b ? 1 : 0).map(key => [key, route[key]]);
   return createHash('sha256').update(JSON.stringify([modelId, identity])).digest('hex');
 }
 
