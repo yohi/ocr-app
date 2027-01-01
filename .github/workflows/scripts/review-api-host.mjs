@@ -165,11 +165,14 @@ const messageText = message => typeof message?.content === 'string' ? message.co
 // a single 429 or timeout ends the run instead of being retried by OCR.
 function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isCertified }) {
   const state = { failure: null };
+  const inFlight = new Set();
+  let closed = false;
+  const refused = { status: 400, body: { error: { message: 'REVIEW_API_REQUEST_REFUSED' } } };
   const refuse = failure => {
     state.failure ??= failure;
-    return { status: 400, body: { error: { message: 'REVIEW_API_REQUEST_REFUSED' } } };
+    return refused;
   };
-  state.forward = async (payload, headers) => {
+  const send = async (payload, headers) => {
     if (state.failure) return refuse(state.failure);
     if (headers?.authorization !== `Bearer ${nonce}`) return { status: 401, body: { error: { message: 'UNAUTHORIZED' } } };
     if (payload?.model !== route.upstream_model || payload.stream === true || !Array.isArray(payload.messages)) {
@@ -196,6 +199,19 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
     const offered = new Set(tools.map(tool => tool.function.name));
     if (!Array.isArray(calls) || calls.some(call => !offered.has(call?.function?.name))) return refuse(invalidOutput('tool_denied'));
     return { status: 200, body: value };
+  };
+  state.forward = async (payload, headers) => {
+    if (closed) return refused;
+    const request = send(payload, headers);
+    inFlight.add(request);
+    try { return await request; } finally { inFlight.delete(request); }
+  };
+  // Refuses new requests and waits for the sent ones, so that the quota
+  // admission outlives them and a late 429 still reaches state.failure. The
+  // attempt signal aborts them, which bounds the wait.
+  state.drain = async () => {
+    closed = true;
+    await Promise.allSettled(inFlight);
   };
   return state;
 }
@@ -335,6 +351,7 @@ async function runOcrNative({ gateway, route, batch, context, repoPath, rulePath
     const review = await run(['--audience', 'agent', '--provider', OCR_PROVIDER, '--model', route.upstream_model,
       '--concurrency', '1', '--effort', route.ocr_effort, '--no-filter']);
     if (!review.closed) return unconfirmed;
+    await forwarder.drain();
     if (forwarder.failure) return forwarder.failure;
     if (review.spawnFailed) return spawnFailed;
     if (review.code !== 0) return { error: new Error('OCR native review exited abnormally'), failureKind: 'process_exit',

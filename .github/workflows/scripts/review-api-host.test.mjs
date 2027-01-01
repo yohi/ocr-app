@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { runHost, runThreadHost } from './antigravity-host.mjs';
 import { createProxyServer } from './llm-proxy.mjs';
 import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
-import { validateRoutingAttempts } from './routing-attempts.mjs';
+import { validateQuotaHistory, validateRoutingAttempts } from './routing-attempts.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
 import { createReviewApiHost, resolvePinnedOcrBinary, reviewGatewayIdentitySha256, takeReviewGatewayConfig } from './review-api-host.mjs';
 import { isReviewEgressApproved, reviewApiRoute, reviewApiRuntimeSha256 } from './review-api-routes.mjs';
@@ -415,6 +415,25 @@ if (args.includes('--preview')) {
 }
 if (S.hang) { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); await new Promise(() => {}); }
 const provider = JSON.parse(fs.readFileSync(process.env.OCR_HOME + '/config.json')).custom_providers['ocr-app-gateway'];
+if (S.crash) {
+  // Dies while its request is still in flight. An orphan then tries to send another.
+  const url = provider.url + '/chat/completions';
+  const send = { method: 'POST', headers: { authorization: 'Bearer ' + provider.api_key, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: provider.model, messages: [{ role: 'user', content: 'x' }] }) };
+  fetch(url, send).catch(() => {});
+  while (!fs.existsSync(S.crash + '/in-flight')) await new Promise(done => setTimeout(done, 5));
+  const orphan = async (parent, target, init, marker) => {
+    const wait = ms => new Promise(done => setTimeout(done, ms));
+    try { while (true) { process.kill(parent, 0); await wait(5); } } catch {}
+    await wait(100);
+    try { await fetch(target, init); } catch {}
+    require('fs').writeFileSync(marker, '');
+  };
+  const values = [process.pid, url, send, S.crash + '/orphan-done'].map(value => JSON.stringify(value)).join(',');
+  (await import('node:child_process')).spawn(process.execPath, ['-e', '(' + orphan + ')(' + values + ')'],
+    { detached: true, stdio: 'ignore' }).unref();
+  process.exit(1);
+}
 const names = ['task_done', 'code_comment', 'code_search', 'file_read', 'file_read_diff', 'file_find'];
 let ok = true;
 for (let i = 0; i < (S.requests ?? 2); i++) {
@@ -488,6 +507,67 @@ test('Native Mode latches the first upstream failure and bounds requests', async
   const large = await runNative(t, { scenario: { promptBytes: 60_001, ignoreErrors: true } });
   assert.equal(large.requests.length, 0);
   assert.equal(large.result.status, 'failed');
+});
+
+test('a spawn failure before any request returns the recovery probe and keeps the audit valid', async t => {
+  for (const [create, concurrency] of [[createQuotaPoolState, 1], [createParallelQuotaPoolState, 2]]) {
+    const quota = create({ config: quotaConfig, ttlMs: 1 });
+    const runs = [];
+    const step = async options => {
+      await new Promise(done => setTimeout(done, 10));
+      runs.push(await runNative(t, { quota, ...options }));
+      return runs.at(-1);
+    };
+    await step({ scenario: { ignoreErrors: true }, fetchImpl: () => json({}, 429) });
+    const unattested = await step({ apiOptions: { resolveBinary: () => null } });
+    assert.deepEqual(unattested.completed.map(item => item.result), ['spawn_failed']);
+    assert.equal(unattested.requests.length, 0);
+    const recovered = await step({});
+    assert.equal(recovered.result.status, 'success', `concurrency ${concurrency}`);
+    const journal = runs.flatMap((item, index) => item.events.map(event => ({ ...event, batch_index: index + 1 })))
+      .map((event, index) => concurrency > 1 ? { ...event, append_sequence: index + 1 } : event);
+    assert.equal(validateQuotaHistory(journal, undefined, concurrency), true);
+  }
+});
+
+test('a recovery probe spent on a real request is not returned', async t => {
+  const quota = createQuotaPoolState({ config: quotaConfig, ttlMs: 1 });
+  for (const expected of [1, 1, 0]) {
+    const { requests } = await runNative(t, { quota, scenario: { ignoreErrors: true }, fetchImpl: () => json({}, 429) });
+    assert.equal(requests.length, expected);
+    await new Promise(done => setTimeout(done, 10));
+  }
+});
+
+test('an OCR crash keeps the admission until its Gateway request settles and records a late 429', async t => {
+  const fixture = nativeFixture(t);
+  const quota = createParallelQuotaPoolState({ config: quotaConfig });
+  let settled = false;
+  let next;
+  const crashed = await runNative(t, { fixture, quota, scenario: { crash: fixture.root }, fetchImpl: async (_url, { signal }) => {
+    if (next) return json({}, 429);
+    next = quota.acquire(OLLAMA, undefined, () => {}).then(gate => ({ gate, settled }));
+    writeFileSync(join(fixture.root, 'in-flight'), '');
+    while (!signal.aborted && !existsSync(join(fixture.root, 'orphan-done'))) await new Promise(done => setTimeout(done, 5));
+    settled = true;
+    return json({}, 429);
+  } });
+  assert.equal(crashed.requests.length, 1, 'nothing new is sent after the process exits');
+  assert.equal(isRateLimitExhausted(crashed.result), true);
+  const waiting = await next;
+  assert.equal(waiting.settled, true);
+  assert.equal(waiting.gate.reason, 'pool_unavailable');
+});
+
+test('waiting for an orphaned Gateway request stays inside the attempt deadline', async t => {
+  const fixture = nativeFixture(t);
+  const { completed, requests } = await runNative(t, { fixture, scenario: { crash: fixture.root }, hostOptions: { timeoutMs: 1_500 },
+    fetchImpl: (_url, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      writeFileSync(join(fixture.root, 'in-flight'), '');
+    }) });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(completed.map(item => item.result), ['timeout']);
 });
 
 test('Native Mode rejects unexpected upstream responses even when OCR reports success', async t => {

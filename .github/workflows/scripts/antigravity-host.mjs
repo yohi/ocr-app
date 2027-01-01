@@ -364,7 +364,11 @@ async function readChild({ prompt, cwd, timeoutMs, printTimeoutMs, spawn, mode, 
   } catch { /* Diagnostic output is best-effort; never change the verdict. */ }
   if (apiModel) {
     const result = await invokeReviewApi({ model: effectiveModel, prompt, timeoutMs, signal: reviewAbortSignal });
-    if (result?.failureKind === 'authorization_denied') cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
+    // Both kinds mean that no request was sent, so the probe is still unspent.
+    // The quota audit also counts a spawn_failed probe as returned.
+    if (['authorization_denied', 'spawn_failed'].includes(result?.failureKind)) {
+      cancelQuotaRecoveryProbe(quotaPoolState, quotaGate, model);
+    }
     return result;
   }
   return new Promise((resolve) => {
