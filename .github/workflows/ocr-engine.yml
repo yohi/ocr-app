@@ -723,7 +723,7 @@ jobs:
               readEvidence: createRoutingEvidenceReader({ trustedRoot, fileSystem: fs }),
               ...(offModeRouting ? { certificationRepoIdentity: { repo_id: centralRepo.id, full_name: centralRepo.full_name } } : {}),
             };
-            const reviewApiHost = reviewApi?.createReviewApiHost({ gateway: reviewGateway, repoIdentity, quotaPoolState, context,
+            const reviewApiHost = reviewApi?.createReviewApiHost({ gateway: reviewGateway, repoIdentity, trustedInputs, quotaPoolState, context,
               repoPath: 'target-repo', rulePath: 'self-repo/.github/workflows/config/markdown-review-rules.json',
               runTemp: process.env.RUNNER_TEMP, maxPromptBytes });
             const attemptRecorders = [];

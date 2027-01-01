@@ -96,9 +96,15 @@ An Owner must complete all of the following before a route can run:
    `OCR_REVIEW_GATEWAY_ID`, and the secret `OCR_REVIEW_GATEWAY_RUN_TOKEN` (AI
    Gateway Run permission for that Gateway only). Provider keys are not needed.
 3. Add a schema `"2"` certification to `review-certification-index.json`. It has
-   the schema `"1"` keys, but `runtime_evidence_sha256` replaces
-   `cli_evidence_sha256` and must equal `reviewApiRuntimeSha256(modelId)`.
-   Changing the route, limits, or OCR binary invalidates it.
+   the schema `"1"` keys, but two keys replace `cli_evidence_sha256`:
+   `runtime_evidence_sha256` must equal `reviewApiRuntimeSha256(modelId)`, and
+   `gateway_identity_sha256` must equal
+   `reviewGatewayIdentitySha256(accountId, gatewayId)` for the Gateway confirmed
+   in step 1. Never record the raw IDs. Changing the route, limits, OCR binary,
+   or Gateway invalidates it. Unlike schema `"1"` in advisory routing, the
+   period is enforced: the API Host sends nothing before `issued_at` or from
+   `expires_at`, and refuses a review that completes after expiry. The hash
+   identifies the Gateway; it does not prove its dashboard settings.
 4. For the Google route, add each approved repository to
    `GOOGLE_FREE_TIER_REPOSITORIES`. Free-tier content may be used by the
    provider, and a public repository is not approval. An unapproved repository

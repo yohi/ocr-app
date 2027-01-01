@@ -13,7 +13,7 @@ import { createProxyServer } from './llm-proxy.mjs';
 import { isRateLimitExhausted } from './ocr-rate-limit-signal.mjs';
 import { validateRoutingAttempts } from './routing-attempts.mjs';
 import { runRoutingReview } from './run-routing-review.mjs';
-import { createReviewApiHost, resolvePinnedOcrBinary, takeReviewGatewayConfig } from './review-api-host.mjs';
+import { createReviewApiHost, resolvePinnedOcrBinary, reviewGatewayIdentitySha256, takeReviewGatewayConfig } from './review-api-host.mjs';
 import { isReviewEgressApproved, reviewApiRoute, reviewApiRuntimeSha256 } from './review-api-routes.mjs';
 import { createParallelQuotaPoolState, createQuotaPoolState } from './review-quota-pools.mjs';
 import { resolvePinnedModels, validateCatalogSemantics } from './validate-review-model-catalog.mjs';
@@ -25,6 +25,7 @@ const TOKEN = 'synthetic-run-token-0123456789';
 const PROMPT = 'synthetic prompt canary';
 const repoIdentity = { repo_id: 7, full_name: 'owner/repo' };
 const egressApprovals = [{ id: 7, full_name: 'owner/repo', approval_ref: 'OWNER-TEST-1' }];
+const NOW = Date.parse('2027-01-15T00:00:00.000Z');
 const readConfig = name => readFileSync(new URL(`../config/${name}`, import.meta.url));
 const quotaConfig = JSON.parse(readConfig('review-model-quota-pools.json'));
 const rulePath = fileURLToPath(new URL('../config/markdown-review-rules.json', import.meta.url));
@@ -52,7 +53,7 @@ async function runModel({ model = GOOGLE, fallbacks = [], fetchImpl, env = gatew
   const requests = [];
   const identity = { resolvedPath: '/attested/agy', binarySha256: 'a'.repeat(64) };
   const api = createReviewApiHost({ gateway: takeReviewGatewayConfig(env), repoIdentity, quotaPoolState: quota,
-    egressApprovals: approvals, maxPromptBytes: 60_000, log: line => logs.push(line),
+    trustedInputs: trustedFor(model), now: () => NOW, egressApprovals: approvals, maxPromptBytes: 60_000, log: line => logs.push(line),
     fetchImpl: async (url, init) => { requests.push({ url, ...init, body: JSON.parse(init.body) }); return fetchImpl(url, init); },
     ...apiOptions });
   const result = await runHost({
@@ -207,7 +208,8 @@ function certifiedApi(modelId, mutate = () => {}) {
   const model = catalog.models.find(item => item.model_id === modelId);
   const certification = { schema_version: '2', model_id: modelId, capability_tier: model.capability_tier,
     catalog_version: model.catalog_version, issued_at: '2027-01-01T00:00:00.000Z', expires_at: '2027-02-01T00:00:00.000Z',
-    capability_evidence_sha256: 'b'.repeat(64), runtime_evidence_sha256: reviewApiRuntimeSha256(modelId) };
+    capability_evidence_sha256: 'b'.repeat(64), runtime_evidence_sha256: reviewApiRuntimeSha256(modelId),
+    gateway_identity_sha256: reviewGatewayIdentitySha256(ACCOUNT, 'synthetic-gateway') };
   mutate(certification);
   const bytes = Buffer.from(JSON.stringify(certification));
   const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -219,6 +221,11 @@ function certifiedApi(modelId, mutate = () => {}) {
     readEvidence: path => path === 'routing-evidence/api-test.json' ? bytes : readConfig(path) } };
 }
 
+function trustedFor(modelId, mutate) {
+  const { catalog, evidence } = certifiedApi(modelId, mutate);
+  return { catalog, index: evidence.index, readEvidence: evidence.readEvidence };
+}
+
 test('only a runtime-bound schema 2 certification approves an API model', () => {
   for (const modelId of [GOOGLE, OLLAMA]) {
     const valid = certifiedApi(modelId);
@@ -227,8 +234,11 @@ test('only a runtime-bound schema 2 certification approves an API model', () => 
     rejects(certifiedApi(modelId, item => { item.runtime_evidence_sha256 = 'c'.repeat(64); }));
     rejects(certifiedApi(modelId, item => { item.schema_version = '1'; }));
     rejects(certifiedApi(modelId, item => {
-      item.schema_version = '1'; item.cli_evidence_sha256 = 'c'.repeat(64); delete item.runtime_evidence_sha256;
+      item.schema_version = '1'; item.cli_evidence_sha256 = 'c'.repeat(64);
+      delete item.runtime_evidence_sha256; delete item.gateway_identity_sha256;
     }));
+    rejects(certifiedApi(modelId, item => { delete item.gateway_identity_sha256; }));
+    rejects(certifiedApi(modelId, item => { item.gateway_identity_sha256 = 'synthetic-gateway'; }));
     const revoked = certifiedApi(modelId);
     revoked.evidence.revokedRefs = ['OWNER-API-TEST'];
     rejects(revoked);
@@ -245,17 +255,73 @@ test('only a runtime-bound schema 2 certification approves an API model', () => 
     /certification_reference_unverified/);
 });
 
+test('an API route sends only to the certified Gateway inside the certified period', async () => {
+  const gateway = (accountId, gatewayId) => ({ ...gatewayEnv(), OCR_REVIEW_GATEWAY_ACCOUNT_ID: accountId, OCR_REVIEW_GATEWAY_ID: gatewayId });
+  const at = time => ({ apiOptions: { now: () => Date.parse(time) } });
+  const denied = {
+    otherGateway: { env: gateway(ACCOUNT, 'other-gateway') },
+    otherAccount: { env: gateway('b'.repeat(32), 'synthetic-gateway') },
+    notYetValid: at('2026-12-31T23:59:59.999Z'),
+    expired: at('2027-02-01T00:00:00.000Z'),
+    brokenClock: { apiOptions: { now: () => NaN } },
+    noCertification: { apiOptions: { trustedInputs: undefined } },
+    unreadable: { apiOptions: { trustedInputs: { ...trustedFor(GOOGLE), readEvidence: () => { throw new Error(ACCOUNT); } } } },
+    tampered: { apiOptions: { trustedInputs: { ...trustedFor(GOOGLE), readEvidence: () => Buffer.from('{}') } } },
+  };
+  for (const model of [GOOGLE, OLLAMA]) {
+    for (const [name, options] of Object.entries(denied)) {
+      const { result, requests, logs } = await runModel({ model, fetchImpl: () => json(googleBody()), ...options });
+      assert.equal(result.message, 'ROUTING_ACTIVATION_DENIED', name);
+      assert.equal(requests.length, 0, name);
+      assert.doesNotMatch(logs.join('\n'), /synthetic-gateway|other-gateway/, name);
+    }
+  }
+  for (const time of ['2027-01-01T00:00:00.000Z', '2027-01-31T23:59:59.999Z']) {
+    const { result, requests } = await runModel({ fetchImpl: () => json(googleBody()), ...at(time) });
+    assert.equal(result.status, 'success', time);
+    assert.equal(requests.length, 1, time);
+  }
+});
+
+test('a success is refused once the certification or the attempt deadline has passed', async () => {
+  let clock = NOW;
+  const expired = await runModel({ apiOptions: { now: () => clock }, fetchImpl: () => {
+    clock = Date.parse('2027-02-01T00:00:00.000Z');
+    return json(googleBody());
+  } });
+  assert.equal(expired.result.status, 'failed');
+  assert.equal(expired.requests.length, 1);
+  // The request was spent, so the attempt stays in the audit.
+  assert.deepEqual(expired.completed.map(item => item.result), ['invalid_output']);
+  assert.match(expired.logs.join('\n'), /result=certification_expired requests=1/);
+
+  // A transport that ignores the abort signal and still answers correctly.
+  const late = delay => async () => { await new Promise(done => setTimeout(done, delay)); return json(googleBody()); };
+  const overdue = await runModel({ fetchImpl: late(150), hostOptions: { timeoutMs: 40 } });
+  assert.equal(overdue.result.status, 'failed');
+  assert.equal(overdue.requests.length, 1);
+  assert.deepEqual(overdue.completed.map(item => item.result), ['timeout']);
+  // The timer callback cannot run while the event loop is blocked.
+  const blocked = await runModel({ hostOptions: { timeoutMs: 40 }, fetchImpl: () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+    return json(googleBody());
+  } });
+  assert.deepEqual(blocked.completed.map(item => item.result), ['timeout']);
+  const inTime = await runModel({ fetchImpl: late(5), hostOptions: { timeoutMs: 2_000 } });
+  assert.equal(inTime.result.status, 'success');
+});
+
 test('a certified API model passes routing, reauthorization and the attempt audit; a pending one never starts', async () => {
-  const run = async ({ catalog, evidence }) => {
+  const run = async ({ catalog, evidence }, revokedRefs = []) => {
     const headSha = 'a'.repeat(40);
     const quota = createQuotaPoolState({ config: quotaConfig });
     let requests = 0;
     const api = createReviewApiHost({ gateway: takeReviewGatewayConfig(gatewayEnv()), repoIdentity, quotaPoolState: quota, egressApprovals,
-      log: () => {}, fetchImpl: async () => { requests += 1; return json(googleBody()); } });
+      trustedInputs: { catalog, index: evidence.index, readEvidence: evidence.readEvidence }, now: () => NOW, log: () => {}, fetchImpl: async () => { requests += 1; return json(googleBody()); } });
     const attempts = [];
     const route = { effective_mode: 'off', decision_llm_enabled: false, selected_strategy: 'deep', selected_model_id: GOOGLE,
       fallback_models: [], terminal_model_id: null, reviewable_file_count: 1 };
-    const bundle = { catalog, evidence: { ...evidence, cli_available_models: evidence.cliAvailableModels } };
+    const bundle = { catalog, evidence: { ...evidence, revokedRefs, cli_available_models: evidence.cliAvailableModels } };
     const identity = { resolvedPath: '/attested/agy', binarySha256: evidence.cliBinarySha256 };
     const result = await runRoutingReview({
       env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'false', REVIEW_MODEL_ROUTING_ENABLED: 'true', TARGET_REPO_PATH: '/tmp' },
@@ -281,6 +347,10 @@ test('a certified API model passes routing, reauthorization and the attempt audi
   const audit = { attempts: approved.attempts, selectedRoute: approved.route, requirePinnedCertification: true };
   assert.equal(validateRoutingAttempts({ ...audit, certifiedBundle: approved.bundle }).successModel, GOOGLE);
 
+  const revoked = await run(certifiedApi(GOOGLE), ['OWNER-API-TEST']);
+  assert.equal(revoked.result.message, 'ROUTING_ACTIVATION_DENIED');
+  assert.equal(revoked.requests, 0);
+
   const pending = certifiedApi(GOOGLE);
   Object.assign(pending.catalog.models.find(item => item.model_id === GOOGLE), { certification_status: 'pending', certification_reference: null });
   const refused = await run(pending);
@@ -295,6 +365,7 @@ test('workflow exposes the Run Token only to the host step and loads the API hos
   const step = workflow.slice(workflow.indexOf('- name: Run Antigravity review host'), workflow.indexOf('- name: Filter known false-positive'));
   assert.match(step, /\.some\(key => process\.env\[key\]\)\s*\? await import\([^)]*review-api-host\.mjs'\)\s*: null/);
   assert.ok(step.indexOf('takeReviewGatewayConfig(process.env)') < step.indexOf('execFileSync('.concat("'git'")));
+  assert.match(step, /createReviewApiHost\(\{ gateway: reviewGateway, repoIdentity, trustedInputs,/);
   const sources = [workflow, ...['review-api-host.mjs', 'review-api-routes.mjs'].map(name => readFileSync(new URL(name, import.meta.url), 'utf8'))].join('\n');
   assert.equal(/byok-poc|x-goog-api-key|GEMINI_API_KEY|OLLAMA_API_KEY/i.test(sources), false);
 });
@@ -361,6 +432,8 @@ const report = { status: 'complete', comments: [{ path: 'src/a.js', content: 'di
 for (const [key, value] of Object.entries(S.report ?? {})) {
   const keys = key.split('.'); const last = keys.pop(); keys.reduce((node, name) => node[name], report)[last] = value;
 }
+if (S.lateSuccess) await new Promise(done => { const timer = setInterval(() => {}, 1000);
+  process.on('SIGTERM', () => { clearInterval(timer); done(); }); });
 console.log(S.stdout ?? JSON.stringify(report));
 `);
   chmodSync(path, 0o700);
@@ -462,6 +535,19 @@ test('Native Mode sends nothing when the scope or binary cannot be proven', asyn
   mkdirSync(nested, { recursive: true });
   writeFileSync(join(nested, 'opencodereview'), 'tampered');
   assert.equal(resolvePinnedOcrBinary(reviewApiRoute(OLLAMA), { HOME: fixture.root }), null);
+});
+
+test('Native Mode stops sending at expiry and refuses a success printed after the deadline', async t => {
+  let clock = NOW;
+  const expired = await runNative(t, { scenario: { requests: 3, ignoreErrors: true }, apiOptions: { now: () => clock },
+    fetchImpl: () => { clock = Date.parse('2027-02-01T00:00:00.000Z'); return json(chat()); } });
+  assert.equal(expired.result.status, 'failed');
+  assert.equal(expired.requests.length, 1);
+  assert.match(expired.logs.join('\n'), /result=certification_expired requests=1/);
+
+  const late = await runNative(t, { scenario: { lateSuccess: true }, hostOptions: { timeoutMs: 1_500 } });
+  assert.equal(late.requests.length, 2);
+  assert.deepEqual(late.completed.map(item => item.result), ['timeout']);
 });
 
 test('Native Mode kills an OCR process that ignores termination', async t => {

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseAgyError } from './agy-error-diagnostic.mjs';
 import { createProxyServer } from './llm-proxy.mjs';
+import { readApiCertificationBinding } from './pinned-model-certification.mjs';
 import { isReviewEgressApproved, reviewApiRoute } from './review-api-routes.mjs';
 import { reviewStopCode } from './review-head-guard.mjs';
 
@@ -52,6 +53,11 @@ const GOOGLE_REVIEW_SCHEMA = Object.freeze({
   required: ['schema_version', 'mode', 'status', 'coverage', 'findings', 'message'],
 });
 
+// What a schema 2 certification records instead of the raw account and gateway IDs.
+export function reviewGatewayIdentitySha256(accountId, gatewayId) {
+  return createHash('sha256').update(JSON.stringify([accountId, gatewayId])).digest('hex');
+}
+
 // Moves the Gateway settings out of the environment so that no child process
 // (agy, git, OCR) can inherit the Run Token. Returns null unless all are valid.
 export function takeReviewGatewayConfig(env = process.env) {
@@ -62,6 +68,7 @@ export function takeReviewGatewayConfig(env = process.env) {
   if (!/^[0-9a-f]{32}$/.test(accountId) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(gatewayId)
     || !/^[A-Za-z0-9._~+/=-]{20,512}$/.test(runToken)) return null;
   return Object.freeze({
+    identitySha256: reviewGatewayIdentitySha256(accountId, gatewayId),
     endpoint: route => `${GATEWAY_ORIGIN}/${accountId}/${gatewayId}/${route.gateway_provider}/${route.provider_path}`,
     headers: () => ({ ...GATEWAY_HEADERS, 'cf-aig-authorization': `Bearer ${runToken}` }),
   });
@@ -156,7 +163,7 @@ const messageText = message => typeof message?.content === 'string' ? message.co
 
 // Serves the local OCR process. Any refusal or upstream failure is latched, so
 // a single 429 or timeout ends the run instead of being retried by OCR.
-function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage }) {
+function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isCertified }) {
   const state = { failure: null };
   const refuse = failure => {
     state.failure ??= failure;
@@ -171,6 +178,7 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
     const promptBytes = payload.messages.reduce((sum, message) => sum + Buffer.byteLength(messageText(message)), 0);
     if (promptBytes > maxPromptBytes) return refuse(invalidOutput('prompt_budget'));
     if (usage.requests >= route.max_requests) return refuse(invalidOutput('request_limit'));
+    if (!isCertified()) return refuse(invalidOutput('certification_expired'));
     usage.requests += 1;
     const tools = (Array.isArray(payload.tools) ? payload.tools : []).filter(tool => OCR_TOOLS.has(tool?.function?.name));
     const { value, failure } = await postGateway({ gateway, route, signal, fetchImpl, body: {
@@ -291,14 +299,14 @@ function toReview(report, { route, scope }) {
 }
 
 async function runOcrNative({ gateway, route, batch, context, repoPath, rulePath, runTemp, maxPromptBytes, env,
-  signal, fetchImpl, spawn, resolveBinary, usage }) {
+  signal, fetchImpl, spawn, resolveBinary, usage, isCertified }) {
   const scope = nativeScope({ batch, context });
   if (!scope) return invalidOutput('batch_not_whole_files');
   const binary = resolveBinary(route, env);
   if (!binary) return { error: new Error('REVIEW_OCR_BINARY_NOT_ATTESTED'), failureKind: 'spawn_failed', reason: 'ocr_binary' };
   const home = fs.mkdtempSync(join(resolve(runTemp), 'ocr-native-'));
   const nonce = randomBytes(32).toString('hex');
-  const forwarder = createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage });
+  const forwarder = createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isCertified });
   let server;
   try {
     server = await createProxyServer({ port: 0, forward: forwarder.forward });
@@ -347,29 +355,46 @@ async function runOcrNative({ gateway, route, batch, context, repoPath, rulePath
  * invokeReviewApi callback that antigravity-host calls in place of agy after
  * authorization, certification and quota admission have all passed.
  */
-export function createReviewApiHost({ gateway, repoIdentity, quotaPoolState, context, repoPath, rulePath, runTemp,
+export function createReviewApiHost({ gateway, repoIdentity, trustedInputs, quotaPoolState, context, repoPath, rulePath, runTemp,
   maxPromptBytes, env = process.env, fetchImpl = fetch, spawn = nodeSpawn, resolveBinary = resolvePinnedOcrBinary,
-  egressApprovals, log = line => console.error(line) }) {
+  egressApprovals, now = Date.now, log = line => console.error(line) }) {
+  const isActive = certification => {
+    const time = now();
+    return certification.issuedAtMs <= time && time < certification.expiresAtMs;
+  };
+  const denialReason = (model, route, certification) => {
+    if (!route || !gateway) return 'not_configured';
+    if (!isReviewEgressApproved(route, repoIdentity, egressApprovals)) return 'egress_denied';
+    if (quotaPoolState?.diagnosticIdentity?.(model)?.poolId !== route.quota_pool) return 'quota_pool';
+    if (!certification) return 'certification_invalid';
+    if (certification.gatewayIdentitySha256 !== gateway.identitySha256) return 'gateway_mismatch';
+    return isActive(certification) ? null : 'certification_expired';
+  };
   const invoke = async ({ model, prompt, timeoutMs, signal, batch }) => {
     const route = reviewApiRoute(model);
     const usage = { requests: 0, inputTokens: 0, outputTokens: 0 };
-    const startedAt = Date.now();
+    const startedAt = performance.now();
+    const certification = readApiCertificationBinding({ modelId: model, catalog: trustedInputs?.catalog,
+      index: trustedInputs?.index, readEvidence: trustedInputs?.readEvidence });
     let result;
-    let reason;
-    if (!route || !gateway) { result = denied(); reason = 'not_configured'; }
-    else if (!isReviewEgressApproved(route, repoIdentity, egressApprovals)) { result = denied(); reason = 'egress_denied'; }
-    else if (quotaPoolState?.diagnosticIdentity?.(model)?.poolId !== route.quota_pool) { result = denied(); reason = 'quota_pool'; }
+    let reason = denialReason(model, route, certification);
+    if (reason) result = denied();
     else {
       const timeout = AbortSignal.timeout(timeoutMs);
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const run = route.runtime === 'google-generate-content' ? runGoogle : runOcrNative;
       try {
         result = await run({ gateway, route, prompt, batch, context, repoPath, rulePath, runTemp, maxPromptBytes, env,
-          signal: combined, fetchImpl, spawn, resolveBinary, usage });
+          signal: combined, fetchImpl, spawn, resolveBinary, usage,
+          isCertified: () => isActive(certification) });
       } catch { result = { error: new Error('Review API host failed'), reason: 'internal' }; }
       if (result.failureKind !== 'process_exit_unconfirmed') {
         if (signal?.aborted) result = { error: new Error(reviewStopCode(signal)), failureKind: 'review_stopped', reason: 'review_stopped' };
-        else if (timeout.aborted && !result.parsed) result = timedOut();
+        // Like agy, a result that completes after the deadline is a timeout. The
+        // clock also covers a timer that has not been delivered yet.
+        else if (timeout.aborted || (result.parsed && performance.now() - startedAt >= timeoutMs)) result = timedOut();
+        // The request is already spent, so this is a completed, refused attempt.
+        else if (result.parsed && !isActive(certification)) result = invalidOutput('certification_expired');
       }
       reason = result.reason ?? 'ok';
     }
@@ -378,7 +403,7 @@ export function createReviewApiHost({ gateway, repoIdentity, quotaPoolState, con
       log(`OCR_REVIEW_API_DIAGNOSTIC model=${route ? model : 'unavailable'} provider=${route?.gateway_provider ?? 'unavailable'} `
         + `auth_route=${route?.auth_route ?? 'unavailable'} pool=${route?.quota_pool ?? 'unavailable'} result=${reason} `
         + `requests=${usage.requests} input_tokens=${usage.inputTokens} output_tokens=${usage.outputTokens} `
-        + `elapsed_ms=${Date.now() - startedAt}`);
+        + `elapsed_ms=${Math.round(performance.now() - startedAt)}`);
     } catch { /* Diagnostics never change the verdict. */ }
     const { reason: _reason, ...hostResult } = result;
     return hostResult;
