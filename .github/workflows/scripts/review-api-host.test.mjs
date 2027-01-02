@@ -56,16 +56,18 @@ async function runModel({ model = GOOGLE, fallbacks = [], fetchImpl, env = gatew
     trustedInputs: trustedFor(model), now: () => NOW, egressApprovals: approvals, maxPromptBytes: 60_000, log: line => logs.push(line),
     fetchImpl: async (url, init) => { requests.push({ url, ...init, body: JSON.parse(init.body) }); return fetchImpl(url, init); },
     ...apiOptions });
+  const invokeReviewApi = api.forBatch(batch);
   const result = await runHost({
     prompt: PROMPT, cwd: '/tmp', model, fallbackModels: fallbacks, modelCatalog: catalogFor(model, fallbacks),
     routingMode: 'off', reviewModelRoutingEnabled: true, quotaPoolState: quota, timeoutMs: 5_000, maxRetries: 2, retryDelayMs: 0,
     executablePath: identity.resolvedPath, executableIdentity: identity, targetRoot: '/tmp', readCliIdentity: () => identity,
     authorizeBeforeSpawn: async () => true, onAttemptEvent: event => events.push(event), onDiagnostic: line => logs.push(line),
-    spawn: agySpawn ?? (() => { throw new Error('agy must not start'); }), invokeReviewApi: api.forBatch(batch), ...hostOptions,
+    spawn: agySpawn ?? (() => { throw new Error('agy must not start'); }), invokeReviewApi, ...hostOptions,
   });
   const exposed = JSON.stringify([result, logs, events]);
   for (const secret of [TOKEN, ACCOUNT, PROMPT, 'provider-body-canary']) assert.equal(exposed.includes(secret), false, secret);
-  return { result, logs, events, requests, quota, completed: events.filter(item => item.event === 'attempt_completed') };
+  return { result, logs, events, requests, quota, invokeReviewApi,
+    completed: events.filter(item => item.event === 'attempt_completed') };
 }
 
 test('gateway config requires every valid setting and always removes the token from the environment', () => {
@@ -311,25 +313,34 @@ test('a success is refused once the certification or the attempt deadline has pa
   assert.equal(inTime.result.status, 'success');
 });
 
-test('a certified API model passes routing, reauthorization and the attempt audit; a pending one never starts', async () => {
-  const run = async ({ catalog, evidence }, revokedRefs = []) => {
-    const headSha = 'a'.repeat(40);
+test('a certified API model passes routing, reauthorization and the attempt audit; a pending one never starts', async t => {
+  const run = async ({ catalog, evidence }, revokedRefs = [], { model = GOOGLE, glmCanary, invoke, fixture } = {}) => {
+    const headSha = fixture?.context.internalContext.snapshots.headSha ?? 'a'.repeat(40);
+    const strategy = model === GOOGLE ? 'deep' : 'fast';
     const quota = createQuotaPoolState({ config: quotaConfig });
     let requests = 0;
+    const native = fixture ? {
+      glmCanary: nativeCanary(fixture), checkCanaryHead: async () => true,
+      context: fixture.context, repoPath: fixture.repoPath, runTemp: fixture.runTemp,
+      rulePath, maxPromptBytes: 60_000, resolveBinary: () => fakeOcr(fixture),
+    } : {};
     const api = createReviewApiHost({ gateway: takeReviewGatewayConfig(gatewayEnv()), repoIdentity, quotaPoolState: quota, egressApprovals,
-      trustedInputs: { catalog, index: evidence.index, readEvidence: evidence.readEvidence }, now: () => NOW, log: () => {}, fetchImpl: async () => { requests += 1; return json(googleBody()); } });
+      trustedInputs: { catalog, index: evidence.index, readEvidence: evidence.readEvidence }, now: () => NOW, log: () => {},
+      fetchImpl: async () => { requests += 1; return json(fixture ? chat() : googleBody()); }, ...native });
     const attempts = [];
-    const route = { effective_mode: 'off', decision_llm_enabled: false, selected_strategy: 'deep', selected_model_id: GOOGLE,
-      fallback_models: [], terminal_model_id: null, reviewable_file_count: 1 };
+    const route = { effective_mode: 'off', decision_llm_enabled: false, selected_strategy: strategy, selected_model_id: model,
+      fallback_models: [], terminal_model_id: null, reviewable_file_count: 1, strategy_ceiling: strategy, risk_floor: strategy };
     const bundle = { catalog, evidence: { ...evidence, revokedRefs, cli_available_models: evidence.cliAvailableModels } };
     const identity = { resolvedPath: '/attested/agy', binarySha256: evidence.cliBinarySha256 };
     const result = await runRoutingReview({
       env: { DECISION_ROUTING_MODE: 'off', DECISION_LLM_ENABLED: 'false', REVIEW_MODEL_ROUTING_ENABLED: 'true', TARGET_REPO_PATH: '/tmp' },
-      prompt: PROMPT, cwd: '/tmp', runHost, invokeReviewApi: api.forBatch({}), quotaPoolState: quota, onDiagnostic: () => {},
+      prompt: PROMPT, cwd: '/tmp', runHost: invoke ?? runHost, glmCanary, invokeReviewApi: api.forBatch(fixture?.batch ?? {}),
+      quotaPoolState: quota, onDiagnostic: () => {},
       spawn: () => { throw new Error('agy must not start'); }, readRoute: async () => route, readExecutionContext: async () => ({}),
       readDecision: async () => ({ schema_version: '1', effective_mode: 'off', decision_llm_enabled: false, head_sha: headSha,
-        workflow_run_id: '123', run_attempt: 1, classification_status: 'unclassified_code', risk_floor: 'deep', reviewable_file_count: 1,
-        proposed_strategy: 'deep', selected_strategy: 'deep', route_source: 'deterministic_fallback', decision_status: 'disabled',
+        workflow_run_id: '123', run_attempt: 1, classification_status: model === GOOGLE ? 'unclassified_code' : 'allowlisted_docs_only',
+        risk_floor: strategy, reviewable_file_count: 1,
+        proposed_strategy: strategy, selected_strategy: strategy, route_source: 'deterministic_fallback', decision_status: 'disabled',
         egress_status: 'not_checked', observer_status: 'not_started', decision_latency_ms: null, decision_api_cost: null,
         policy_version: 'v1', feature_schema_version: '3', decision_state_version: '1', model_catalog_version: 'v1' }),
       fetchCurrentAuthorization: async () => ({ registry: { revoked_refs: [] }, operationalDossiers: {} }),
@@ -357,6 +368,34 @@ test('a certified API model passes routing, reauthorization and the attempt audi
   assert.equal(refused.result.message, 'ROUTING_ACTIVATION_DENIED');
   assert.equal(refused.requests, 0);
   assert.throws(() => validateRoutingAttempts({ ...audit, certifiedBundle: refused.bundle }), /AUDIT_EVENT_INVALID/);
+
+  const glm = certifiedApi(OLLAMA);
+  let hostStarts = 0;
+  const invoke = async options => {
+    hostStarts++;
+    assert.equal(options.maxRetries, 0);
+    assert.deepEqual(options.fallbackModels, []);
+    assert.equal(options.terminalDefaultModel, undefined);
+    return review();
+  };
+  const normal = await run(glm, [], { model: OLLAMA, invoke });
+  assert.equal(normal.result.status, 'failed');
+  assert.equal(hostStarts, 0);
+  const allowed = await run(glm, [], { model: OLLAMA, glmCanary: true, invoke });
+  assert.equal(allowed.result.status, 'success');
+  assert.equal(hostStarts, 1);
+  const other = await run(certifiedApi(GOOGLE), [], { glmCanary: true, invoke });
+  assert.equal(other.result.status, 'failed');
+  assert.equal(hostStarts, 1);
+
+  const fixture = nativeFixture(t);
+  const { snapshots } = fixture.context.internalContext;
+  snapshots.baseTipSha = snapshots.mergeBaseSha;
+  const native = await run(glm, [], { model: OLLAMA, glmCanary: true, fixture });
+  assert.equal(native.result.status, 'success');
+  assert.equal(native.requests, 2);
+  assert.equal(validateRoutingAttempts({ attempts: native.attempts, selectedRoute: native.route,
+    certifiedBundle: native.bundle, requirePinnedCertification: true }).successModel, OLLAMA);
 });
 
 test('workflow exposes the Run Token only to the host step and loads the API host only when configured', () => {
@@ -409,12 +448,17 @@ const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(join(fixture.root, 'calls.jsonl'))}, JSON.stringify({ args, env: process.env,
   config: fs.readFileSync(process.env.OCR_HOME + '/config.json', 'utf8') }) + '\\n');
 const files = [{ path: 'src/a.js' }];
+const provider = JSON.parse(fs.readFileSync(process.env.OCR_HOME + '/config.json')).custom_providers['ocr-app-gateway'];
 if (args.includes('--preview')) {
+  if (S.previewSend) {
+    await fetch(provider.url + '/chat/completions', { method: 'POST',
+      headers: { authorization: 'Bearer ' + provider.api_key, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: provider.model, messages: [{ role: 'user', content: 'synthetic preview' }] }) });
+  }
   console.log(JSON.stringify({ files: [{ path: 'src/a.js', will_review: true }, { path: 'src/c.js', will_review: S.leak === true }] }));
   process.exit(0);
 }
 if (S.hang) { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); await new Promise(() => {}); }
-const provider = JSON.parse(fs.readFileSync(process.env.OCR_HOME + '/config.json')).custom_providers['ocr-app-gateway'];
 if (S.crash) {
   // Dies while its request is still in flight. An orphan then tries to send another.
   const url = provider.url + '/chat/completions';
@@ -466,10 +510,96 @@ async function runNative(t, { scenario, fixture = nativeFixture(t), fetchImpl = 
   const path = binary ?? fakeOcr(fixture, scenario);
   const value = await runModel({ model: OLLAMA, fetchImpl, batch: fixture.batch, ...options, apiOptions: {
     context: fixture.context, repoPath: fixture.repoPath, rulePath, runTemp: fixture.runTemp,
-    env: { PATH: process.env.PATH, GITHUB_TOKEN: 'inherited-canary' }, resolveBinary: () => path, ...options.apiOptions } });
+    env: { PATH: process.env.PATH, GITHUB_TOKEN: 'inherited-canary' }, resolveBinary: () => path,
+    checkCanaryHead: async () => true, ...options.apiOptions } });
   assert.deepEqual(readdirSync(fixture.runTemp), [], 'temporary OCR home must be removed');
   return { ...value, fixture };
 }
+
+function nativeCanary(fixture) {
+  const { snapshots } = fixture.context.internalContext;
+  return {
+    model_id: OLLAMA, repo_id: repoIdentity.repo_id, repository: repoIdentity.full_name,
+    head_sha: snapshots.headSha, base_sha: snapshots.mergeBaseSha, data_transfer_approved: true,
+    runtime_sha256: reviewApiRuntimeSha256(OLLAMA),
+    gateway_identity_sha256: reviewGatewayIdentitySha256(ACCOUNT, 'synthetic-gateway'),
+    expires_at: '2027-01-15T01:00:00.000Z', max_requests: 12,
+  };
+}
+
+test('Canary consumes a single Native invocation and asks the Gateway for one attempt per send', async t => {
+  const fixture = nativeFixture(t);
+  const glmCanary = nativeCanary(fixture);
+  fixture.context.internalContext.snapshots.baseTipSha = glmCanary.base_sha;
+  const { result, requests, invokeReviewApi } = await runNative(t, { fixture, apiOptions: { glmCanary } });
+  assert.equal(result.status, 'success');
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(request => request.headers['cf-aig-max-attempts'] === '1'));
+  const replay = await invokeReviewApi({ model: OLLAMA, prompt: PROMPT, timeoutMs: 5_000 });
+  assert.equal(replay.failureKind, 'authorization_denied');
+  assert.equal(requests.length, 2);
+  assert.equal(readFileSync(join(fixture.root, 'calls.jsonl'), 'utf8').trim().split('\n').length, 2);
+});
+
+test('Canary mismatches spend no requests, and the first rejection cannot trigger more sends', async t => {
+  const fixture = nativeFixture(t);
+  const glmCanary = nativeCanary(fixture);
+  fixture.context.internalContext.snapshots.baseTipSha = glmCanary.base_sha;
+  for (const change of [{ repo_id: 8 }, { data_transfer_approved: false }, { max_requests: 13 },
+    { head_sha: 'd'.repeat(40) }, { gateway_identity_sha256: 'f'.repeat(64) }, { expires_at: new Date(NOW).toISOString() }]) {
+    const denied = await runNative(t, { fixture, apiOptions: { glmCanary: { ...glmCanary, ...change } } });
+    assert.equal(denied.requests.length, 0);
+    assert.equal(denied.result.status, 'failed');
+  }
+  for (const [status, expected] of [[401, 1], [429, 1], [200, 12]]) {
+    const stopped = await runNative(t, {
+      fixture, scenario: { requests: 13, ignoreErrors: true }, apiOptions: { glmCanary },
+      fetchImpl: () => json(chat(), status),
+    });
+    assert.equal(stopped.requests.length, expected);
+    assert.equal(stopped.result.status, 'failed');
+  }
+});
+
+test('Canary stops at a HEAD change between provider requests', async t => {
+  const fixture = nativeFixture(t);
+  const glmCanary = nativeCanary(fixture);
+  fixture.context.internalContext.snapshots.baseTipSha = glmCanary.base_sha;
+  let checks = 0;
+  const { result, requests } = await runNative(t, {
+    fixture, scenario: { requests: 4, ignoreErrors: true },
+    apiOptions: { glmCanary, checkCanaryHead: async () => ++checks === 1 },
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(result.status, 'failed');
+});
+
+test('Canary cannot send from preview before native file selection has been verified', async t => {
+  const fixture = nativeFixture(t);
+  const glmCanary = nativeCanary(fixture);
+  fixture.context.internalContext.snapshots.baseTipSha = glmCanary.base_sha;
+  const { result, requests } = await runNative(t, { fixture, scenario: { previewSend: true }, apiOptions: { glmCanary } });
+  assert.equal(requests.length, 0);
+  assert.equal(result.status, 'failed');
+  assert.equal(readFileSync(join(fixture.root, 'calls.jsonl'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('Canary rejects Native timeout, invalid model, schema and scope after at most one invocation', async t => {
+  const fixture = nativeFixture(t);
+  const glmCanary = nativeCanary(fixture);
+  fixture.context.internalContext.snapshots.baseTipSha = glmCanary.base_sha;
+  for (const options of [
+    { scenario: { hang: true }, hostOptions: { timeoutMs: 650, maxRetries: 0 }, wantRequests: 0 },
+    { fetchImpl: () => json(chat({ model: 'unexpected' })), wantRequests: 1 },
+    { scenario: { stdout: '{"invalid":true}' }, wantRequests: 2 },
+    { scenario: { report: { 'comments.0.path': 'src/c.js' } }, wantRequests: 2 },
+  ]) {
+    const { result, requests, completed } = await runNative(t, { fixture, ...options, apiOptions: { glmCanary } });
+    assert.equal(result.status, 'failed');
+    assert.equal(requests.length, options.wantRequests);
+    assert.equal(completed.length, 1);
+  }
+});
 
 test('Ollama route reviews the batch through OCR Native Mode and the loopback proxy', async t => {
   const { result, requests, logs, fixture, completed } = await runNative(t);

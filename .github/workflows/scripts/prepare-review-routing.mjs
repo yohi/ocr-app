@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractPRFeatures } from './extract-pr-review-features.mjs';
+import { assertGlmCanaryScope } from './review-glm-canary.mjs';
 import { classifyPRRisk } from './classify-pr-review-risk.mjs';
 import { buildDecisionState } from './build-decision-state.mjs';
 import { authorizeDecisionEgress } from './authorize-decision-egress.mjs';
@@ -180,7 +181,7 @@ export function writeSelectedReviewRoute({ runTemp, result, fs: fileSystem = fs 
 
 export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs, fetchImpl = fetch, runGit,
   trustedInputs = {}, now = () => new Date().toISOString(), readEvidence, readCliIdentity, fetchRepoIdentity, execGit = execFileSync,
-  fetchCurrentAuthorization = fetchCurrentRoutingAuthorization, listTrackedPaths }) {
+  fetchCurrentAuthorization = fetchCurrentRoutingAuthorization, listTrackedPaths, glmCanary = false }) {
   const decisionLlmEnabled = env?.DECISION_LLM_ENABLED === 'true';
   const reviewModelRoutingEnabled = env?.REVIEW_MODEL_ROUTING_ENABLED === 'true';
   const globalOptIn = env?.DECISION_ROUTING_MODE === 'off' && decisionLlmEnabled;
@@ -283,6 +284,7 @@ export async function prepareRoutingStep({ runBinding, env, fs: fileSystem = fs,
   const preview = JSON.parse(fileSystem.readFileSync(env.OCR_PREVIEW_PATH, 'utf8'));
   const features = classifyPRRisk(await extractPRFeatures({ cwd: env.TARGET_REPO_PATH || 'target-repo', baseRef: env.BASE_REF, headSha: binding.headSha, preview, ...(runGit ? { runGit } : {}) }),
     riskPolicy, { repository: repoIdentity.full_name });
+  if (glmCanary) assertGlmCanaryScope(features);
   const deterministicDecisionSkip = features.reviewable_file_count > 0 && decisionLlmEnabled
     && !features.features_incomplete
     && features.risk_floor === (features.strategy_ceiling ?? features.risk_floor);

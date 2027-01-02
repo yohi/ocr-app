@@ -455,6 +455,22 @@ test('shadow resolver treats a valid empty GraphQL result as success', async () 
   assert.equal(exitCode, 0);
 });
 
+test('Canary thread inspection includes non-OCR threads and fails closed on malformed data', async () => {
+  const node = {
+    id: 'other-thread', isResolved: false, isOutdated: false, path: 'README.md', line: 1, originalLine: null,
+    comments: { nodes: [{ id: 'c1', body: 'Human review', createdAt: '2027-01-02T00:00:00Z', author: { login: 'owner' } }],
+      pageInfo: { hasNextPage: false } },
+  };
+  const graphql = async () => ({ data: { repository: { pullRequest: { reviewThreads: {
+    nodes: [node], pageInfo: { hasNextPage: false, endCursor: null },
+  } } } } });
+  const target = { owner: 'owner', name: 'repo', prNumber: 1, token: 'test', graphql, strictFailure: true };
+  assert.deepEqual(await fetchAllOpenThreads(target), []);
+  assert.deepEqual((await fetchAllOpenThreads({ ...target, includeAll: true })).map(thread => thread.id), ['other-thread']);
+  await assert.rejects(fetchAllOpenThreads({ ...target, includeAll: true, graphql: async () => ({ data: {} }) }),
+    /THREAD_FETCH_FAILED/);
+});
+
 test('shadow resolver rejects GraphQL fetch errors before processing threads', async () => {
   let hostCalls = 0;
   let mutationCalls = 0;

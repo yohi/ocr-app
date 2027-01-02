@@ -112,7 +112,8 @@ test('trusted markdown rules select only the configured documentation paths', ()
 });
 
 test('workflow policy denies Antigravity tools after trusted context preparation', () => {
-  assert.match(workflow, /concurrency:\n  group: ocr-engine-\$\{\{ github\.event\.client_payload\.target_repo \}\}-\$\{\{ github\.event\.client_payload\.pr_number \}\}\n(?:  #[^\n]*\n)*  cancel-in-progress: false/);
+  assert.match(workflow, /concurrency:\n  group: .*format\('ocr-engine-\{0\}-\{1\}', github\.event\.client_payload\.target_repo, github\.event\.client_payload\.pr_number\)/);
+  assert.match(workflow, /concurrency:\n  group: [^\n]+\n(?:  #[^\n]*\n)*  cancel-in-progress: false/);
   const settingsMatch = workflow.match(/const settings = (\{[\s\S]*?\n\s*\});\n\s*fs\.writeFileSync/);
   assert.ok(settingsMatch, 'restrictive settings.json must be written by the workflow');
   const settings = JSON.parse(settingsMatch[1].replace('process.env.OCR_LLM_MODEL', '"configured-model"'));

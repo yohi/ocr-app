@@ -115,8 +115,123 @@ An Owner must complete all of the following before a route can run:
 The routes run only for certified off-mode routing. Enforce, Shadow, legacy,
 thread, Terminal, and CodeGraph Phase A runs reject them. The Ollama route also
 rejects a batch that holds only part of a file, because Native Mode reviews
-whole files; another certified candidate must cover that case.
+whole files. The GLM route is reserved for the owner-authorized canary below.
 
+### One-run GLM Fast Review canary
+
+The canary is disabled without `OCR_GLM_FAST_CANARY_JSON`. It uses the
+protected `master` revision of `ocr-engine.yml` and a distinct
+`open_code_review_glm_canary` dispatch by the authenticated GitHub repository
+owner. The ordinary Worker trigger never selects GLM. Only an open, internal
+PR in a repository owned by the same owner is eligible. The owner must
+approve the exact base and head, the document diff and review rules for
+external transfer, and verify that the diff contains no confidential or
+personal information. The workflow separately enforces the existing
+`allowlisted_docs_only` classification, one changed and reviewable file,
+fewer than 100 changed lines, one whole-file batch, and no unresolved review
+threads. A missing or inconsistent check stops the canary before inference.
+
+1. Use a dedicated OCR production gateway with authenticated requests,
+   `custom-ollama-cloud` (`https://ollama.com/v1/`), and the Ollama key in BYOK
+   under `default`. Confirm **Require provider credentials**, Unified Billing
+   and auto top-up off, no payload logging or response caching, no automatic retries,
+   and no dynamic or multi-provider routing. Keep Ollama purchased credits at
+   $0 and Auto-reload off; verify that the existing plan permits this
+   automated use and that Session and Weekly usage have room. The gateway
+   does not create an independent `ollama_cloud_pro` pool.
+2. Follow the [API certification and Gateway settings](#cloudflare-ai-gateway-byok-routes)
+   above for `OCR_REVIEW_GATEWAY_ACCOUNT_ID`, `OCR_REVIEW_GATEWAY_ID`, and the
+   gateway-scoped `OCR_REVIEW_GATEWAY_RUN_TOKEN`. Calculate the final
+   `gateway_identity_sha256` with `reviewGatewayIdentitySha256` from
+   `scripts/review-api-host.mjs`, and `runtime_evidence_sha256` with
+   `reviewApiRuntimeSha256('ollama-cloud/glm-5.3-flash')` from
+   `scripts/review-api-routes.mjs`. The PoC Gateway digest cannot authorize a
+   different Gateway. The capability dossier must identify the saved evidence,
+   its limits, and the owner's Fast-only decision. Hash its actual bytes for
+   `capability_evidence_sha256`. Use real UTC timestamps with milliseconds for
+   `issued_at` and `expires_at`; prefer the earlier of seven days and the end of
+   the approved canary. Use the SHA-256 of the schema `"2"` file's actual bytes
+   in the schema `"1"` index entry `{path, sha256, approval_ref}`. The index
+   path starts with `routing-evidence/` and the approval reference must be real.
+   Do not reuse agy evidence as API evidence.
+3. Register the certified GLM entry (`fast`, `allowed_fallbacks: []`) using
+   the `sha256:`-prefixed certificate digest as `certification_reference`.
+   Update the two Catalog Variables as a matching pair as described above.
+   Keep both preferred IDs and all existing fallback lists unchanged.
+   `off`, `REVIEW_MODEL_ROUTING_ENABLED=true`, `DECISION_LLM_ENABLED=false`,
+   and `OCR_CODEGRAPH_PHASE_A_MODE=off` must already be in effect. The
+   workflow derives a different Fast preference and Digest for this run only.
+4. In **Settings → Secrets and variables → Actions → Variables**, set
+   `OCR_GLM_FAST_CANARY_JSON` using the following fields. The values here are
+   placeholders, including the IDs, and are not an approval. Use the GitHub
+   repository's numeric ID, the PR's base and head SHAs from the authoritative
+   GitHub PR API, the actual gateway and runtime digests, and a recorded Owner
+   approval with a short UTC expiry (at most seven days ahead).
+
+   ```json
+   {
+     "repository": "yohi/ocr-app",
+     "repo_id": 123,
+     "pr_number": 456,
+     "head_sha": "<40 lowercase hexadecimal characters>",
+     "base_sha": "<40 lowercase hexadecimal characters>",
+     "run_number": 789,
+     "model_id": "ollama-cloud/glm-5.3-flash",
+     "runtime_sha256": "<64 lowercase hexadecimal characters>",
+     "gateway_identity_sha256": "<64 lowercase hexadecimal characters>",
+     "expires_at": "<UTC YYYY-MM-DDTHH:mm:ss.SSSZ>",
+     "approval_ref": "OWNER-EXAMPLE",
+     "data_transfer_approved": true,
+     "max_requests": 12
+   }
+   ```
+
+   The grant is tied to the next `run_number` of this **same workflow**. Read
+   the most recent run for `ocr-engine.yml` just before approving that number:
+
+   ```bash
+   gh api 'repos/yohi/ocr-app/actions/workflows/ocr-engine.yml/runs?per_page=1' \
+     --jq '.workflow_runs[0].run_number'
+   ```
+
+   Approve the returned number plus one. The owner then dispatches from their
+   own GitHub identity, e.g. with `gh api --method POST
+   repos/yohi/ocr-app/dispatches --input canary-dispatch.json`. Use the exact
+   approved values in the request file:
+
+   ```json
+   {
+     "event_type": "open_code_review_glm_canary",
+     "client_payload": {
+       "target_repo": "yohi/ocr-app",
+       "head_repo": "yohi/ocr-app",
+       "pr_number": 456,
+       "commit_sha": "<approved head SHA>",
+       "base_ref": "<authoritative PR base branch>"
+     }
+   }
+   ```
+
+   If a normal run or duplicate wins that number, a different dispatch cannot
+   reuse it. GitHub retries keep the original run number but have a higher
+   attempt; they are denied even if the first run sent nothing. Authorize a
+   new number explicitly if the first run did not proceed and another run is
+   justified.
+5. Check the authorization, batch, Native API and routing audit records plus
+   Gateway and Ollama dashboards. The only Native review invocation allows
+   at most 12 sends including failures, with one in flight. Preview is local.
+   A 429 stops the run; host and gateway retry, timeout recovery, fallback,
+   Decision and thread resolution do not run for the canary. Stop if the
+   approval or certification expires, the identity or scope differs, error
+   or request limits are reached, quota pressure affects other users, there
+   is a serious miss or unsafe finding, or any incremental cost is observed.
+
+To roll back, remove the canary variable and stop any queued or running
+canary (removal does not change its already loaded grant). Revoke the
+dedicated Run token if an active run must be cut off. If removing GLM from
+the catalog, restore both saved Catalog Variables together and leave
+ordinary Fast and Deep routes in place. The canary cannot switch providers
+on failure.
 
 ## Terminal Model（off + Decision）
 

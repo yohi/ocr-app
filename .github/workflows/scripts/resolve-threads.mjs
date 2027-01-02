@@ -314,7 +314,7 @@ function validateReviewThreadPage(reviewThreads) {
   for (const thread of reviewThreads.nodes) validateReviewThread(thread);
 }
 
-async function fetchAllOpenThreadsStrict({ owner, name, prNumber, token, graphql }) {
+async function fetchAllOpenThreadsStrict({ owner, name, prNumber, token, graphql, includeAll }) {
   const openThreads = [];
   let cursor = null;
   let pageCount = 0;
@@ -335,7 +335,7 @@ async function fetchAllOpenThreadsStrict({ owner, name, prNumber, token, graphql
     validateReviewThreadPage(reviewThreads);
 
     for (const thread of reviewThreads.nodes) {
-      if (!thread.isResolved && isOcrThread(thread)) {
+      if (!thread.isResolved && (includeAll || isOcrThread(thread))) {
         openThreads.push({
           id: thread.id,
           path: thread.path,
@@ -355,9 +355,10 @@ async function fetchAllOpenThreadsStrict({ owner, name, prNumber, token, graphql
   return openThreads;
 }
 
-export async function fetchAllOpenThreads({ owner, name, prNumber, token, graphql = executeGraphQLQuery, strictFailure = false }) {
-  if (strictFailure) {
-    return fetchAllOpenThreadsStrict({ owner, name, prNumber, token, graphql });
+export async function fetchAllOpenThreads({ owner, name, prNumber, token, graphql = executeGraphQLQuery,
+  strictFailure = false, includeAll = false }) {
+  if (strictFailure || includeAll) {
+    return fetchAllOpenThreadsStrict({ owner, name, prNumber, token, graphql, includeAll });
   }
 
   const openThreads = [];
