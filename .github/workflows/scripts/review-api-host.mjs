@@ -188,7 +188,19 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
     if (usage.requests >= route.max_requests) return refuse(invalidOutput('request_limit'));
     if (!isAuthorized()) return refuse(invalidOutput(authorizationExpired));
     if (singleAttempt) {
-      if (!await checkCanaryHead()) return refuse(invalidOutput('head_validation_failed'));
+      let abortHeadCheck;
+      const aborted = new Promise(resolveAbort => {
+        abortHeadCheck = () => resolveAbort(false);
+        if (signal?.aborted) abortHeadCheck();
+        else signal?.addEventListener('abort', abortHeadCheck, { once: true });
+      });
+      let headValid;
+      try {
+        headValid = await Promise.race([Promise.resolve().then(() => checkCanaryHead()), aborted]);
+      } finally {
+        signal?.removeEventListener('abort', abortHeadCheck);
+      }
+      if (!headValid || signal?.aborted) return refuse(invalidOutput('head_validation_failed'));
       if (closed || state.failure || !isAuthorized()) return refuse(state.failure ?? invalidOutput(authorizationExpired));
     }
     usage.requests += 1;

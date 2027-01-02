@@ -574,6 +574,29 @@ test('Canary stops at a HEAD change between provider requests', async t => {
   assert.equal(result.status, 'failed');
 });
 
+test('Canary HEAD validation is interrupted by the host attempt signal', async t => {
+  const fixture = nativeFixture(t);
+  const glmCanary = nativeCanary(fixture);
+  fixture.context.internalContext.snapshots.baseTipSha = glmCanary.base_sha;
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  const { result, requests } = await runNative(t, {
+    fixture,
+    hostOptions: { reviewAbortSignal: controller.signal },
+    apiOptions: {
+      glmCanary,
+      checkCanaryHead: async () => {
+        controller.abort('HEAD_CHANGED');
+        await new Promise(done => setTimeout(done, 300));
+        return true;
+      },
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(requests.length, 0);
+  assert.ok(Date.now() - startedAt < 250, 'drain must not wait for the HEAD callback');
+});
+
 test('Canary cannot send from preview before native file selection has been verified', async t => {
   const fixture = nativeFixture(t);
   const glmCanary = nativeCanary(fixture);
