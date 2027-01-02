@@ -9,6 +9,7 @@ import { resolvePhaseAMode } from './ocr-phase-a-config.mjs';
 import { terminalModelDenialReason, probeTerminalModelAvailability, writeTerminalAuthorization } from './terminal-model-authorization.mjs';
 import { normalizeAntigravityModel } from './antigravity-host.mjs';
 import { isReviewRuntimeAvailable } from './review-api-routes.mjs';
+import { GLM_CANARY_MODEL } from './review-glm-canary.mjs';
 
 const STRATEGY_RANK = Object.freeze({ fast: 0, deep: 1 });
 
@@ -56,6 +57,7 @@ export async function runRoutingReview({
   phaseAAttempt,
   authorizePhaseAAttempt: _untrustedPhaseAAuthorizer,
   onPhaseAAttemptReceipt,
+  glmCanary = false,
   now = () => new Date().toISOString(),
   ...hostOptions
 }) {
@@ -66,6 +68,9 @@ export async function runRoutingReview({
   const offModeRoute = mode === 'off' && (decisionLlmEnabled || reviewModelRoutingEnabled) && hostOptions.mode !== 'thread';
   const appliedRoute = mode === 'enforce' || offModeRoute;
   const host = hostOptions.mode === 'thread' ? runThreadHost : runHost;
+  if (glmCanary && (!offModeRoute || !reviewModelRoutingEnabled || decisionLlmEnabled || phaseAAttempt !== undefined)) {
+    return failedResult(hostOptions.mode, 'ROUTING_ACTIVATION_DENIED');
+  }
   if (phaseAAttempt !== undefined && hostOptions.mode === 'thread') {
     return failedResult('thread', 'PHASE_A_REVIEW_MODE_INVALID');
   }
@@ -239,6 +244,12 @@ export async function runRoutingReview({
       if (mode !== 'shadow') denied('NO_SELECTED_REVIEW_ROUTE');
       return runAuthorizedHost({ ...legacy, routingMode: 'shadow' });
     }
+    const glmSelected = route.selected_model_id === GLM_CANARY_MODEL;
+    if (glmSelected !== glmCanary || route.fallback_models?.includes(GLM_CANARY_MODEL) ||
+        route.terminal_model_id === GLM_CANARY_MODEL ||
+        (glmCanary && (route.selected_strategy !== 'fast' || route.risk_floor !== 'fast' ||
+          route.strategy_ceiling !== 'fast' || route.reviewable_file_count !== 1 ||
+          route.fallback_models?.length !== 0 || route.terminal_model_id !== null))) denied('ROUTING_ACTIVATION_DENIED');
     terminalDefault = globalOptIn ? route.terminal_model_id : null;
     if (globalOptIn && (typeof terminalDefault !== 'string' ||
       !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(terminalDefault))) denied('ROUTING_ACTIVATION_DENIED');
@@ -253,6 +264,7 @@ export async function runRoutingReview({
       if (error?.code === 'RUN_BINDING_INVALID' || error?.code === 'RUN_BINDING_MISMATCH') throw error;
       denied('RUN_BINDING_INVALID');
     }
+    if (glmCanary && decision.classification_status !== 'allowlisted_docs_only') denied('ROUTING_ACTIVATION_DENIED');
     if (route.strategy_ceiling !== undefined && route.strategy_ceiling !== null &&
         (route.strategy_ceiling !== route.risk_floor || route.strategy_ceiling !== decision.risk_floor)) {
       denied('ROUTING_ACTIVATION_DENIED');
@@ -319,6 +331,7 @@ export async function runRoutingReview({
       ? { ...certification, models: [...certification.models, terminalEntry] }
       : certification;
     return runAuthorizedHost({ ...legacy,
+      ...(glmCanary ? { maxRetries: 0 } : {}),
       routingMode: mode,
       decisionLlmEnabled,
       reviewModelRoutingEnabled,

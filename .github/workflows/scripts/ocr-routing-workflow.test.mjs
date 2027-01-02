@@ -83,7 +83,7 @@ test('host receives bounded batch sizing overrides from repository variables', (
 
 test('timeout recovery preserves chronological audit index wiring and skips thread resolution after failed review', () => {
   const host = step('Run Antigravity review host');
-  assert.match(host, /timeoutRecovery: process\.env\.OCR_TIMEOUT_RECOVERY === 'true'/);
+  assert.match(host, /timeoutRecovery: !glmCanary && process\.env\.OCR_TIMEOUT_RECOVERY === 'true'/);
   assert.match(host, /onRecoveryReceipt: receipt => recoveryReceipts\.push\(receipt\)/);
   assert.match(host, /batchIndex: index \+ 1/);
   assert.match(host, /OCR_BATCH_DIAGNOSTIC/);
@@ -92,6 +92,17 @@ test('timeout recovery preserves chronological audit index wiring and skips thre
     assert.match(condition(name), /steps\.validate-review\.outcome == 'success'/);
   }
   assert.match(condition('Finalize routing audit'), /always\(\)/);
+});
+
+test('the distinct Canary event requires its own admission and bypasses thread resolution', () => {
+  assert.match(workflow, /types: \[open_code_review_trigger, open_code_review_glm_canary\]/);
+  assert.match(workflow, /group:.*github\.event\.action == 'open_code_review_glm_canary' && 'ocr-engine-glm-fast-canary'/);
+  assert.match(step('Authorize GLM Fast Review canary'), /readGlmCanaryGrant/);
+  const host = step('Run Antigravity review host');
+  assert.match(host, /assertGlmCanaryPlan/);
+  assert.match(host, /strictFailure: true, includeAll: true/);
+  assert.match(host, /timeoutRecovery: !glmCanary &&/);
+  assert.match(condition('Resolve fixed review threads'), /github\.event\.action != 'open_code_review_glm_canary'/);
 });
 
 test('superseded reviews check HEAD before preparation and cooperate with the active Host stop signal', () => {

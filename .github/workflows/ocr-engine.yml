@@ -2,10 +2,10 @@ name: OpenCodeReview Engine (App Worker Dispatch Handler)
 
 on:
   repository_dispatch:
-    types: [open_code_review_trigger]
+    types: [open_code_review_trigger, open_code_review_glm_canary]
 
 concurrency:
-  group: ocr-engine-${{ github.event.client_payload.target_repo }}-${{ github.event.client_payload.pr_number }}
+  group: ${{ github.event.action == 'open_code_review_glm_canary' && 'ocr-engine-glm-fast-canary' || format('ocr-engine-{0}-{1}', github.event.client_payload.target_repo, github.event.client_payload.pr_number) }}
   # Keep finalization/check-run cleanup for the running job. Stale HEADs
   # are cooperatively stopped using the authoritative PR, not dispatch order.
   cancel-in-progress: false
@@ -38,6 +38,26 @@ jobs:
         with:
           path: self-repo
           ref: ${{ github.sha }}
+
+      - name: Authorize GLM Fast Review canary
+        if: github.event.action == 'open_code_review_glm_canary'
+        env:
+          OCR_GLM_FAST_CANARY_JSON: ${{ vars.OCR_GLM_FAST_CANARY_JSON }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { createHash } from 'node:crypto';
+          import fs from 'node:fs';
+          import { readGlmCanaryGrant } from './self-repo/.github/workflows/scripts/review-glm-canary.mjs';
+          const env = process.env;
+          const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+          const ruleSha256 = createHash('sha256')
+            .update(fs.readFileSync('./self-repo/.github/workflows/config/markdown-review-rules.json'))
+            .digest('hex');
+          const grant = readGlmCanaryGrant({ env, event, rawGrant: env.OCR_GLM_FAST_CANARY_JSON, ruleSha256 });
+          if (!grant) throw new Error('GLM_CANARY_DENIED');
+          fs.appendFileSync(env.GITHUB_ENV, `OCR_GLM_CANARY_GRANT=${JSON.stringify(grant)}\n`);
+          console.log(`OCR_GLM_CANARY_AUTHORIZED ref=${grant.approval_ref} repo_id=${grant.repo_id} pr=${grant.pr_number} head=${grant.head_sha}`);
+          EOF
 
       - name: Parse PR target metadata
         id: target
@@ -114,6 +134,20 @@ jobs:
       - name: Install routing validator dependencies
         if: steps.target.outputs.internal == 'true' && (env.DECISION_ROUTING_MODE != 'off' || env.DECISION_LLM_ENABLED == 'true' || env.REVIEW_MODEL_ROUTING_ENABLED == 'true')
         run: npm ci --prefix self-repo/.github/workflows --ignore-scripts
+
+      - name: Select the run-local canary catalog
+        if: github.event.action == 'open_code_review_glm_canary' && steps.target.outputs.internal == 'true'
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs';
+          import { glmCanaryCatalog } from './self-repo/.github/workflows/scripts/review-glm-canary.mjs';
+          import { canonicalizeReviewModelCatalog, loadReviewModelCatalogFromEnv, reviewModelCatalogSha256 } from './self-repo/.github/workflows/scripts/review-model-catalog-source.mjs';
+          const { catalog } = loadReviewModelCatalogFromEnv(process.env);
+          const canaryCatalog = glmCanaryCatalog(catalog);
+          fs.appendFileSync(process.env.GITHUB_ENV,
+            `OCR_REVIEW_MODEL_CATALOG_JSON=${canonicalizeReviewModelCatalog(canaryCatalog)}\n` +
+            `OCR_REVIEW_MODEL_CATALOG_SHA256=${reviewModelCatalogSha256(canaryCatalog)}\n`);
+          EOF
 
       - name: Authorize routing start
         id: routing-start
@@ -329,7 +363,7 @@ jobs:
             const execGit = (command, args, options) => execFileSync(command, args, {
               ...options, ...(runBinding.mode === 'enforce' ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}),
             });
-            await prepareRoutingStep({ runBinding, env: process.env, execGit });
+            await prepareRoutingStep({ runBinding, env: process.env, execGit, glmCanary: Boolean(process.env.OCR_GLM_CANARY_GRANT) });
           } catch (error) {
             const offModeRouting = process.env.DECISION_ROUTING_MODE === 'off' &&
               (process.env.DECISION_LLM_ENABLED === 'true' || process.env.REVIEW_MODEL_ROUTING_ENABLED === 'true');
@@ -337,7 +371,7 @@ jobs:
             // Report only fixed error classes and stages; never emit raw exceptions or sensitive input.
             const knownCodes = new Set(['ROUTING_ACTIVATION_DENIED', 'REVIEW_CERTIFICATION_INVALID',
               'REVIEW_CLI_UNAVAILABLE', 'RUN_BINDING_MISMATCH', 'ROUTING_SOURCE_MANIFEST_INVALID',
-              'ROUTE_SCHEMA_INVALID', 'REVIEW_MODEL_CATALOG_INVALID']);
+               'ROUTE_SCHEMA_INVALID', 'REVIEW_MODEL_CATALOG_INVALID', 'GLM_CANARY_DENIED']);
             const rawCode = error?.code ?? error?.message;
             const code = knownCodes.has(rawCode) ? rawCode
               : typeof rawCode === 'string' && rawCode.startsWith('REVIEW_MODEL_CATALOG_')
@@ -354,7 +388,7 @@ jobs:
           EOF
 
       - name: Restore experimental Antigravity OAuth
-        if: steps.target.outputs.internal == 'true'
+        if: steps.target.outputs.internal == 'true' && github.event.action != 'open_code_review_glm_canary'
         env:
           ANTIGRAVITY_OAUTH_JSON: ${{ secrets.ANTIGRAVITY_OAUTH_JSON }}
         run: |
@@ -484,6 +518,7 @@ jobs:
           OCR_CODEGRAPH_IMAGE_REASON: ${{ steps.codegraph-image.outputs.reason || 'image_unavailable' }}
           ROUTING_START_AUTHORIZED: ${{ steps.routing-start.outputs.ROUTING_START_AUTHORIZED || 'false' }}
           ROUTING_PREPARE_SUCCEEDED: ${{ steps.prepare-routing.outcome == 'success' }}
+          OCR_GLM_CANARY_REQUESTED: ${{ github.event.action == 'open_code_review_glm_canary' }}
           COMMIT_SHA: ${{ github.event.client_payload.commit_sha }}
           BASE_REF: ${{ github.event.client_payload.base_ref }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number }}
@@ -546,7 +581,11 @@ jobs:
             const { preparePhaseAHostReview, phaseAAttemptOptions } = await import('./self-repo/.github/workflows/scripts/ocr-phase-a-workflow.mjs');
             const { createQuotaPoolState, createParallelQuotaPoolState, resolvePoolTtlMs } = await import('./self-repo/.github/workflows/scripts/review-quota-pools.mjs');
             hostFailureStage = 'INPUT_LOAD';
-            const requestedConcurrency = resolveReviewConcurrency(process.env);
+            const glmCanary = process.env.OCR_GLM_CANARY_GRANT ? JSON.parse(process.env.OCR_GLM_CANARY_GRANT) : undefined;
+            const canaryRequested = process.env.OCR_GLM_CANARY_REQUESTED === 'true';
+            if (canaryRequested !== Boolean(glmCanary) ||
+                (canaryRequested && process.env.ROUTING_PREPARE_SUCCEEDED !== 'true')) throw new Error('GLM_CANARY_DENIED');
+            const requestedConcurrency = glmCanary ? 1 : resolveReviewConcurrency(process.env);
             const parallelRoute = process.env.DECISION_ROUTING_MODE === 'enforce' ||
               (process.env.DECISION_ROUTING_MODE === 'off' &&
                 (process.env.DECISION_LLM_ENABLED === 'true' || process.env.REVIEW_MODEL_ROUTING_ENABLED === 'true'));
@@ -714,6 +753,18 @@ jobs:
               throw new Error('TARGET_REPO_IDENTITY_INVALID');
             }
             const repoIdentity = { repo_id: targetRepo.id, full_name: targetRepo.full_name };
+            if (glmCanary) {
+              const { assertGlmCanaryPlan, assertGlmCanaryTarget } = await import('./self-repo/.github/workflows/scripts/review-glm-canary.mjs');
+              const { fetchAllOpenThreads } = await import('./self-repo/.github/workflows/scripts/resolve-threads.mjs');
+              assertGlmCanaryPlan({ grant: glmCanary, context, batches: compiledPlan.batches });
+              const [owner, name] = repoIdentity.full_name.split('/');
+              const pull = JSON.parse(execFileSync('gh', ['api', `repos/${repoIdentity.full_name}/pulls/${prNumber}`],
+                { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 }));
+              const openThreads = await fetchAllOpenThreads({ owner, name, prNumber, token: process.env.GITHUB_TOKEN,
+                strictFailure: true, includeAll: true });
+              assertGlmCanaryTarget({ grant: glmCanary, pull, baseRef: process.env.BASE_REF,
+                ownerId: process.env.GITHUB_REPOSITORY_OWNER_ID, openThreads });
+            }
             const trustedInputs = !routingEnabled ? {} : {
               catalog,
               index: JSON.parse(fs.readFileSync('./self-repo/.github/workflows/config/review-certification-index.json', 'utf8')),
@@ -723,7 +774,10 @@ jobs:
               readEvidence: createRoutingEvidenceReader({ trustedRoot, fileSystem: fs }),
               ...(offModeRouting ? { certificationRepoIdentity: { repo_id: centralRepo.id, full_name: centralRepo.full_name } } : {}),
             };
+            const headGuard = createReviewHeadGuard({ token: process.env.GITHUB_TOKEN,
+              targetRepo: repoIdentity.full_name, prNumber, expectedSha: internalContext.snapshots.headSha });
             const reviewApiHost = reviewApi?.createReviewApiHost({ gateway: reviewGateway, repoIdentity, trustedInputs, quotaPoolState, context,
+              glmCanary, checkCanaryHead: headGuard.check,
               repoPath: 'target-repo', rulePath: 'self-repo/.github/workflows/config/markdown-review-rules.json',
               runTemp: process.env.RUNNER_TEMP, maxPromptBytes });
             const attemptRecorders = [];
@@ -737,8 +791,6 @@ jobs:
             if (quotaPoolConfigInvalid) {
               console.error('OCR_QUOTA_POOL_DIAGNOSTIC event=pool_disabled pool=unavailable model=unavailable reason=config_invalid marks=0 expires_in_ms=na');
             }
-            const headGuard = createReviewHeadGuard({ token: process.env.GITHUB_TOKEN,
-              targetRepo: repoIdentity.full_name, prNumber, expectedSha: internalContext.snapshots.headSha });
             let result;
             let workerWorkspaces;
             try {
@@ -761,7 +813,7 @@ jobs:
               beforeBatch: headGuard.check,
               isExecutionStopped: () => quotaPoolState?.isHalted?.() === true,
               onExecutionReceipt: receipt => executionReceipts.push(receipt),
-              timeoutRecovery: process.env.OCR_TIMEOUT_RECOVERY === 'true',
+              timeoutRecovery: !glmCanary && process.env.OCR_TIMEOUT_RECOVERY === 'true',
               onRecoveryReceipt: receipt => recoveryReceipts.push(receipt),
               onBatchDiagnostic: item => console.log(
                 `OCR_BATCH_DIAGNOSTIC index=${item.index} parent=${item.parentIndex} worker=${item.workerIndex} kind=${item.kind} prompt_bytes=${item.promptBytes} elapsed_ms=${item.elapsedMs} status=${item.status} timeout=${item.timedOut}`),
@@ -779,6 +831,7 @@ jobs:
                 });
                 const routed = await runRoutingReview({
                   env: process.env,
+                  glmCanary: Boolean(glmCanary),
                   context,
                   prompt: batch.prompt,
                   quotaPoolState,
@@ -999,7 +1052,7 @@ jobs:
 
       - name: Revalidate PR head before thread resolution
         id: validate-head-before-resolve
-        if: always() && steps.host-review.outcome == 'success' && steps.validate-review.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
+        if: always() && github.event.action != 'open_code_review_glm_canary' && steps.host-review.outcome == 'success' && steps.validate-review.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow'))
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           TARGET_REPO: ${{ github.event.client_payload.target_repo }}
@@ -1009,7 +1062,7 @@ jobs:
           node self-repo/.github/workflows/scripts/check-pr-head.mjs
 
       - name: Resolve fixed review threads
-        if: always() && steps.host-review.outcome == 'success' && steps.validate-review.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
+        if: always() && github.event.action != 'open_code_review_glm_canary' && steps.host-review.outcome == 'success' && steps.validate-review.outcome == 'success' && steps.configure-policy.outcome == 'success' && steps.target.outputs.internal == 'true' && steps.host-review.outputs.ROUTE_GUARD_FAILED != 'true' && (env.DECISION_ROUTING_MODE == 'off' || (steps.routing-start.outputs.ROUTING_START_AUTHORIZED == 'true' && env.DECISION_ROUTING_MODE == 'shadow')) && steps.validate-head-before-resolve.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CENTRAL_GITHUB_TOKEN: ${{ github.token }}

@@ -5,7 +5,8 @@ import { join, resolve } from 'node:path';
 import { parseAgyError } from './agy-error-diagnostic.mjs';
 import { createProxyServer } from './llm-proxy.mjs';
 import { readApiCertificationBinding } from './pinned-model-certification.mjs';
-import { isReviewEgressApproved, reviewApiRoute } from './review-api-routes.mjs';
+import { isReviewEgressApproved, reviewApiRoute, reviewApiRuntimeSha256 } from './review-api-routes.mjs';
+import { GLM_CANARY_MODEL } from './review-glm-canary.mjs';
 import { reviewStopCode } from './review-head-guard.mjs';
 
 const GATEWAY_ORIGIN = 'https://gateway.ai.cloudflare.com/v1';
@@ -107,10 +108,12 @@ async function readBounded(response) {
 }
 
 // One HTTP request, never retried here: the Host owns retry and fallback.
-async function postGateway({ gateway, route, body, signal, fetchImpl }) {
+async function postGateway({ gateway, route, body, signal, fetchImpl, singleAttempt = false }) {
   try {
+    const headers = gateway.headers();
+    if (singleAttempt) headers['cf-aig-max-attempts'] = '1';
     const response = await fetchImpl(gateway.endpoint(route), {
-      method: 'POST', headers: gateway.headers(), body: JSON.stringify(body), redirect: 'error', signal,
+      method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal,
     });
     if (response.status !== 200) {
       // The provider error body may quote the prompt. Drop it unread.
@@ -163,7 +166,8 @@ const messageText = message => typeof message?.content === 'string' ? message.co
 
 // Serves the local OCR process. Any refusal or upstream failure is latched, so
 // a single 429 or timeout ends the run instead of being retried by OCR.
-function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isAuthorized, authorizationExpired }) {
+function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isAuthorized,
+  authorizationExpired, singleAttempt, checkCanaryHead }) {
   const state = { failure: null };
   const inFlight = new Set();
   const acceptedToolCallIds = new Set();
@@ -183,12 +187,28 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
     if (promptBytes > maxPromptBytes) return refuse(invalidOutput('prompt_budget'));
     if (usage.requests >= route.max_requests) return refuse(invalidOutput('request_limit'));
     if (!isAuthorized()) return refuse(invalidOutput(authorizationExpired));
+    if (singleAttempt) {
+      let abortHeadCheck;
+      const aborted = new Promise(resolveAbort => {
+        abortHeadCheck = () => resolveAbort(false);
+        if (signal?.aborted) abortHeadCheck();
+        else signal?.addEventListener('abort', abortHeadCheck, { once: true });
+      });
+      let headValid;
+      try {
+        headValid = await Promise.race([Promise.resolve().then(() => checkCanaryHead()), aborted]);
+      } finally {
+        signal?.removeEventListener('abort', abortHeadCheck);
+      }
+      if (!headValid || signal?.aborted) return refuse(invalidOutput('head_validation_failed'));
+      if (closed || state.failure || !isAuthorized()) return refuse(state.failure ?? invalidOutput(authorizationExpired));
+    }
     usage.requests += 1;
     usage.promptBytes = (usage.promptBytes ?? 0) + promptBytes;
     usage.toolResultObserved ||= payload.messages.some(message => message?.role === 'tool'
       && acceptedToolCallIds.has(message.tool_call_id));
     const tools = (Array.isArray(payload.tools) ? payload.tools : []).filter(tool => OCR_TOOLS.has(tool?.function?.name));
-    const { value, failure } = await postGateway({ gateway, route, signal, fetchImpl, body: {
+    const { value, failure } = await postGateway({ gateway, route, signal, fetchImpl, singleAttempt, body: {
       model: route.upstream_model, messages: payload.messages, stream: false,
       max_tokens: route.max_output_tokens, ...(tools.length > 0 ? { tools } : {}),
     } });
@@ -211,6 +231,7 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
   };
   state.forward = async (payload, headers) => {
     if (closed) return refused;
+    if (singleAttempt && inFlight.size > 0) return refuse(invalidOutput('concurrent_request'));
     const request = send(payload, headers);
     inFlight.add(request);
     try { return await request; } finally { inFlight.delete(request); }
@@ -326,14 +347,19 @@ function toReview(report, { route, scope }) {
 // Shared Native adapter. Callers establish their own admission before invoking
 // it and supply a guard that is checked at every send.
 export async function runOcrNative({ gateway, route, batch, context, repoPath, rulePath, runTemp, maxPromptBytes, env,
-  signal, fetchImpl, spawn, resolveBinary, usage, isAuthorized, authorizationExpired = 'authorization_expired' }) {
+  signal, fetchImpl, spawn, resolveBinary, usage, singleAttempt = false, checkCanaryHead, isAuthorized,
+  authorizationExpired = 'authorization_expired' }) {
   const scope = nativeScope({ batch, context });
   if (!scope) return invalidOutput('batch_not_whole_files');
   const binary = resolveBinary(route, env);
   if (!binary) return { error: new Error('REVIEW_OCR_BINARY_NOT_ATTESTED'), failureKind: 'spawn_failed', reason: 'ocr_binary' };
   const home = fs.mkdtempSync(join(resolve(runTemp), 'ocr-native-'));
   const nonce = randomBytes(32).toString('hex');
-  const forwarder = createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isAuthorized, authorizationExpired });
+  let previewVerified = false;
+  const forwarder = createOcrForwarder({
+    gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, authorizationExpired, singleAttempt, checkCanaryHead,
+    isAuthorized: () => (!singleAttempt || previewVerified) && isAuthorized(),
+  });
   let server;
   try {
     server = await createProxyServer({ port: 0, forward: forwarder.forward });
@@ -358,6 +384,8 @@ export async function runOcrNative({ gateway, route, batch, context, repoPath, r
     let selected = [];
     try { selected = JSON.parse(preview.stdout).files.filter(file => file.will_review === true); } catch {}
     if (preview.code !== 0 || !samePaths(pathsOf(selected), scope.files)) return invalidOutput('selection_mismatch');
+    if (singleAttempt && forwarder.failure) return forwarder.failure;
+    previewVerified = true;
 
     const review = await run(['--audience', 'agent', '--provider', OCR_PROVIDER, '--model', route.upstream_model,
       '--concurrency', '1', '--effort', route.ocr_effort, '--no-filter']);
@@ -385,13 +413,23 @@ export async function runOcrNative({ gateway, route, batch, context, repoPath, r
  */
 export function createReviewApiHost({ gateway, repoIdentity, trustedInputs, quotaPoolState, context, repoPath, rulePath, runTemp,
   maxPromptBytes, env = process.env, fetchImpl = fetch, spawn = nodeSpawn, resolveBinary = resolvePinnedOcrBinary,
-  egressApprovals, now = Date.now, log = line => console.error(line) }) {
+  egressApprovals, glmCanary, checkCanaryHead, now = Date.now, log = line => console.error(line) }) {
+  const canary = glmCanary !== undefined;
+  const canaryExpiresAt = canary ? Date.parse(glmCanary?.expires_at) : Infinity;
+  let nativeInvocationStarted = false;
   const isActive = certification => {
     const time = now();
-    return certification.issuedAtMs <= time && time < certification.expiresAtMs;
+    return certification.issuedAtMs <= time && time < certification.expiresAtMs && time < canaryExpiresAt;
   };
   const denialReason = (model, route, certification) => {
     if (!route || !gateway) return 'not_configured';
+    if (canary && (nativeInvocationStarted || typeof checkCanaryHead !== 'function' ||
+      model !== GLM_CANARY_MODEL || glmCanary?.model_id !== model ||
+      glmCanary.data_transfer_approved !== true || glmCanary.max_requests !== route.max_requests ||
+      glmCanary.runtime_sha256 !== reviewApiRuntimeSha256(model) || glmCanary.gateway_identity_sha256 !== gateway.identitySha256 ||
+      glmCanary.repo_id !== repoIdentity?.repo_id || glmCanary.repository !== repoIdentity?.full_name ||
+      glmCanary.head_sha !== context?.internalContext?.snapshots?.headSha ||
+      glmCanary.base_sha !== context?.internalContext?.snapshots?.baseTipSha)) return 'canary_denied';
     if (!isReviewEgressApproved(route, repoIdentity, egressApprovals)) return 'egress_denied';
     if (quotaPoolState?.diagnosticIdentity?.(model)?.poolId !== route.quota_pool) return 'quota_pool';
     if (!certification) return 'certification_invalid';
@@ -408,13 +446,15 @@ export function createReviewApiHost({ gateway, repoIdentity, trustedInputs, quot
     let reason = denialReason(model, route, certification);
     if (reason) result = denied();
     else {
+      if (canary) nativeInvocationStarted = true;
       const timeout = AbortSignal.timeout(timeoutMs);
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const run = route.runtime === 'google-generate-content' ? runGoogle : runOcrNative;
       try {
         result = await run({ gateway, route, prompt, batch, context, repoPath, rulePath, runTemp, maxPromptBytes, env,
           signal: combined, fetchImpl, spawn, resolveBinary, usage,
-          isAuthorized: () => isActive(certification), authorizationExpired: 'certification_expired' });
+          singleAttempt: canary, checkCanaryHead, isAuthorized: () => !combined.aborted && isActive(certification),
+          authorizationExpired: 'certification_expired' });
       } catch { result = { error: new Error('Review API host failed'), reason: 'internal' }; }
       if (result.failureKind !== 'process_exit_unconfirmed') {
         if (signal?.aborted) result = { error: new Error(reviewStopCode(signal)), failureKind: 'review_stopped', reason: 'review_stopped' };
