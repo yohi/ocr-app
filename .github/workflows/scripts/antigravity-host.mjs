@@ -156,7 +156,7 @@ function isRelativePath(filePath) {
     !filePath.split(/[\\/]+/).includes('..');
 }
 
-function validateReview(data) {
+export function validateReview(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Review output must be an object');
   if (data.schema_version !== SCHEMA_VERSION || data.mode !== REVIEW_MODE) {
     throw new Error('Review output schema or mode is invalid');
