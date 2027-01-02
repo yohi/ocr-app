@@ -45,11 +45,15 @@ jobs:
           OCR_GLM_FAST_CANARY_JSON: ${{ vars.OCR_GLM_FAST_CANARY_JSON }}
         run: |
           node --input-type=module - <<'EOF'
+          import { createHash } from 'node:crypto';
           import fs from 'node:fs';
           import { readGlmCanaryGrant } from './self-repo/.github/workflows/scripts/review-glm-canary.mjs';
           const env = process.env;
           const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
-          const grant = readGlmCanaryGrant({ env, event, rawGrant: env.OCR_GLM_FAST_CANARY_JSON });
+          const ruleSha256 = createHash('sha256')
+            .update(fs.readFileSync('./self-repo/.github/workflows/config/markdown-review-rules.json'))
+            .digest('hex');
+          const grant = readGlmCanaryGrant({ env, event, rawGrant: env.OCR_GLM_FAST_CANARY_JSON, ruleSha256 });
           if (!grant) throw new Error('GLM_CANARY_DENIED');
           fs.appendFileSync(env.GITHUB_ENV, `OCR_GLM_CANARY_GRANT=${JSON.stringify(grant)}\n`);
           console.log(`OCR_GLM_CANARY_AUTHORIZED ref=${grant.approval_ref} repo_id=${grant.repo_id} pr=${grant.pr_number} head=${grant.head_sha}`);

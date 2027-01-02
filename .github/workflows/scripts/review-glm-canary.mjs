@@ -6,7 +6,8 @@ const CENTRAL_REPO = 'yohi/ocr-app';
 const PROTECTED_REF = 'refs/heads/master';
 const AUTH_KEYS = [
   'repository', 'repo_id', 'pr_number', 'head_sha', 'base_sha', 'run_number', 'model_id',
-  'runtime_sha256', 'gateway_identity_sha256', 'expires_at', 'approval_ref', 'data_transfer_approved', 'max_requests',
+  'runtime_sha256', 'gateway_identity_sha256', 'review_rules_sha256', 'expires_at',
+  'approval_ref', 'data_transfer_approved', 'max_requests',
 ];
 const PAYLOAD_KEYS = ['target_repo', 'head_repo', 'pr_number', 'commit_sha', 'base_ref'];
 const REPOSITORY = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.-]*$/;
@@ -24,7 +25,7 @@ function deny() {
   throw new Error('GLM_CANARY_DENIED');
 }
 
-export function readGlmCanaryGrant({ env, event, rawGrant, now = Date.now() }) {
+export function readGlmCanaryGrant({ env, event, rawGrant, ruleSha256, now = Date.now() }) {
   if (event?.action !== GLM_CANARY_EVENT) return null;
   // The Repository Variable specifies scope. Only the authenticated repository
   // owner can request it, and only GitHub's first attempt of that workflow run
@@ -44,7 +45,9 @@ export function readGlmCanaryGrant({ env, event, rawGrant, now = Date.now() }) {
       !positiveInteger(grant.run_number) || String(grant.run_number) !== env.GITHUB_RUN_NUMBER ||
       !matches(grant.repository, REPOSITORY) || !matches(grant.head_sha, SHA) || !matches(grant.base_sha, SHA) ||
       grant.model_id !== GLM_CANARY_MODEL || grant.runtime_sha256 !== reviewApiRuntimeSha256(GLM_CANARY_MODEL) ||
-      !matches(grant.gateway_identity_sha256, HASH) || !matches(grant.approval_ref, APPROVAL) ||
+      !matches(grant.gateway_identity_sha256, HASH) || !matches(grant.review_rules_sha256, HASH) ||
+      !matches(ruleSha256, HASH) || grant.review_rules_sha256 !== ruleSha256 ||
+      !matches(grant.approval_ref, APPROVAL) ||
       grant.data_transfer_approved !== true || grant.max_requests !== 12) deny();
 
   if (!matches(grant.expires_at, DATE)) deny();

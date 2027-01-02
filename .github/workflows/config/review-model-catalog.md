@@ -166,7 +166,23 @@ threads. A missing or inconsistent check stops the canary before inference.
    placeholders, including the IDs, and are not an approval. Use the GitHub
    repository's numeric ID, the PR's base and head SHAs from the authoritative
    GitHub PR API, the actual gateway and runtime digests, and a recorded Owner
-   approval with a short UTC expiry (at most seven days ahead).
+   approval with a short UTC expiry (at most seven days ahead). Also calculate
+   `review_rules_sha256` from the exact trusted
+   `.github/workflows/config/markdown-review-rules.json` bytes at the protected
+   workflow revision that will run. Do not hash a copy from the PR checkout.
+
+   ```sh
+   git show <protected-workflow-full-sha>:.github/workflows/config/markdown-review-rules.json \
+     | sha256sum
+   ```
+
+   Use the resulting 64 lowercase hexadecimal characters (without the
+   `sha256sum` filename) as `review_rules_sha256`. The workflow independently
+   hashes the trusted file it passes to Native and denies a missing, malformed,
+   or mismatched digest before the review host can start. Recalculate it if the
+   protected workflow revision or rules file changes; keep the approved PR,
+   head, base, Gateway, and run number unchanged when checking only this rule
+   binding.
 
    ```json
    {
@@ -179,6 +195,7 @@ threads. A missing or inconsistent check stops the canary before inference.
      "model_id": "ollama-cloud/glm-5.3-flash",
      "runtime_sha256": "<64 lowercase hexadecimal characters>",
      "gateway_identity_sha256": "<64 lowercase hexadecimal characters>",
+     "review_rules_sha256": "<64 lowercase hexadecimal characters>",
      "expires_at": "<UTC YYYY-MM-DDTHH:mm:ss.SSSZ>",
      "approval_ref": "OWNER-EXAMPLE",
      "data_transfer_approved": true,

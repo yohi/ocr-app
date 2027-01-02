@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { readGlmCanaryGrant, assertGlmCanaryScope, assertGlmCanaryTarget, assertGlmCanaryPlan, glmCanaryCatalog } from './review-glm-canary.mjs';
@@ -9,9 +11,12 @@ const runtime = '4a9e0fcd498275585112075c4e49a8f821840aeeb9165a1e49e3bb46e72d0be
 const now = Date.parse('2027-01-02T03:00:00.000Z');
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
+const rules = readFileSync(new URL('../config/markdown-review-rules.json', import.meta.url));
+const ruleSha256 = createHash('sha256').update(rules).digest('hex');
 const grant = {
   repository, repo_id: 7, pr_number: 12, head_sha: head, base_sha: base, run_number: 23,
   model_id: model, runtime_sha256: runtime, gateway_identity_sha256: 'c'.repeat(64),
+  review_rules_sha256: ruleSha256,
   expires_at: '2027-01-02T04:00:00.000Z', approval_ref: 'OWNER-CANARY-1',
   data_transfer_approved: true, max_requests: 12,
 };
@@ -27,7 +32,7 @@ const event = {
   action: 'open_code_review_glm_canary', sender: { id: 45, type: 'User' },
   client_payload: { target_repo: repository, head_repo: repository, pr_number: 12, commit_sha: head, base_ref: 'master' },
 };
-const load = (options = {}) => readGlmCanaryGrant({ env, event, rawGrant: JSON.stringify(grant), now, ...options });
+const load = (options = {}) => readGlmCanaryGrant({ env, event, rawGrant: JSON.stringify(grant), ruleSha256, now, ...options });
 
 test('only the approved first run of the protected workflow receives a Canary grant', () => {
   assert.deepEqual(load(), grant);
@@ -51,6 +56,31 @@ test('missing approval, expired grant and different PR, repository, HEAD or mode
   assert.throws(() => load({
     event: { ...event, client_payload: { ...event.client_payload, head_repo: 'fork/ocr-app' } },
   }), /GLM_CANARY_DENIED/);
+});
+
+test('Canary grant binds the exact trusted review rules before Native inference', () => {
+  assert.deepEqual(load(), grant);
+  for (const changedRuleSha256 of [undefined, '', 'not-a-sha256', 'd'.repeat(64)]) {
+    const approved = { ...grant };
+    if (changedRuleSha256 === undefined) delete approved.review_rules_sha256;
+    else approved.review_rules_sha256 = changedRuleSha256;
+    assert.throws(() => load({ rawGrant: JSON.stringify(approved) }), /GLM_CANARY_DENIED/);
+  }
+  assert.throws(() => load({ ruleSha256: 'e'.repeat(64) }), /GLM_CANARY_DENIED/);
+  assert.throws(() => load({ ruleSha256: undefined }), /GLM_CANARY_DENIED/);
+});
+
+test('workflow hashes the trusted rule bytes for canary authorization before Native can run', () => {
+  const workflow = readFileSync(new URL('../ocr-engine.yml', import.meta.url), 'utf8');
+  const authorization = workflow.slice(workflow.indexOf('- name: Authorize GLM Fast Review canary'),
+    workflow.indexOf('- name: Parse PR target metadata'));
+  assert.match(authorization, /createHash\(['"]sha256['"]\)/);
+  assert.match(authorization, /config\/markdown-review-rules\.json/);
+  assert.match(authorization, /ruleSha256/);
+  assert.match(authorization, /readGlmCanaryGrant\(\{[^}]*ruleSha256/s);
+  assert.ok(workflow.indexOf('- name: Authorize GLM Fast Review canary') <
+    workflow.indexOf('- name: Run Antigravity review host'));
+  assert.match(workflow, /rulePath: 'self-repo\/\.github\/workflows\/config\/markdown-review-rules\.json'/);
 });
 
 test('authoritative PR identity and any unresolved thread can block admission', () => {
