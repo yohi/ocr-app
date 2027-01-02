@@ -187,7 +187,10 @@ test('an attempted thirteenth send or the first 429 ends the session without a s
     assert.equal(sends.length, sent);
     assert.equal(result.providerRequests, sent);
     assert.equal(result.runs[0].reason, status);
+    assert.equal(result.runs[0].modelCalls, sent);
+    assert.deepEqual(result.runs[0].actualAttemptedModelIds, ['ollama-cloud/glm-5.3-flash']);
     assert.equal(result.runs[1].status, 'unexecuted');
+    assert.deepEqual(result.runs[1].actualAttemptedModelIds, []);
     assert.doesNotMatch(JSON.stringify(result), new RegExp(token));
   }
 });
@@ -239,7 +242,23 @@ test('a request for a different model cannot reach the gateway', async () => {
   const { result, sends } = await evaluate({ spawn: fakeOcr({ model: 'gemini' }) });
   assert.equal(sends.length, 0);
   assert.equal(result.runs[0].reason, 'unexpected_request');
+  assert.equal(result.runs[0].modelCalls, 0);
+  assert.deepEqual(result.runs[0].actualAttemptedModelIds, []);
   assert.equal(result.runs[1].status, 'unexecuted');
+});
+
+test('an Owner-confirmed false positive with long evidence remains scorable', async () => {
+  const { result } = await evaluate({
+    spawn: fakeOcr({
+      controlFindings: [{ start_line: 2, severity: 'low', content: 'x'.repeat(513) }],
+    }),
+    answers: ['RUN', '', 'yes', 'fp'],
+  });
+  assert.deepEqual(result.runs[1].findingDecisions, [
+    { findingIndex: 1, path: 'src/format.js', line: 2, severity: 'low', adjudication: 'false_positive' },
+  ]);
+  assert.equal(result.score.scoredRuns, 1);
+  assert.equal(result.score.fp, 1);
 });
 
 test('an out-of-diff finding fails validation before it can be scored', async () => {

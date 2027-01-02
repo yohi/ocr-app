@@ -92,8 +92,10 @@ async function adjudicate({ fixture, run, findings, ask, redact }) {
     if (answer === 'tp' && finding === candidate) {
       reviews.push({ adjudication: 'true_positive', truthFindingId: expected.id });
     } else if (answer === 'fp') {
+      // The scorer accepts at most 512 UTF-16 code units of evidence.
       reviews.push({ adjudication: 'false_positive', findingId: `finding-${index + 1}`, severity: finding.severity,
-        anchor: { path: finding.path, startLine: finding.line, endLine: finding.line }, evidence: finding.message });
+        anchor: { path: finding.path, startLine: finding.line, endLine: finding.line },
+        evidence: finding.message.slice(0, 512) });
     } else {
       reviews.push({ adjudication: 'unresolved' });
     }
@@ -210,7 +212,7 @@ export async function runNativeBenchmark({
       Object.assign(run, {
         status: success ? 'success' : 'failed', reason: stopped, schemaValid: checked.schemaValid,
         scopeValid: checked.schemaValid ? Boolean(checked.findings) : null,
-        actualAttemptedModelIds: result.parsed ? [MODEL] : [],
+        actualAttemptedModelIds: run.modelCalls > 0 ? [MODEL] : [],
         toolCalls: usage.toolCalls ?? 0, toolResultObserved: usage.toolResultObserved ?? false,
         tokensComplete: run.modelCalls > 0 && run.modelCalls === usage.responsesWithUsage,
         inputTokens: usage.responsesWithUsage ? usage.inputTokens : null,
