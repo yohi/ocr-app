@@ -15,7 +15,8 @@ const MODEL = 'ollama-cloud/glm-5.3-flash';
 const GATEWAY = 'ocr-app-byok-poc';
 const MANIFEST = 'ce6ff178d3a4ef62da084a76b771edb14e014ce1c7cbcce155aaed5f57f1a33d';
 const RUNTIME = '4a9e0fcd498275585112075c4e49a8f821840aeeb9165a1e49e3bb46e72d0be9';
-const FIXTURES = ['synthetic-authorization-regression-v1', 'synthetic-normal-control-v1'];
+const AUTHORIZATION_FIXTURE = 'synthetic-authorization-regression-v1';
+const FIXTURES = [AUTHORIZATION_FIXTURE, 'synthetic-normal-control-v1'];
 const MAX_INVOCATIONS = 2;
 const MAX_REQUESTS_PER_INVOCATION = 12;
 const MAX_REQUESTS = 24;
@@ -67,7 +68,7 @@ function validateNativeResult(parsed, fixture) {
 
 async function adjudicate({ fixture, run, findings, ask, redact }) {
   const truth = { ...fixture.truth, snapshotId: fixture.snapshots.headSha };
-  if (run.status !== 'success') return { truth, run };
+  if (run.evaluationStatus !== 'passed') return { truth, run };
   const [expected] = truth.findings;
   const description = expected
     ? `${expected.id} (${expected.severity}, ${expected.anchor.path}:${expected.anchor.startLine}): ${expected.evidence}`
@@ -75,6 +76,10 @@ async function adjudicate({ fixture, run, findings, ask, redact }) {
   if (await ask(`Confirm ground truth for ${fixture.fixtureId}: ${description}\nType yes to score: `) !== 'yes') {
     return { truth, run };
   }
+  const candidates = expected ? findings.filter(finding => finding.path === expected.anchor.path
+    && finding.line >= expected.anchor.startLine && finding.line <= expected.anchor.endLine
+    && finding.severity === expected.severity) : [];
+  const candidate = candidates.length === 1 ? candidates[0] : null;
   const reviews = [];
   for (const [index, finding] of findings.entries()) {
     // Display only validated, normalized findings on the terminal. Keep text
@@ -82,8 +87,9 @@ async function adjudicate({ fixture, run, findings, ask, redact }) {
     const message = JSON.stringify(redact(finding.message)).replace(/[\u007f-\u009f]/g, char =>
       `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
     const answer = await ask(`${finding.path}:${finding.line} [${finding.severity}] ${message}\n`
-      + (expected ? 'Type tp, fp, or Enter to leave unresolved: ' : 'Type fp or Enter to leave unresolved: '));
-    if (answer === 'tp' && expected) {
+      + (finding === candidate ? `Type tp only if this finding confirms ${expected.id}'s cause, `
+        + 'fp if incorrect, or Enter to leave unresolved: ' : 'Type fp or Enter to leave unresolved: '));
+    if (answer === 'tp' && finding === candidate) {
       reviews.push({ adjudication: 'true_positive', truthFindingId: expected.id });
     } else if (answer === 'fp') {
       reviews.push({ adjudication: 'false_positive', findingId: `finding-${index + 1}`, severity: finding.severity,
@@ -92,6 +98,10 @@ async function adjudicate({ fixture, run, findings, ask, redact }) {
       reviews.push({ adjudication: 'unresolved' });
     }
   }
+  run.findingDecisions = findings.map(({ path, line, severity }, index) => {
+    const { adjudication, truthFindingId } = reviews[index];
+    return { findingIndex: index + 1, path, line, severity, adjudication, ...(truthFindingId ? { truthFindingId } : {}) };
+  });
   return { truth: { ...truth, reviewStatus: 'owner-confirmed' }, run: { ...run, findings: reviews } };
 }
 
@@ -144,7 +154,7 @@ export async function runNativeBenchmark({
     for (const fixture of selected) {
       const run = { fixtureId: fixture.fixtureId, snapshotId: fixture.snapshots.headSha, method: 'candidate',
         runId: `${fixture.fixtureId}-native-r1`, repeat: 1, requestedModelId: MODEL, actualAttemptedModelIds: [],
-        fallbackModelIds: [], status: 'unexecuted', modelCalls: 0 };
+        fallbackModelIds: [], status: 'unexecuted', evaluationStatus: 'not_evaluated', modelCalls: 0 };
       const review = { fixture, run, findings: [] };
       reviews.push(review);
       report.runs.push(run);
@@ -210,6 +220,13 @@ export async function runNativeBenchmark({
         costUsd: null,
         findingLocations: checked.findings?.map(({ path, line, severity }) => ({ path, line, severity })) ?? null,
       });
+      if (success) {
+        // A terminal tool can complete 06 without another provider request.
+        // The 07 evaluation also requires an observed tool-result round trip.
+        const missingToolResult = fixture.fixtureId === AUTHORIZATION_FIXTURE && !run.toolResultObserved;
+        run.evaluationStatus = missingToolResult ? 'incomplete' : 'passed';
+        run.evaluationReason = missingToolResult ? 'tool_result_not_observed' : null;
+      }
       review.findings = checked.findings ?? [];
     }
   } finally {
@@ -221,7 +238,8 @@ export async function runNativeBenchmark({
     judged.push(await adjudicate({ ...review, ask, redact: text => text.replaceAll(token, '[redacted]') }));
   }
   const { methods, truthReview } = summarizeBenchmark({
-    truth: judged.map(review => review.truth), runs: judged.map(review => review.run),
+    truth: judged.map(review => review.truth),
+    runs: judged.map(review => review.run).filter(run => run.evaluationStatus !== 'incomplete'),
   });
   const { scoredRuns, tp, fp, fn, precision, recall, criticalMajorMisses } = methods.candidate;
   return { ...report, score: { ...truthReview, scoredRuns, tp, fp, fn, precision, recall, criticalMajorMisses } };
@@ -246,7 +264,7 @@ async function main(args) {
       } catch { return ''; }
     } });
     console.log(JSON.stringify(report, null, 2));
-    if (!report.runs.every(run => run.status === 'success')) process.exitCode = 1;
+    if (!report.runs.every(run => run.evaluationStatus === 'passed')) process.exitCode = 1;
   } finally {
     process.removeListener('SIGINT', cancel);
     terminal.close();
