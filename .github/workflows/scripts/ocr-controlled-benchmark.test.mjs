@@ -206,6 +206,18 @@ test('reproducible snapshot manifest is checked in with its fixture digest', asy
   }
 });
 
+test('an incorrect expected fixture digest is refused before materializing a Git repository', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ocr-benchmark-wrong-manifest-'));
+  try {
+    await assert.rejects(prepareSyntheticFixtures({ destination: root, expectedManifestDigest: '0'.repeat(64) }), {
+      message: 'SYNTHETIC_FIXTURE_MANIFEST_MISMATCH',
+    });
+    assert.deepEqual(await readdir(root), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('benchmark authorization fails closed without an independently trusted owner verifier', () => {
   assert.deepEqual(verifyBenchmarkAuthorization({}), {
     allowed: false,

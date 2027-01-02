@@ -163,9 +163,10 @@ const messageText = message => typeof message?.content === 'string' ? message.co
 
 // Serves the local OCR process. Any refusal or upstream failure is latched, so
 // a single 429 or timeout ends the run instead of being retried by OCR.
-function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isCertified }) {
+function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isAuthorized, authorizationExpired }) {
   const state = { failure: null };
   const inFlight = new Set();
+  const acceptedToolCallIds = new Set();
   let closed = false;
   const refused = { status: 400, body: { error: { message: 'REVIEW_API_REQUEST_REFUSED' } } };
   const refuse = failure => {
@@ -181,8 +182,11 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
     const promptBytes = payload.messages.reduce((sum, message) => sum + Buffer.byteLength(messageText(message)), 0);
     if (promptBytes > maxPromptBytes) return refuse(invalidOutput('prompt_budget'));
     if (usage.requests >= route.max_requests) return refuse(invalidOutput('request_limit'));
-    if (!isCertified()) return refuse(invalidOutput('certification_expired'));
+    if (!isAuthorized()) return refuse(invalidOutput(authorizationExpired));
     usage.requests += 1;
+    usage.promptBytes = (usage.promptBytes ?? 0) + promptBytes;
+    usage.toolResultObserved ||= payload.messages.some(message => message?.role === 'tool'
+      && acceptedToolCallIds.has(message.tool_call_id));
     const tools = (Array.isArray(payload.tools) ? payload.tools : []).filter(tool => OCR_TOOLS.has(tool?.function?.name));
     const { value, failure } = await postGateway({ gateway, route, signal, fetchImpl, body: {
       model: route.upstream_model, messages: payload.messages, stream: false,
@@ -190,6 +194,7 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
     } });
     if (failure) return refuse(failure);
     if (!count(value.usage?.prompt_tokens) || !count(value.usage?.completion_tokens)) return refuse(invalidOutput('usage_missing'));
+    usage.responsesWithUsage = (usage.responsesWithUsage ?? 0) + 1;
     usage.inputTokens += value.usage.prompt_tokens;
     usage.outputTokens += value.usage.completion_tokens;
     if (value.model !== route.upstream_model) return refuse(invalidOutput('model_mismatch'));
@@ -198,6 +203,10 @@ function createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fet
     const calls = choice.message?.tool_calls ?? [];
     const offered = new Set(tools.map(tool => tool.function.name));
     if (!Array.isArray(calls) || calls.some(call => !offered.has(call?.function?.name))) return refuse(invalidOutput('tool_denied'));
+    usage.toolCalls = (usage.toolCalls ?? 0) + calls.length;
+    for (const call of calls) {
+      if (typeof call.id === 'string') acceptedToolCallIds.add(call.id);
+    }
     return { status: 200, body: value };
   };
   state.forward = async (payload, headers) => {
@@ -314,15 +323,17 @@ function toReview(report, { route, scope }) {
   };
 }
 
-async function runOcrNative({ gateway, route, batch, context, repoPath, rulePath, runTemp, maxPromptBytes, env,
-  signal, fetchImpl, spawn, resolveBinary, usage, isCertified }) {
+// Shared Native adapter. Callers establish their own admission before invoking
+// it and supply a guard that is checked at every send.
+export async function runOcrNative({ gateway, route, batch, context, repoPath, rulePath, runTemp, maxPromptBytes, env,
+  signal, fetchImpl, spawn, resolveBinary, usage, isAuthorized, authorizationExpired = 'authorization_expired' }) {
   const scope = nativeScope({ batch, context });
   if (!scope) return invalidOutput('batch_not_whole_files');
   const binary = resolveBinary(route, env);
   if (!binary) return { error: new Error('REVIEW_OCR_BINARY_NOT_ATTESTED'), failureKind: 'spawn_failed', reason: 'ocr_binary' };
   const home = fs.mkdtempSync(join(resolve(runTemp), 'ocr-native-'));
   const nonce = randomBytes(32).toString('hex');
-  const forwarder = createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isCertified });
+  const forwarder = createOcrForwarder({ gateway, route, nonce, maxPromptBytes, signal, fetchImpl, usage, isAuthorized, authorizationExpired });
   let server;
   try {
     server = await createProxyServer({ port: 0, forward: forwarder.forward });
@@ -403,7 +414,7 @@ export function createReviewApiHost({ gateway, repoIdentity, trustedInputs, quot
       try {
         result = await run({ gateway, route, prompt, batch, context, repoPath, rulePath, runTemp, maxPromptBytes, env,
           signal: combined, fetchImpl, spawn, resolveBinary, usage,
-          isCertified: () => isActive(certification) });
+          isAuthorized: () => isActive(certification), authorizationExpired: 'certification_expired' });
       } catch { result = { error: new Error('Review API host failed'), reason: 'internal' }; }
       if (result.failureKind !== 'process_exit_unconfirmed') {
         if (signal?.aborted) result = { error: new Error(reviewStopCode(signal)), failureKind: 'review_stopped', reason: 'review_stopped' };

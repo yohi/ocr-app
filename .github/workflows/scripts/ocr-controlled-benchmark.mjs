@@ -48,8 +48,9 @@ async function git(cwd, args, extraEnv = {}) {
     cwd,
     encoding: 'utf8',
     maxBuffer: 4 * 1024 * 1024,
+    timeout: 10_000,
     env: {
-      ...process.env,
+      PATH: process.env.PATH,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
       ...extraEnv,
@@ -108,7 +109,11 @@ async function commit(cwd, message, date) {
   return git(cwd, ['rev-parse', 'HEAD']);
 }
 
-export async function buildSyntheticFixtureSet({ destination } = {}) {
+export async function buildSyntheticFixtureSet(options) {
+  return buildFixtureSet(options);
+}
+
+async function buildFixtureSet({ destination, signal, expectedFixtures } = {}) {
   if (typeof destination !== 'string') {
     throw new TypeError('SYNTHETIC_FIXTURE_INPUT_INVALID');
   }
@@ -121,7 +126,8 @@ export async function buildSyntheticFixtureSet({ destination } = {}) {
   if (files.length !== 8) throw new Error('SYNTHETIC_FIXTURE_SET_INVALID');
 
   const prepared = [];
-  for (const filename of files) {
+  for (const [index, filename] of files.entries()) {
+    signal?.throwIfAborted();
     const fixtureData = JSON.parse(await readFile(join(fixtureRoot, filename), 'utf8'));
     const { sources: sourceInput, ...truthInput } = fixtureData;
     const sourceTrees = {
@@ -130,6 +136,12 @@ export async function buildSyntheticFixtureSet({ destination } = {}) {
     };
     deepFreeze(sourceTrees);
     const truth = deepFreeze(truthInput);
+    const sourceTreeDigest = sha256(stableJson(sourceTrees));
+    if (expectedFixtures && (
+      expectedFixtures[index]?.fixtureId !== truth.fixtureId ||
+      expectedFixtures[index]?.sourceTreeDigest !== sourceTreeDigest ||
+      expectedFixtures[index]?.truthDigest !== sha256(stableJson(truth))
+    )) throw new Error('SYNTHETIC_FIXTURE_MANIFEST_MISMATCH');
     const repository = join(outputRoot, truth.fixtureId);
     await mkdir(repository, { recursive: true });
     await git(repository, ['init', '--quiet', '--template=', '--initial-branch=main']);
@@ -147,11 +159,13 @@ export async function buildSyntheticFixtureSet({ destination } = {}) {
       fixtureId: truth.fixtureId,
       repository,
       sourceTrees,
+      sourceTreeDigest,
       snapshots: { baseTipSha, mergeBaseSha, headSha },
       truth,
     });
   }
   for (const fixture of prepared) {
+    signal?.throwIfAborted();
     const built = await buildFixtureContexts(fixture);
     fixture.selection = Object.freeze({
       reviewableFiles: Object.freeze(built.internalContext.verifiedSelection.reviewableFiles),
@@ -166,7 +180,6 @@ export async function buildSyntheticFixtureSet({ destination } = {}) {
     fixture.changedPaths = Object.freeze(
       [...new Set(fixture.canonicalChangeRecords.map(record => record.path))].sort(compareCodePoints),
     );
-    fixture.sourceTreeDigest = sha256(stableJson(fixture.sourceTrees));
     Object.freeze(fixture.snapshots);
     Object.freeze(fixture.sourceTrees);
     Object.freeze(fixture);
@@ -174,14 +187,14 @@ export async function buildSyntheticFixtureSet({ destination } = {}) {
   const manifest = {
     schemaVersion: 1,
     fixtures: prepared.map(({
-      fixtureId, snapshots, selection, canonicalChangeRecords, relatedContextPaths, sourceTrees, truth,
+      fixtureId, snapshots, selection, canonicalChangeRecords, relatedContextPaths, sourceTreeDigest, truth,
     }) => ({
       fixtureId,
       snapshots,
       selection,
       canonicalChangeRecords,
       relatedContextPaths,
-      sourceTreeDigest: sha256(stableJson(sourceTrees)),
+      sourceTreeDigest,
       truthDigest: sha256(stableJson(truth)),
     })),
   };
@@ -189,14 +202,19 @@ export async function buildSyntheticFixtureSet({ destination } = {}) {
   return { fixtures: Object.freeze(prepared), manifest, manifestDigest };
 }
 
-export async function prepareSyntheticFixtures({ destination } = {}) {
-  const generated = await buildSyntheticFixtureSet({ destination });
+export async function prepareSyntheticFixtures({ destination, signal, expectedManifestDigest } = {}) {
   let pinnedManifest;
   try {
     pinnedManifest = JSON.parse(await readFile(join(FIXTURE_DIRECTORY, 'git-snapshots.manifest'), 'utf8'));
   } catch {
     throw new Error('SYNTHETIC_FIXTURE_MANIFEST_UNAVAILABLE');
   }
+  if (!Array.isArray(pinnedManifest?.manifest?.fixtures) ||
+      pinnedManifest.manifestDigest !== sha256(JSON.stringify(pinnedManifest.manifest)) ||
+      (expectedManifestDigest !== undefined && pinnedManifest.manifestDigest !== expectedManifestDigest)) {
+    throw new Error('SYNTHETIC_FIXTURE_MANIFEST_MISMATCH');
+  }
+  const generated = await buildFixtureSet({ destination, signal, expectedFixtures: pinnedManifest.manifest.fixtures });
   if (
     pinnedManifest.manifestDigest !== generated.manifestDigest ||
     JSON.stringify(pinnedManifest.manifest) !== JSON.stringify(generated.manifest)
@@ -219,20 +237,21 @@ export function createMockBenchmarkAdapter({ status = 'unexecuted', reason = 'MO
 }
 
 async function buildFixtureContexts(fixture) {
-  const changedFiles = await readChangedFiles({
-    snapshots: fixture.snapshots,
-    cwd: fixture.repository,
-  });
-  const reviewableFiles = fixture.truth.reviewableFiles.map(file => ({
-    ...file,
-    status: changedFiles.find(changed => changed.path === file.path)?.status ?? file.status,
-  }));
   const runCommand = async (command, args, options = {}) => {
     if (command === 'ocr') {
       return JSON.stringify({ schema_version: '1', groups: [] });
     }
     return git(options.cwd ?? fixture.repository, args);
   };
+  const changedFiles = await readChangedFiles({
+    snapshots: fixture.snapshots,
+    cwd: fixture.repository,
+    runCommand,
+  });
+  const reviewableFiles = fixture.truth.reviewableFiles.map(file => ({
+    ...file,
+    status: changedFiles.find(changed => changed.path === file.path)?.status ?? file.status,
+  }));
   const context = await buildInternalReviewContext({
     selection: fixture.selection
       ? {
